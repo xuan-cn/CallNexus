@@ -17,5 +17,7 @@ public class TicketPageQuery {
     private TicketDeadlineStatus deadlineStatus;
     private String urgencyCode;
     private Long templateId;
+    /** formal | simple | feedback；空表示全部 */
+    private String ticketKind;
     private List<DynamicFieldFilter> dynamicFilters;
 }

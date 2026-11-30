@@ -435,11 +435,72 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
         if (StringUtils.isBlank(businessCallId)) {
             throw new ServiceException("业务通话ID不能为空");
         }
-        AiCallTranscript transcript = transcriptMapper.selectOne(new LambdaQueryWrapper<AiCallTranscript>()
+        // 同一业务通话可能有多段 transcript（AI 腿 / 人工腿 / 录音转写），按业务号聚合全部句子
+        List<AiCallTranscript> transcripts = transcriptMapper.selectList(new LambdaQueryWrapper<AiCallTranscript>()
             .eq(AiCallTranscript::getBusinessCallId, businessCallId)
-            .orderByDesc(AiCallTranscript::getCreateTime)
-            .last("limit 1"));
-        return transcript == null ? null : transcriptResponse(transcript);
+            .orderByAsc(AiCallTranscript::getCreateTime)
+            .orderByAsc(AiCallTranscript::getId));
+        if (transcripts.isEmpty()) {
+            // 兜底：仅有 segment 无 transcript 头时仍可返回
+            List<AiCallTranscriptSegment> orphanSegments = listSegmentsByBusinessCallId(businessCallId);
+            if (orphanSegments.isEmpty()) {
+                return null;
+            }
+            AiCallTranscriptResponse orphan = new AiCallTranscriptResponse();
+            orphan.setBusinessCallId(businessCallId);
+            orphan.setStatus(STATUS_SUCCESS);
+            orphan.setSegments(orphanSegments.stream().map(this::segmentResponse).toList());
+            orphan.setFullText(buildMergedFullText(orphanSegments));
+            return orphan;
+        }
+        AiCallTranscript primary = transcripts.get(transcripts.size() - 1);
+        AiCallTranscriptResponse response = new AiCallTranscriptResponse();
+        response.setId(primary.getId());
+        response.setCallSessionId(primary.getCallSessionId());
+        response.setBusinessCallId(businessCallId);
+        response.setProviderId(primary.getProviderId());
+        response.setProviderType(primary.getProviderType());
+        response.setInputMediaId(primary.getInputMediaId());
+        response.setRecordingOssId(primary.getRecordingOssId());
+        response.setStatus(primary.getStatus());
+        response.setFailureReason(primary.getFailureReason());
+        response.setStartedAt(transcripts.get(0).getStartedAt() != null ? transcripts.get(0).getStartedAt() : primary.getStartedAt());
+        response.setFinishedAt(primary.getFinishedAt());
+        response.setCreateTime(primary.getCreateTime());
+        List<AiCallTranscriptSegment> segments = listSegmentsByBusinessCallId(businessCallId);
+        response.setSegments(segments.stream().map(this::segmentResponse).toList());
+        response.setFullText(buildMergedFullText(segments));
+        return response;
+    }
+
+    private List<AiCallTranscriptSegment> listSegmentsByBusinessCallId(String businessCallId) {
+        return transcriptSegmentMapper.selectList(new LambdaQueryWrapper<AiCallTranscriptSegment>()
+            .eq(AiCallTranscriptSegment::getBusinessCallId, businessCallId)
+            .last("ORDER BY IFNULL(message_time, create_time) ASC, id ASC"));
+    }
+
+    private String buildMergedFullText(List<AiCallTranscriptSegment> segments) {
+        if (segments == null || segments.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (AiCallTranscriptSegment segment : segments) {
+            if (StringUtils.isBlank(segment.getTextContent())) {
+                continue;
+            }
+            String speaker = switch (StringUtils.blankToDefault(segment.getSpeaker(), "UNKNOWN").toUpperCase()) {
+                case "CUSTOMER" -> "客户";
+                case "AGENT" -> "坐席";
+                case "AI" -> "智能体";
+                case "SYSTEM" -> "系统";
+                default -> "未知";
+            };
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append(speaker).append('：').append(segment.getTextContent().trim());
+        }
+        return sb.length() == 0 ? null : sb.toString();
     }
 
     @Override
@@ -1824,8 +1885,7 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
         response.setCreateTime(transcript.getCreateTime());
         List<AiCallTranscriptSegmentResponse> segments = transcriptSegmentMapper.selectList(new LambdaQueryWrapper<AiCallTranscriptSegment>()
                 .eq(AiCallTranscriptSegment::getTranscriptId, transcript.getId())
-                .orderByAsc(AiCallTranscriptSegment::getStartMs)
-                .orderByAsc(AiCallTranscriptSegment::getSentenceIndex))
+                .last("ORDER BY IFNULL(message_time, create_time) ASC, IFNULL(start_ms, 2147483647) ASC, sentence_index ASC, id ASC"))
             .stream().map(this::segmentResponse).toList();
         response.setSegments(segments);
         return response;

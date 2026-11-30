@@ -45,4 +45,12 @@ public class TicketCallbackController {
     public R<Long> enqueue(@PathVariable Long id, @Valid @RequestBody TicketCallbackService.Request request) {
         return R.ok(service.enqueue(id, request));
     }
+
+    /** 咨询/简易工单开启回访后：登记号码并入智能体自动回访 */
+    @PostMapping("/arm-simple")
+    @SaCheckPermission("callcenter:ticket:create")
+    public R<Void> armSimple(@PathVariable Long id) {
+        service.armSimpleAiCallback(id);
+        return R.ok();
+    }
 }

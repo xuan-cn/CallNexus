@@ -192,6 +192,10 @@ public class CallRealtimeTranscriptEventService {
     }
 
     private void publishAgentAssist(String tenantId, AiCallRecordingSource source, AiCallTranscriptSegment segment) {
+        // 对话句子始终推给弹屏流，避免关建议话术后人工实时转写也不刷
+        if (StringUtils.isNotBlank(source.getBusinessCallId())) {
+            agentAssistStreamService.publishSegment(tenantId, source.getBusinessCallId(), transcriptResponse(segment));
+        }
         CallSession callSession = callSessionMapper.selectById(source.getId());
         if (callSession == null) {
             return;
@@ -201,7 +205,6 @@ public class CallRealtimeTranscriptEventService {
         if (group == null || !Boolean.TRUE.equals(group.getAssistEnabled()) || group.getAssistAgentId() == null) {
             return;
         }
-        agentAssistStreamService.publishSegment(tenantId, source.getBusinessCallId(), transcriptResponse(segment));
         if (!SPEAKER_CUSTOMER.equals(segment.getSpeaker()) || !Boolean.TRUE.equals(segment.getFinalResult())) {
             return;
         }

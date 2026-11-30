@@ -30,6 +30,35 @@ public class Ticket extends TenantEntity {
     private Long sourceDraftId;
     private Long aiAgentId;
     private Long templateId;
+    /** formal=推二级, simple=直接办结 */
+    private String ticketKind;
+    private String bizCategory;
+    private String bizTopic;
+    private String district;
+    private String accountNo;
+    private String assignDeptCode;
+    private String assignDeptName;
+    private String externalTicketNo;
+    private Boolean outageHit;
+    /** USER | GOV_12345 | MEDIA | DEPT */
+    private String callSource;
+    private String sourceRefNo;
+    private String callReason;
+    /** NONE|PENDING|SECTION_PASS|DIRECTOR_PASS|RETURNED */
+    private String auditStatus;
+    /** NONE|PENDING|DONE */
+    private String returnStatus;
+    /** GOV_12345|MEDIA|OTHER */
+    private String returnChannel;
+    private String returnRefNo;
+    private String returnContent;
+    /** 媒体刊登核对 0/1 */
+    private Integer mediaChecked;
+    private String mediaCheckNote;
+    /** NONE|MANUAL|AI */
+    private String visitMode;
+    private String aiSatisfaction;
+    private String aiCustomerOpinion;
     private String workflowCode;
     private String processStatus;
     private Long flowInstanceId;

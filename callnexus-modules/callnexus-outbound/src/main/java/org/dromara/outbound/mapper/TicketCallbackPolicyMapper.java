@@ -64,6 +64,11 @@ public interface TicketCallbackPolicyMapper {
           AND t.resolved_at > p.enabled_since
           AND t.resolved_at <= TIMESTAMPADD(MINUTE, -p.delay_minutes, #{now})
           AND t.resolved_at > TIMESTAMPADD(MINUTE, -p.expiry_minutes, #{now})
+          AND (
+              t.ticket_kind IS NULL
+              OR LOWER(t.ticket_kind) NOT IN ('simple', 'feedback')
+              OR UPPER(IFNULL(t.visit_mode, 'NONE')) = 'AI'
+          )
           AND NOT EXISTS (
               SELECT 1 FROM cc_outbound_member m
               WHERE m.tenant_id = t.tenant_id AND m.source_type = 'TICKET_CALLBACK'

@@ -119,10 +119,11 @@ public class AiAgentAssistServiceImpl implements AiAgentAssistService {
             : provider.resolve(businessCallId);
         AiAgentAssistDetailResponse response = new AiAgentAssistDetailResponse();
         response.setBusinessCallId(businessCallId);
+        // AI 腿与人工腿 sentenceIndex 各自计数，按真实时间序聚合
         List<AiCallTranscriptSegment> transcriptSegments = transcriptSegmentMapper.selectList(
             new LambdaQueryWrapper<AiCallTranscriptSegment>()
                 .eq(AiCallTranscriptSegment::getBusinessCallId, businessCallId)
-                .orderByAsc(AiCallTranscriptSegment::getSentenceIndex, AiCallTranscriptSegment::getId));
+                .last("ORDER BY IFNULL(message_time, create_time) ASC, id ASC"));
         response.setTranscriptSegments(transcriptSegments.stream().map(this::transcriptResponse).toList());
         AiTicketDraft draft = ticketDraftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getSourceCallId, businessCallId)
@@ -320,7 +321,7 @@ public class AiAgentAssistServiceImpl implements AiAgentAssistService {
             new LambdaQueryWrapper<AiCallTranscriptSegment>()
                 .eq(AiCallTranscriptSegment::getBusinessCallId, businessCallId)
                 .eq(AiCallTranscriptSegment::getFinalResult, true)
-                .orderByAsc(AiCallTranscriptSegment::getSentenceIndex, AiCallTranscriptSegment::getId));
+                .last("ORDER BY IFNULL(message_time, create_time) ASC, id ASC"));
         StringBuilder content = new StringBuilder();
         for (AiCallTranscriptSegment segment : segments) {
             if (StringUtils.isBlank(segment.getTextContent())) continue;
@@ -334,7 +335,7 @@ public class AiAgentAssistServiceImpl implements AiAgentAssistService {
     private String assistSpeakerLabel(String speaker) {
         if ("CUSTOMER".equals(speaker) || "USER".equals(speaker)) return "客户";
         if ("AGENT".equals(speaker)) return "坐席";
-        if ("AI".equals(speaker) || "ASSISTANT".equals(speaker)) return "AI";
+        if ("AI".equals(speaker) || "ASSISTANT".equals(speaker)) return "智能体";
         return "通话方";
     }
 

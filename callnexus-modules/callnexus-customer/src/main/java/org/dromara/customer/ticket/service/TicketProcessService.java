@@ -1,0 +1,16 @@
+package org.dromara.customer.ticket.service;
+
+import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
+import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
+import org.dromara.customer.ticket.domain.response.TicketResponse;
+
+import java.util.List;
+
+public interface TicketProcessService {
+    TicketResponse applyAction(Long ticketId, TicketProcessActionRequest request);
+
+    List<TicketProcessEventResponse> listEvents(Long ticketId);
+
+    /** 从文本抽取满意度/客户意见（规则启发式，可被人工覆盖） */
+    TicketResponse extractOpinion(Long ticketId, String sourceText);
+}

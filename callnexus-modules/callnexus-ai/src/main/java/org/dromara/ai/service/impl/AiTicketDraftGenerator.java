@@ -110,6 +110,7 @@ public class AiTicketDraftGenerator {
         draft.setTitle(limit(output.title(), 256));
         draft.setSummary(limit(output.summary(), 4000));
         draft.setFormDataJson(JsonUtils.toJsonString(validated.formData()));
+        applySuggestedDeptColumns(draft, validated.formData());
         draft.setMissingFieldsJson(JsonUtils.toJsonString(validated.missingFields()));
         draft.setEvidenceJson(JsonUtils.toJsonString(output.evidence()));
         draft.setVersion(0);
@@ -162,7 +163,37 @@ public class AiTicketDraftGenerator {
             .map(AiTicketTemplateContext.Field::code)
             .forEach(missing::add);
         generated.setFormDataJson(JsonUtils.toJsonString(generatedValues));
+        applySuggestedDeptColumns(generated, generatedValues);
         generated.setMissingFieldsJson(JsonUtils.toJsonString(missing));
+    }
+
+    /** 转办部门写入草稿表独立字段，不直接落正式工单 assign_dept_* */
+    private void applySuggestedDeptColumns(AiTicketDraft draft, Map<String, Object> formData) {
+        if (draft == null || formData == null || formData.isEmpty()) {
+            return;
+        }
+        String code = firstText(formData, "suggestedDeptCode", "assignDeptCode", "转办部门编码");
+        String name = firstText(formData, "suggestedDeptName", "assignDeptName", "转办部门");
+        if (StringUtils.isNotBlank(code)) {
+            draft.setSuggestedDeptCode(limit(code, 64));
+        }
+        if (StringUtils.isNotBlank(name)) {
+            draft.setSuggestedDeptName(limit(name, 128));
+        }
+    }
+
+    private String firstText(Map<String, Object> formData, String... keys) {
+        for (String key : keys) {
+            Object value = formData.get(key);
+            if (value == null) {
+                continue;
+            }
+            String text = String.valueOf(value).trim();
+            if (!text.isEmpty() && !"null".equalsIgnoreCase(text)) {
+                return text;
+            }
+        }
+        return null;
     }
 
     private ManualOverrides manualOverrides(Long draftId) {

@@ -1,0 +1,973 @@
+package org.dromara.customer.water.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import lombok.RequiredArgsConstructor;
+import org.dromara.ai.domain.AiCallTranscriptSegment;
+import org.dromara.ai.domain.AiRealtimeCallSession;
+import org.dromara.ai.domain.AiTicketDraft;
+import org.dromara.ai.mapper.AiCallTranscriptSegmentMapper;
+import org.dromara.ai.mapper.AiRealtimeCallSessionMapper;
+import org.dromara.ai.mapper.AiTicketDraftMapper;
+import org.dromara.call.domain.CallSession;
+import org.dromara.call.mapper.CallSessionMapper;
+import org.dromara.common.core.exception.ServiceException;
+import org.dromara.common.json.utils.JsonUtils;
+import org.dromara.common.satoken.utils.LoginHelper;
+import org.dromara.common.tenant.helper.TenantHelper;
+import org.dromara.customer.ticket.domain.Ticket;
+import org.dromara.customer.ticket.domain.TicketProcessEvent;
+import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
+import org.dromara.customer.water.domain.dto.WaterVisitPolicyDtos;
+import org.dromara.customer.water.client.WaterHttpClient;
+import org.dromara.customer.water.client.WaterMockClient;
+import org.dromara.customer.water.domain.WaterIntegrationConfig;
+import org.dromara.customer.water.domain.WaterQueryLog;
+import org.dromara.customer.water.domain.WaterTicketDispatch;
+import org.dromara.customer.water.domain.dto.WaterDtos;
+import org.dromara.customer.water.mapper.WaterIntegrationConfigMapper;
+import org.dromara.customer.water.mapper.WaterQueryLogMapper;
+import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
+import org.dromara.customer.water.support.WaterDefaults;
+import org.dromara.customer.water.support.WaterVisitSupport;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
+
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Pattern;
+
+@Service
+@RequiredArgsConstructor
+public class WaterIntegrationService {
+    private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final String SECRET_MASK = "********";
+
+    private final WaterIntegrationConfigMapper configMapper;
+    private final WaterTicketDispatchMapper dispatchMapper;
+    private final org.dromara.customer.water.mapper.WaterTicketSecondaryOpMapper secondaryOpMapper;
+    private final WaterQueryLogMapper queryLogMapper;
+    private final TicketMapper ticketMapper;
+    private final TicketProcessEventMapper ticketProcessEventMapper;
+    private final CallSessionMapper callSessionMapper;
+    private final AiTicketDraftMapper aiTicketDraftMapper;
+    private final AiRealtimeCallSessionMapper aiRealtimeCallSessionMapper;
+    private final AiCallTranscriptSegmentMapper aiCallTranscriptSegmentMapper;
+    private final WaterMockClient mockClient;
+    private final WaterHttpClient httpClient;
+    private final WaterVisitPolicyService waterVisitPolicyService;
+    private final WaterVisitLexicon waterVisitLexicon;
+
+    public WaterDtos.ConfigView getConfig() {
+        return toView(requireConfig());
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterDtos.ConfigView saveConfig(WaterDtos.ConfigSaveRequest request) {
+        WaterIntegrationConfig config = requireConfig();
+        if (!"MOCK".equalsIgnoreCase(request.getMode()) && !"REAL".equalsIgnoreCase(request.getMode())) {
+            throw new ServiceException("mode 仅支持 MOCK 或 REAL");
+        }
+        config.setMode(request.getMode().toUpperCase());
+        config.setBaseUrl(request.getBaseUrl() == null ? "" : request.getBaseUrl().trim());
+        config.setTimeoutMs(request.getTimeoutMs() == null ? 8000 : request.getTimeoutMs());
+        config.setAuthType(request.getAuthType() == null ? "BEARER" : request.getAuthType().toUpperCase());
+        if (StringUtils.hasText(request.getAuthSecret()) && !SECRET_MASK.equals(request.getAuthSecret())) {
+            config.setAuthSecret(request.getAuthSecret().trim());
+        }
+        if (StringUtils.hasText(request.getCallbackSecret()) && !SECRET_MASK.equals(request.getCallbackSecret())) {
+            config.setCallbackSecret(request.getCallbackSecret().trim());
+        }
+        List<WaterDtos.EndpointConfig> endpoints = request.getEndpoints() == null || request.getEndpoints().isEmpty()
+            ? WaterDefaults.endpoints()
+            : mergeEndpoints(request.getEndpoints());
+        config.setEndpointsJson(JsonUtils.toJsonString(endpoints));
+        List<WaterDtos.ForceHumanRule> rules = request.getForceHumanRules() == null || request.getForceHumanRules().isEmpty()
+            ? WaterDefaults.forceHumanRules()
+            : sanitizeForceHumanRules(request.getForceHumanRules());
+        config.setForceHumanRulesJson(JsonUtils.toJsonString(rules));
+        configMapper.updateById(config);
+        return toView(config);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterDtos.ConfigView resetConfig() {
+        WaterIntegrationConfig config = requireConfig();
+        config.setMode("REAL");
+        config.setBaseUrl("https://water-customer.example.com/api");
+        config.setTimeoutMs(8000);
+        config.setAuthType("BEARER");
+        config.setAuthSecret(null);
+        config.setCallbackSecret(null);
+        config.setEndpointsJson(JsonUtils.toJsonString(WaterDefaults.endpoints()));
+        config.setForceHumanRulesJson(JsonUtils.toJsonString(WaterDefaults.forceHumanRules()));
+        configMapper.updateById(config);
+        return toView(config);
+    }
+
+    /** 坐席弹屏：转人工交接上下文（AI小结/来源/强制人工识别） */
+    public WaterDtos.CallHandoffContext resolveHandoff(String businessCallId, String phoneHint) {
+        WaterDtos.CallHandoffContext ctx = new WaterDtos.CallHandoffContext();
+        ctx.setBusinessCallId(businessCallId);
+        ctx.setCallSource("USER");
+        ctx.setCallSourceLabel("用户来电");
+        ctx.setForceHuman(false);
+
+        CallSession call = null;
+        if (StringUtils.hasText(businessCallId)) {
+            call = callSessionMapper.selectOne(new LambdaQueryWrapper<CallSession>()
+                .eq(CallSession::getBusinessCallId, businessCallId)
+                .orderByDesc(CallSession::getId)
+                .last("LIMIT 1"));
+        }
+        String caller = call != null ? call.getCallerNumber() : null;
+        String called = call != null ? call.getCalledNumber() : null;
+        if (!StringUtils.hasText(caller)) {
+            caller = phoneHint;
+        }
+        ctx.setCallerNumber(caller);
+        ctx.setCalledNumber(called);
+
+        WaterDtos.ForceHumanRule matched = matchForceHumanRule(caller, called);
+        if (matched != null) {
+            ctx.setForceHuman(true);
+            ctx.setCallSource(matched.getCallSource());
+            ctx.setCallSourceLabel(StringUtils.hasText(matched.getLabel()) ? matched.getLabel() : callSourceLabel(matched.getCallSource()));
+            ctx.setForceHumanHint(matched.getHint());
+        }
+
+        AiRealtimeCallSession aiSession = null;
+        if (StringUtils.hasText(businessCallId)) {
+            aiSession = aiRealtimeCallSessionMapper.selectOne(new LambdaQueryWrapper<AiRealtimeCallSession>()
+                .eq(AiRealtimeCallSession::getBusinessCallId, businessCallId)
+                .orderByDesc(AiRealtimeCallSession::getId)
+                .last("LIMIT 1"));
+        }
+        if (aiSession != null) {
+            ctx.setFromAiTransfer(true);
+            String reason = transferReasonText(aiSession.getFailureReason());
+            if (StringUtils.hasText(reason)) {
+                ctx.setTransferReason(reason);
+            } else if (Boolean.TRUE.equals(ctx.getForceHuman())) {
+                ctx.setTransferReason("强制转人工来源，智能客服不展开问答");
+            } else {
+                ctx.setTransferReason("智能客服已转人工");
+            }
+        } else if (Boolean.TRUE.equals(ctx.getForceHuman())) {
+            ctx.setFromAiTransfer(false);
+            ctx.setTransferReason(StringUtils.hasText(ctx.getForceHumanHint())
+                ? ctx.getForceHumanHint()
+                : "该来源应直达人工坐席");
+        }
+
+        AiTicketDraft draft = null;
+        if (StringUtils.hasText(businessCallId)) {
+            draft = aiTicketDraftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
+                .eq(AiTicketDraft::getSourceCallId, businessCallId)
+                .orderByDesc(AiTicketDraft::getId)
+                .last("LIMIT 1"));
+        }
+        if (draft != null) {
+            ctx.setDraftId(draft.getId());
+            ctx.setDraftTitle(draft.getTitle());
+            if (StringUtils.hasText(draft.getSummary())) {
+                ctx.setSummary(draft.getSummary());
+            }
+            Map<String, Object> form = parseDraftForm(draft.getFormDataJson());
+            ctx.setSuggestedBizCategory(textOf(form, "bizCategory", "level1", "业务类别", "一级类型"));
+            ctx.setSuggestedBizTopic(textOf(form, "bizTopic", "level2", "业务主题", "二级主题"));
+            // 转办部门：优先草稿表独立字段（与正式工单 assign_dept 分离），再回退 formDataJson
+            String draftDeptCode = StringUtils.hasText(draft.getSuggestedDeptCode())
+                ? draft.getSuggestedDeptCode()
+                : textOf(form, "suggestedDeptCode", "assignDeptCode", "转办部门编码");
+            String draftDeptName = StringUtils.hasText(draft.getSuggestedDeptName())
+                ? draft.getSuggestedDeptName()
+                : textOf(form, "suggestedDeptName", "assignDeptName", "转办部门");
+            ctx.setSuggestedDeptCode(draftDeptCode);
+            ctx.setSuggestedDeptName(draftDeptName);
+            ctx.setSuggestedUrgency(textOf(form, "urgency", "urgencyName", "紧急程度"));
+            ctx.setSourceRefNo(textOf(form, "sourceRefNo", "来源单号", "12345单号"));
+            ctx.setAccountNo(textOf(form, "accountNo", "户号"));
+            String formSource = textOf(form, "callSource", "来电来源");
+            if (StringUtils.hasText(formSource) && !Boolean.TRUE.equals(ctx.getForceHuman())) {
+                ctx.setCallSource(formSource);
+                ctx.setCallSourceLabel(callSourceLabel(formSource));
+            }
+        }
+
+        if (StringUtils.hasText(businessCallId)) {
+            List<AiCallTranscriptSegment> segments = aiCallTranscriptSegmentMapper.selectList(
+                new LambdaQueryWrapper<AiCallTranscriptSegment>()
+                    .eq(AiCallTranscriptSegment::getBusinessCallId, businessCallId)
+                    .last("ORDER BY IFNULL(message_time, create_time) ASC, id ASC LIMIT 40"));
+            ctx.setConversationTurns(segments.size());
+            ctx.setHasAiConversation(!segments.isEmpty());
+            if (!StringUtils.hasText(ctx.getSummary()) && !segments.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                int used = 0;
+                for (int i = Math.max(0, segments.size() - 8); i < segments.size(); i++) {
+                    AiCallTranscriptSegment seg = segments.get(i);
+                    if (!StringUtils.hasText(seg.getTextContent())) {
+                        continue;
+                    }
+                    String speaker = switch (String.valueOf(seg.getSpeaker() == null ? "" : seg.getSpeaker()).toUpperCase()) {
+                        case "CUSTOMER" -> "客户";
+                        case "AGENT" -> "坐席";
+                        case "AI" -> "智能体";
+                        case "SYSTEM" -> "系统";
+                        default -> "通话方";
+                    };
+                    if (sb.length() > 0) {
+                        sb.append(' ');
+                    }
+                    sb.append(speaker).append('：').append(seg.getTextContent().trim());
+                    used++;
+                    if (used >= 6 || sb.length() > 360) {
+                        break;
+                    }
+                }
+                if (sb.length() > 0) {
+                    ctx.setSummary(sb.toString());
+                }
+            }
+        }
+        if (!StringUtils.hasText(ctx.getCallSourceLabel())) {
+            ctx.setCallSourceLabel(callSourceLabel(ctx.getCallSource()));
+        }
+        return ctx;
+    }
+
+    public WaterDtos.AccountByPhoneResult accountByPhone(String phone, WaterDtos.QueryContext ctx) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "accountByPhone");
+        WaterDtos.AccountByPhoneResult result = isMock(config)
+            ? mockClient.accountByPhone(phone)
+            : httpClient.accountByPhone(config, phone);
+        writeQueryLog("accountByPhone", phone, result.getAccountNo(),
+            ctx, result.getAccountNo() != null ? "HIT" : "MISS",
+            result.getAccountNo() != null, (int) (System.currentTimeMillis() - start), result);
+        return result;
+    }
+
+    public WaterDtos.AccountProfile accountProfile(String accountNo, WaterDtos.QueryContext ctx) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "accountProfile");
+        WaterDtos.AccountProfile result = isMock(config)
+            ? mockClient.accountProfile(accountNo)
+            : httpClient.accountProfile(config, accountNo);
+        writeQueryLog("accountProfile", ctx == null ? null : ctx.getPhone(), accountNo,
+            ctx, "OK", true, (int) (System.currentTimeMillis() - start), result);
+        return result;
+    }
+
+    public WaterDtos.BillingResult billing(String accountNo, String channel, WaterDtos.QueryContext ctx) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "billing");
+        WaterDtos.BillingResult result = isMock(config)
+            ? mockClient.billing(accountNo)
+            : httpClient.billing(config, accountNo, channel);
+        writeQueryLog("billing", ctx == null ? null : ctx.getPhone(), accountNo,
+            ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
+            (int) (System.currentTimeMillis() - start), Map.of(
+                "responseCode", result.getResponseCode(),
+                "balance", result.getBalance()
+            ));
+        return result;
+    }
+
+    public WaterDtos.OutageResult outage(String accountNo, WaterDtos.QueryContext ctx) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "outage");
+        WaterDtos.OutageResult result = isMock(config)
+            ? mockClient.outage(accountNo)
+            : httpClient.outage(config, accountNo);
+        writeQueryLog("outage", ctx == null ? null : ctx.getPhone(), accountNo,
+            ctx, Boolean.TRUE.equals(result.getHasOutage()) ? "HAS_OUTAGE" : "NO_OUTAGE",
+            true, (int) (System.currentTimeMillis() - start),
+            Map.of("hasOutage", result.getHasOutage()));
+        return result;
+    }
+
+    public List<WaterDtos.DepartmentNode> departments() {
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "departments");
+        return isMock(config) ? mockClient.departments() : httpClient.departments(config);
+    }
+
+    /** 平台传业务参数，客户回推荐转办部门 */
+    public WaterDtos.DepartmentSuggestResult suggestDepartment(WaterDtos.DepartmentSuggestRequest request) {
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "departmentSuggest");
+        WaterDtos.DepartmentSuggestRequest payload = request == null ? new WaterDtos.DepartmentSuggestRequest() : request;
+        return isMock(config) ? mockClient.suggestDepartment(payload) : httpClient.suggestDepartment(config, payload);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    /**
+     * 二次操作同步客户二级系统：催办/重发/终止/跟进。
+     * 本地子表由工单过程服务写入后调用本方法。
+     */
+    public WaterDtos.TicketSecondaryOpResult pushSecondaryOp(WaterDtos.TicketSecondaryOpRequest request) {
+        if (request == null || !StringUtils.hasText(request.getOpType()) || !StringUtils.hasText(request.getTicketNo())) {
+            throw new ServiceException("二次操作缺少 opType 或 ticketNo");
+        }
+        String op = request.getOpType().trim().toUpperCase();
+        String apiKey = switch (op) {
+            case "URGE" -> "ticketUrge";
+            case "RESEND" -> "ticketResend";
+            case "TERMINATE" -> "ticketTerminate";
+            case "FOLLOW" -> "ticketFollow";
+            default -> throw new ServiceException("不支持的二次操作: " + op);
+        };
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, apiKey);
+        request.setOpType(op);
+        if (!StringUtils.hasText(request.getOperatedAt())) {
+            request.setOperatedAt(LocalDateTime.now().format(TS));
+        }
+        return isMock(config)
+            ? mockClient.ticketSecondaryOp(request)
+            : httpClient.ticketSecondaryOp(config, apiKey, request);
+    }
+
+    public WaterDtos.TicketPushResult pushTicket(WaterDtos.TicketPushRequest request) {
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "ticketPush");
+        Ticket ticket = findTicketByNo(request.getTicketNo());
+        if (ticket != null) {
+            request.setTicketId(ticket.getId());
+            if (!StringUtils.hasText(request.getCallerNumber())) {
+                request.setCallerNumber(ticket.getCallerNumber());
+            }
+            if (!StringUtils.hasText(request.getAccountNo())) {
+                request.setAccountNo(ticket.getAccountNo());
+            }
+            if (!StringUtils.hasText(request.getSuggestedDeptCode()) && StringUtils.hasText(ticket.getAssignDeptCode())) {
+                request.setSuggestedDeptCode(ticket.getAssignDeptCode());
+                request.setSuggestedDeptName(ticket.getAssignDeptName());
+            }
+        }
+        if (!StringUtils.hasText(request.getPushedAt())) {
+            request.setPushedAt(LocalDateTime.now().format(TS));
+        }
+        WaterDtos.TicketPushResult result = isMock(config)
+            ? mockClient.ticketPush(request)
+            : httpClient.ticketPush(config, request);
+        if (Boolean.TRUE.equals(result.getAccepted()) && StringUtils.hasText(result.getExternalTicketNo())) {
+            upsertDispatchAfterPush(ticket, request, result);
+        }
+        return result;
+    }
+
+    public WaterDtos.DispatchStatusView getDispatch(String ticketNo, String externalTicketNo) {
+        WaterTicketDispatch entity = findDispatch(ticketNo, externalTicketNo);
+        return entity == null ? null : toDispatchView(entity);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterDtos.DispatchStatusView queryStatus(String ticketNo, String externalTicketNo) {
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "ticketStatus");
+        WaterTicketDispatch local = findDispatch(ticketNo, externalTicketNo);
+        String ext = externalTicketNo;
+        if (!StringUtils.hasText(ext) && local != null) {
+            ext = local.getExternalTicketNo();
+        }
+        WaterDtos.DispatchStatusView remote = isMock(config)
+            ? (local != null ? toDispatchView(local) : mockClient.ticketStatus(ticketNo, ext))
+            : httpClient.ticketStatus(config, ticketNo, ext);
+        return persistDispatchFromRemote(remote, false);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterDtos.DispatchStatusView applyCallback(String tenantId, String callbackSecret, WaterDtos.DispatchStatusView payload) {
+        if (!StringUtils.hasText(tenantId)) {
+            throw new ServiceException("缺少租户 X-Tenant-Id");
+        }
+        return TenantHelper.dynamic(tenantId, () -> {
+            WaterIntegrationConfig config = requireConfig();
+            ensureEnabled(config, "ticketCallback");
+            String expected = config.getCallbackSecret();
+            if (StringUtils.hasText(expected) && !Objects.equals(expected, callbackSecret)) {
+                throw new ServiceException("回调验签失败");
+            }
+            if (payload == null || !StringUtils.hasText(payload.getExternalTicketNo()) && !StringUtils.hasText(payload.getTicketNo())) {
+                throw new ServiceException("回调缺少工单号");
+            }
+            return persistDispatchFromRemote(payload, true);
+        });
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterDtos.DispatchStatusView mockAdvance(String ticketNo) {
+        WaterIntegrationConfig config = requireConfig();
+        if (!isMock(config)) {
+            throw new ServiceException("仅 MOCK 模式支持模拟推进");
+        }
+        WaterTicketDispatch local = findDispatch(ticketNo, null);
+        if (local == null) {
+            throw new ServiceException("尚未推送，无二级状态可推进");
+        }
+        WaterDtos.DispatchStatusView advanced = mockClient.advance(toDispatchView(local));
+        return persistDispatchFromRemote(advanced, true);
+    }
+
+    public WaterDtos.ProbeResult probe(String apiKey) {
+        return probe(apiKey, Map.of());
+    }
+
+    public WaterDtos.ProbeResult probe(String apiKey, Map<String, Object> rawParams) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        WaterDtos.ProbeResult result = new WaterDtos.ProbeResult();
+        result.setMode(config.getMode());
+        result.setApiKey(apiKey);
+        Map<String, Object> params = rawParams == null ? Map.of() : rawParams;
+        result.setRequest(params);
+        try {
+            Object sample = switch (apiKey) {
+                case "accountByPhone" -> accountByPhone(param(params, "phone", "13909710001"), null);
+                case "accountProfile" -> accountProfile(param(params, "accountNo", "0101028831"), null);
+                case "billing" -> billing(param(params, "accountNo", "0101028831"),
+                    param(params, "channel", "CALLCENTER"), null);
+                case "outage" -> outage(param(params, "accountNo", "0101028831"), null);
+                case "departments" -> departments();
+                case "departmentSuggest" -> {
+                    WaterDtos.DepartmentSuggestRequest req = new WaterDtos.DepartmentSuggestRequest();
+                    req.setBizCategory(param(params, "bizCategory", "业务报修"));
+                    req.setBizTopic(param(params, "bizTopic", "管道故障"));
+                    req.setAddress(param(params, "address", "城东区朝阳西路慢车道"));
+                    req.setDistrict(param(params, "district", ""));
+                    req.setAccountNo(param(params, "accountNo", ""));
+                    req.setIssueDescription(param(params, "issueDescription", "管道冒水约两小时"));
+                    req.setSummary(param(params, "summary", ""));
+                    req.setUrgency(param(params, "urgency", "紧急"));
+                    yield suggestDepartment(req);
+                }
+                case "ticketPush" -> {
+                    WaterDtos.TicketPushRequest req = new WaterDtos.TicketPushRequest();
+                    req.setTicketNo(param(params, "ticketNo", "PROBE" + System.currentTimeMillis() % 100000000));
+                    req.setCallerNumber(param(params, "callerNumber", "13909710001"));
+                    req.setAccountNo(param(params, "accountNo", "0101028831"));
+                    req.setAddress(param(params, "address", "城东区五四大街12号"));
+                    req.setContactName(param(params, "contactName", ""));
+                    req.setIssueDescription(param(params, "issueDescription", "配置页连通性试推送"));
+                    req.setUrgency(param(params, "urgency", "普通"));
+                    req.setSuggestedDeptCode(param(params, "suggestedDeptCode", "D220"));
+                    req.setSuggestedDeptName(param(params, "suggestedDeptName", "管网管理部"));
+                    yield pushTicket(req);
+                }
+                case "ticketStatus" -> queryStatus(
+                    param(params, "ticketNo", "DEMO0001"),
+                    blankToNull(param(params, "externalTicketNo", "")));
+                case "ticketUrge", "ticketResend", "ticketTerminate", "ticketFollow" -> {
+                    WaterDtos.TicketSecondaryOpRequest req = new WaterDtos.TicketSecondaryOpRequest();
+                    String op = switch (apiKey) {
+                        case "ticketUrge" -> "URGE";
+                        case "ticketResend" -> "RESEND";
+                        case "ticketTerminate" -> "TERMINATE";
+                        default -> "FOLLOW";
+                    };
+                    req.setOpType(param(params, "opType", op));
+                    req.setTicketNo(param(params, "ticketNo", "DEMO0001"));
+                    req.setExternalTicketNo(param(params, "externalTicketNo", "W2-DEMO0001"));
+                    req.setCallerNumber(param(params, "callerNumber", "13909710001"));
+                    req.setBizCategory(param(params, "bizCategory", "业务咨询"));
+                    req.setBizTopic(param(params, "bizTopic", "停水信息查询"));
+                    req.setDistrict(param(params, "district", "城东区"));
+                    req.setSuggestedDeptCode(param(params, "suggestedDeptCode", "D220"));
+                    req.setSuggestedDeptName(param(params, "suggestedDeptName", "管网管理部"));
+                    req.setContent(param(params, "content", "配置页试调二次操作"));
+                    yield pushSecondaryOp(req);
+                }
+                case "ticketCallback" -> {
+                    WaterDtos.DispatchStatusView cb = new WaterDtos.DispatchStatusView();
+                    cb.setTicketNo(param(params, "ticketNo", "DEMO0001"));
+                    cb.setExternalTicketNo(param(params, "externalTicketNo", "W2-DEMO0001"));
+                    cb.setStatus(param(params, "status", "已签收"));
+                    cb.setSignDept(param(params, "signDept", "管网管理部"));
+                    cb.setSignPerson(param(params, "signPerson", "试调员"));
+                    cb.setSignTime(param(params, "signTime", LocalDateTime.now().format(TS)));
+                    yield persistDispatchFromRemote(cb, true);
+                }
+                default -> throw new ServiceException("未知接口: " + apiKey);
+            };
+            result.setOk(true);
+            result.setMessage("试调成功");
+            result.setSample(sample);
+        } catch (Exception e) {
+            result.setOk(false);
+            result.setMessage(e.getMessage() == null ? "试调失败" : e.getMessage());
+        }
+        result.setElapsedMs((int) (System.currentTimeMillis() - start));
+        return result;
+    }
+
+    private String param(Map<String, Object> params, String key, String defaultValue) {
+        Object value = params.get(key);
+        if (value == null) {
+            return defaultValue;
+        }
+        String text = String.valueOf(value).trim();
+        return text.isEmpty() ? defaultValue : text;
+    }
+
+    private String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private void upsertDispatchAfterPush(Ticket ticket, WaterDtos.TicketPushRequest request, WaterDtos.TicketPushResult result) {
+        WaterTicketDispatch existing = findDispatch(request.getTicketNo(), result.getExternalTicketNo());
+        Date now = new Date();
+        if (existing == null) {
+            existing = new WaterTicketDispatch();
+            existing.setTicketId(ticket == null ? request.getTicketId() : ticket.getId());
+            existing.setTicketNo(request.getTicketNo());
+            existing.setExternalTicketNo(result.getExternalTicketNo());
+            existing.setDispatchStatus("待签收");
+            existing.setPushedAt(now);
+            existing.setRawJson(JsonUtils.toJsonString(result));
+            dispatchMapper.insert(existing);
+        } else {
+            existing.setDispatchStatus("待签收");
+            existing.setPushedAt(now);
+            existing.setExternalTicketNo(result.getExternalTicketNo());
+            if (ticket != null) {
+                existing.setTicketId(ticket.getId());
+            }
+            dispatchMapper.updateById(existing);
+        }
+        if (ticket != null) {
+            ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+                .eq(Ticket::getId, ticket.getId())
+                .set(Ticket::getExternalTicketNo, result.getExternalTicketNo())
+                .set(Ticket::getTicketKind, "formal")
+                .set(StringUtils.hasText(request.getAccountNo()), Ticket::getAccountNo, request.getAccountNo())
+                .set(StringUtils.hasText(request.getSuggestedDeptCode()), Ticket::getAssignDeptCode, request.getSuggestedDeptCode())
+                .set(StringUtils.hasText(request.getSuggestedDeptName()), Ticket::getAssignDeptName, request.getSuggestedDeptName()));
+        }
+    }
+
+    private WaterDtos.DispatchStatusView persistDispatchFromRemote(WaterDtos.DispatchStatusView remote, boolean fromCallback) {
+        if (remote == null) {
+            throw new ServiceException("无状态数据");
+        }
+        WaterTicketDispatch entity = findDispatch(remote.getTicketNo(), remote.getExternalTicketNo());
+        boolean insert = entity == null;
+        if (insert) {
+            entity = new WaterTicketDispatch();
+            entity.setTicketNo(remote.getTicketNo());
+            entity.setExternalTicketNo(StringUtils.hasText(remote.getExternalTicketNo())
+                ? remote.getExternalTicketNo() : "W2-" + remote.getTicketNo());
+        }
+        applyViewToEntity(entity, remote);
+        Date now = new Date();
+        if (fromCallback) {
+            entity.setLastCallbackAt(now);
+        } else {
+            entity.setLastQueryAt(now);
+        }
+        entity.setRawJson(JsonUtils.toJsonString(remote));
+        Ticket ticket = findTicketByNo(entity.getTicketNo());
+        if (ticket != null) {
+            entity.setTicketId(ticket.getId());
+            String status = entity.getDispatchStatus();
+            boolean reported = StringUtils.hasText(status) && status.contains("上报");
+            boolean closedLike = "办结".equals(status) || "已办结".equals(status);
+            boolean shouldSuggest = WaterVisitSupport.isVisitUnset(ticket.getVisitMode())
+                && ((waterVisitPolicyService.isTriggerOnReport() && (reported || closedLike))
+                    || (waterVisitPolicyService.isTriggerOnResolved() && closedLike));
+            WaterVisitPolicyDtos.DecisionView decision = shouldSuggest ? waterVisitPolicyService.decide(ticket) : null;
+            String visitMode = decision == null ? null : WaterVisitSupport.normalizeChannel(decision.getChannel());
+            LambdaUpdateWrapper<Ticket> ticketUpdate = new LambdaUpdateWrapper<Ticket>()
+                .eq(Ticket::getId, ticket.getId())
+                .set(Ticket::getExternalTicketNo, entity.getExternalTicketNo());
+            if (visitMode != null && decision != null) {
+                ticketUpdate.set(Ticket::getVisitMode, visitMode);
+                appendAutoVisitEvent(ticket, visitMode, decision.getReason(), status);
+            }
+            if (("办结".equals(status) || "已办结".equals(status))
+                && ticket.getTicketStatus() != null
+                && ticket.getTicketStatus() != org.dromara.customer.ticket.domain.TicketStatus.CLOSED
+                && ticket.getTicketStatus() != org.dromara.customer.ticket.domain.TicketStatus.RESOLVED) {
+                ticketUpdate.set(Ticket::getTicketStatus, org.dromara.customer.ticket.domain.TicketStatus.RESOLVED)
+                    .set(Ticket::getResolvedAt, now);
+            }
+            ticketMapper.update(null, ticketUpdate);
+        }
+        if (insert) {
+            dispatchMapper.insert(entity);
+        } else {
+            dispatchMapper.updateById(entity);
+        }
+        return toDispatchView(entity);
+    }
+
+    private void applyViewToEntity(WaterTicketDispatch entity, WaterDtos.DispatchStatusView view) {
+        if (StringUtils.hasText(view.getStatus())) {
+            entity.setDispatchStatus(view.getStatus());
+        }
+        entity.setSignDept(first(view.getSignDept(), entity.getSignDept()));
+        entity.setSignPerson(first(view.getSignPerson(), entity.getSignPerson()));
+        entity.setSignTime(parseDate(view.getSignTime(), entity.getSignTime()));
+        entity.setAssignTime(parseDate(view.getAssignTime(), entity.getAssignTime()));
+        entity.setResponsiblePerson(first(view.getResponsiblePerson(), entity.getResponsiblePerson()));
+        entity.setResponsiblePhone(first(view.getResponsiblePhone(), entity.getResponsiblePhone()));
+        entity.setExpectedArrivalTime(parseDate(view.getExpectedArrivalTime(), entity.getExpectedArrivalTime()));
+        entity.setExpectedArrivalNote(first(view.getExpectedArrivalNote(), entity.getExpectedArrivalNote()));
+        entity.setActualArrivalTime(parseDate(view.getActualArrivalTime(), entity.getActualArrivalTime()));
+        entity.setActualArrivalSystemTime(parseDate(view.getActualArrivalSystemTime(), entity.getActualArrivalSystemTime()));
+        entity.setEventCause(first(view.getEventCause(), entity.getEventCause()));
+        entity.setHandleMeasure(first(view.getHandleMeasure(), entity.getHandleMeasure()));
+        entity.setHandleResult(first(view.getHandleResult(), entity.getHandleResult()));
+        entity.setAttachments(first(view.getAttachments(), entity.getAttachments()));
+        entity.setReportTime(parseDate(view.getReportTime(), entity.getReportTime()));
+        entity.setReporter(first(view.getReporter(), entity.getReporter()));
+        entity.setArrivalOnTime(first(view.getArrivalOnTime(), entity.getArrivalOnTime()));
+        entity.setOvertime(first(view.getOvertime(), entity.getOvertime()));
+        entity.setQualified(first(view.getQualified(), entity.getQualified()));
+        entity.setResent(first(view.getResent(), entity.getResent()));
+        entity.setIsTerminated(first(view.getTerminated(), entity.getIsTerminated()));
+        entity.setUrged(first(view.getUrged(), entity.getUrged()));
+        entity.setMisjudged(first(view.getMisjudged(), entity.getMisjudged()));
+        entity.setCloseTime(parseDate(view.getCloseTime(), entity.getCloseTime()));
+        entity.setCloser(first(view.getCloser(), entity.getCloser()));
+        if (view.getWorkHours() != null) {
+            entity.setWorkHours(view.getWorkHours());
+        }
+        entity.setSatisfaction(first(view.getSatisfaction(), entity.getSatisfaction()));
+        entity.setResponsibility(first(view.getResponsibility(), entity.getResponsibility()));
+        entity.setUserOpinion(first(view.getUserOpinion(), entity.getUserOpinion()));
+        entity.setRemark(first(view.getRemark(), entity.getRemark()));
+    }
+
+    private WaterDtos.DispatchStatusView toDispatchView(WaterTicketDispatch entity) {
+        WaterDtos.DispatchStatusView view = new WaterDtos.DispatchStatusView();
+        view.setTicketId(entity.getTicketId());
+        view.setTicketNo(entity.getTicketNo());
+        view.setExternalTicketNo(entity.getExternalTicketNo());
+        view.setStatus(entity.getDispatchStatus());
+        view.setSignDept(entity.getSignDept());
+        view.setSignPerson(entity.getSignPerson());
+        view.setSignTime(formatDate(entity.getSignTime()));
+        view.setAssignTime(formatDate(entity.getAssignTime()));
+        view.setResponsiblePerson(entity.getResponsiblePerson());
+        view.setResponsiblePhone(entity.getResponsiblePhone());
+        view.setExpectedArrivalTime(formatDate(entity.getExpectedArrivalTime()));
+        view.setExpectedArrivalNote(entity.getExpectedArrivalNote());
+        view.setActualArrivalTime(formatDate(entity.getActualArrivalTime()));
+        view.setActualArrivalSystemTime(formatDate(entity.getActualArrivalSystemTime()));
+        view.setEventCause(entity.getEventCause());
+        view.setHandleMeasure(entity.getHandleMeasure());
+        view.setHandleResult(entity.getHandleResult());
+        view.setAttachments(entity.getAttachments());
+        view.setReportTime(formatDate(entity.getReportTime()));
+        view.setReporter(entity.getReporter());
+        view.setArrivalOnTime(entity.getArrivalOnTime());
+        view.setOvertime(entity.getOvertime());
+        view.setQualified(entity.getQualified());
+        view.setResent(entity.getResent());
+        view.setTerminated(entity.getIsTerminated());
+        view.setUrged(entity.getUrged());
+        view.setMisjudged(entity.getMisjudged());
+        view.setCloseTime(formatDate(entity.getCloseTime()));
+        view.setCloser(entity.getCloser());
+        view.setWorkHours(entity.getWorkHours());
+        view.setSatisfaction(entity.getSatisfaction());
+        view.setResponsibility(entity.getResponsibility());
+        view.setUserOpinion(entity.getUserOpinion());
+        view.setRemark(entity.getRemark());
+        Date updated = entity.getUpdateTime() != null ? entity.getUpdateTime() : entity.getCreateTime();
+        view.setUpdatedAt(formatDate(updated));
+        return view;
+    }
+
+    private WaterTicketDispatch findDispatch(String ticketNo, String externalTicketNo) {
+        LambdaQueryWrapper<WaterTicketDispatch> wrapper = new LambdaQueryWrapper<>();
+        if (StringUtils.hasText(externalTicketNo)) {
+            wrapper.eq(WaterTicketDispatch::getExternalTicketNo, externalTicketNo);
+        } else if (StringUtils.hasText(ticketNo)) {
+            wrapper.eq(WaterTicketDispatch::getTicketNo, ticketNo);
+        } else {
+            return null;
+        }
+        wrapper.last("LIMIT 1");
+        return dispatchMapper.selectOne(wrapper);
+    }
+
+    private Ticket findTicketByNo(String ticketNo) {
+        if (!StringUtils.hasText(ticketNo)) {
+            return null;
+        }
+        return ticketMapper.selectOne(new LambdaQueryWrapper<Ticket>()
+            .eq(Ticket::getTicketNo, ticketNo)
+            .last("LIMIT 1"));
+    }
+
+    private void writeQueryLog(String queryType, String phone, String accountNo, WaterDtos.QueryContext ctx,
+                               String resultCode, boolean hit, int elapsedMs, Object detail) {
+        WaterQueryLog log = new WaterQueryLog();
+        log.setQueryType(queryType);
+        log.setPhone(phone);
+        log.setAccountNo(accountNo);
+        log.setResultCode(resultCode);
+        log.setHit(hit);
+        log.setElapsedMs(elapsedMs);
+        if (ctx != null) {
+            log.setSourceCallId(ctx.getSourceCallId());
+            log.setDistrict(ctx.getDistrict());
+            if (!StringUtils.hasText(log.getPhone())) {
+                log.setPhone(ctx.getPhone());
+            }
+        }
+        try {
+            if (LoginHelper.isLogin()) {
+                log.setAgentUserId(LoginHelper.getUserId());
+            }
+        } catch (Exception ignored) {
+            // anonymous probe
+        }
+        if (detail != null) {
+            log.setDetailJson(JsonUtils.toJsonString(detail));
+        }
+        queryLogMapper.insert(log);
+    }
+
+    private WaterIntegrationConfig requireConfig() {
+        WaterIntegrationConfig config = configMapper.selectOne(new LambdaQueryWrapper<WaterIntegrationConfig>().last("LIMIT 1"));
+        if (config != null) {
+            return config;
+        }
+        config = new WaterIntegrationConfig();
+        config.setMode("REAL");
+        config.setBaseUrl("https://water-customer.example.com/api");
+        config.setTimeoutMs(8000);
+        config.setAuthType("BEARER");
+        config.setEndpointsJson(JsonUtils.toJsonString(WaterDefaults.endpoints()));
+        config.setForceHumanRulesJson(JsonUtils.toJsonString(WaterDefaults.forceHumanRules()));
+        configMapper.insert(config);
+        return config;
+    }
+
+    private WaterDtos.ConfigView toView(WaterIntegrationConfig config) {
+        WaterDtos.ConfigView view = new WaterDtos.ConfigView();
+        view.setMode(config.getMode());
+        view.setBaseUrl(config.getBaseUrl());
+        view.setTimeoutMs(config.getTimeoutMs());
+        view.setAuthType(config.getAuthType());
+        boolean authSet = StringUtils.hasText(config.getAuthSecret());
+        boolean cbSet = StringUtils.hasText(config.getCallbackSecret());
+        view.setAuthSecretSet(authSet);
+        view.setCallbackSecretSet(cbSet);
+        view.setAuthSecret(authSet ? SECRET_MASK : "");
+        view.setCallbackSecret(cbSet ? SECRET_MASK : "");
+        view.setEndpoints(mergeEndpoints(httpClient.parseEndpoints(config.getEndpointsJson())));
+        view.setForceHumanRules(parseForceHumanRules(config.getForceHumanRulesJson()));
+        view.setUpdatedAt(formatDate(config.getUpdateTime() != null ? config.getUpdateTime() : config.getCreateTime()));
+        return view;
+    }
+
+    private List<WaterDtos.ForceHumanRule> parseForceHumanRules(String json) {
+        if (!StringUtils.hasText(json)) {
+            return new ArrayList<>(WaterDefaults.forceHumanRules());
+        }
+        try {
+            List<WaterDtos.ForceHumanRule> parsed = JsonUtils.parseArray(json, WaterDtos.ForceHumanRule.class);
+            if (parsed == null || parsed.isEmpty()) {
+                return new ArrayList<>(WaterDefaults.forceHumanRules());
+            }
+            return sanitizeForceHumanRules(parsed);
+        } catch (Exception ignored) {
+            return new ArrayList<>(WaterDefaults.forceHumanRules());
+        }
+    }
+
+    private List<WaterDtos.ForceHumanRule> sanitizeForceHumanRules(List<WaterDtos.ForceHumanRule> incoming) {
+        List<WaterDtos.ForceHumanRule> list = new ArrayList<>();
+        for (WaterDtos.ForceHumanRule item : incoming) {
+            if (item == null || !StringUtils.hasText(item.getPattern())) {
+                continue;
+            }
+            WaterDtos.ForceHumanRule rule = new WaterDtos.ForceHumanRule();
+            rule.setEnabled(item.getEnabled() == null || item.getEnabled());
+            String field = item.getMatchField() == null ? "ANY" : item.getMatchField().trim().toUpperCase();
+            if (!List.of("CALLER", "CALLED", "ANY").contains(field)) {
+                field = "ANY";
+            }
+            rule.setMatchField(field);
+            rule.setPattern(item.getPattern().trim());
+            String source = StringUtils.hasText(item.getCallSource()) ? item.getCallSource().trim().toUpperCase() : "USER";
+            rule.setCallSource(source);
+            rule.setLabel(StringUtils.hasText(item.getLabel()) ? item.getLabel().trim() : callSourceLabel(source));
+            rule.setHint(item.getHint());
+            list.add(rule);
+        }
+        return list.isEmpty() ? new ArrayList<>(WaterDefaults.forceHumanRules()) : list;
+    }
+
+    private WaterDtos.ForceHumanRule matchForceHumanRule(String caller, String called) {
+        for (WaterDtos.ForceHumanRule rule : parseForceHumanRules(requireConfig().getForceHumanRulesJson())) {
+            if (rule.getEnabled() != null && !rule.getEnabled()) {
+                continue;
+            }
+            String field = rule.getMatchField() == null ? "ANY" : rule.getMatchField();
+            boolean hit = switch (field) {
+                case "CALLER" -> numberMatches(caller, rule.getPattern());
+                case "CALLED" -> numberMatches(called, rule.getPattern());
+                default -> numberMatches(caller, rule.getPattern()) || numberMatches(called, rule.getPattern());
+            };
+            if (hit) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    private boolean numberMatches(String number, String pattern) {
+        if (!StringUtils.hasText(number) || !StringUtils.hasText(pattern)) {
+            return false;
+        }
+        String value = number.trim();
+        String expr = pattern.trim();
+        if (expr.startsWith("regex:")) {
+            try {
+                return Pattern.compile(expr.substring("regex:".length()), Pattern.CASE_INSENSITIVE).matcher(value).find();
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        return value.contains(expr);
+    }
+
+    private String callSourceLabel(String source) {
+        return waterVisitLexicon.callSourceLabel(source);
+    }
+
+    private String transferReasonText(String failureReason) {
+        if (!StringUtils.hasText(failureReason)) {
+            return null;
+        }
+        String reason = failureReason.trim();
+        if (reason.contains("TRANSFER") || reason.contains("转人工")) {
+            return "智能客服已转人工：" + reason;
+        }
+        return reason;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseDraftForm(String json) {
+        if (!StringUtils.hasText(json)) {
+            return Map.of();
+        }
+        try {
+            Map<String, Object> map = JsonUtils.parseObject(json, Map.class);
+            return map == null ? Map.of() : map;
+        } catch (Exception ignored) {
+            return Map.of();
+        }
+    }
+
+    private String textOf(Map<String, Object> form, String... keys) {
+        if (form == null || form.isEmpty()) {
+            return null;
+        }
+        for (String key : keys) {
+            Object value = form.get(key);
+            if (value == null) {
+                continue;
+            }
+            String text = String.valueOf(value).trim();
+            if (!text.isEmpty() && !"null".equalsIgnoreCase(text)) {
+                return text;
+            }
+        }
+        return null;
+    }
+
+    private List<WaterDtos.EndpointConfig> mergeEndpoints(List<WaterDtos.EndpointConfig> incoming) {
+        Map<String, WaterDtos.EndpointConfig> defaults = new java.util.LinkedHashMap<>();
+        for (WaterDtos.EndpointConfig item : WaterDefaults.endpoints()) {
+            defaults.put(item.getKey(), item);
+        }
+        for (WaterDtos.EndpointConfig item : incoming) {
+            if (item == null || !StringUtils.hasText(item.getKey())) {
+                continue;
+            }
+            WaterDtos.EndpointConfig base = defaults.getOrDefault(item.getKey(), item);
+            WaterDtos.EndpointConfig merged = new WaterDtos.EndpointConfig();
+            merged.setKey(item.getKey());
+            merged.setName(StringUtils.hasText(item.getName()) ? item.getName() : base.getName());
+            merged.setEnabled(item.getEnabled() == null || item.getEnabled());
+            merged.setPath(StringUtils.hasText(item.getPath()) ? item.getPath() : base.getPath());
+            merged.setDirection(StringUtils.hasText(item.getDirection()) ? item.getDirection() : base.getDirection());
+            defaults.put(item.getKey(), merged);
+        }
+        return List.copyOf(defaults.values());
+    }
+
+    private void ensureEnabled(WaterIntegrationConfig config, String apiKey) {
+        if (!httpClient.endpointEnabled(config, apiKey)) {
+            throw new ServiceException("接口已停用：" + apiKey);
+        }
+    }
+
+    private boolean isMock(WaterIntegrationConfig config) {
+        return config.getMode() != null && "MOCK".equalsIgnoreCase(config.getMode());
+    }
+
+    private String first(String preferred, String fallback) {
+        return StringUtils.hasText(preferred) ? preferred : fallback;
+    }
+
+    private String formatDate(Date date) {
+        if (date == null) {
+            return null;
+        }
+        return LocalDateTime.ofInstant(date.toInstant(), ZoneId.systemDefault()).format(TS);
+    }
+
+    private Date parseDate(String text, Date fallback) {
+        if (!StringUtils.hasText(text)) {
+            return fallback;
+        }
+        try {
+            String normalized = text.contains("T") ? text.replace('T', ' ').substring(0, Math.min(19, text.length())) : text;
+            LocalDateTime ldt = LocalDateTime.parse(normalized.length() >= 19 ? normalized.substring(0, 19) : normalized, TS);
+            return Date.from(ldt.atZone(ZoneId.systemDefault()).toInstant());
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private void appendAutoVisitEvent(Ticket ticket, String visitMode, String reason, String dispatchStatus) {
+        TicketProcessEvent event = new TicketProcessEvent();
+        event.setTicketId(ticket.getId());
+        event.setTicketNo(ticket.getTicketNo());
+        event.setEventType("VISIT");
+        event.setTitle("回访分流（策略自动）");
+        event.setContent("对接状态「" + (StringUtils.hasText(dispatchStatus) ? dispatchStatus : "-")
+            + "」触发建议：" + WaterVisitSupport.modeLabel(visitMode)
+            + (StringUtils.hasText(reason) ? "。" + reason : ""));
+        event.setExtraJson(JsonUtils.toJsonString(Map.of(
+            "visitMode", visitMode,
+            "auto", true,
+            "reason", reason == null ? "" : reason,
+            "dispatchStatus", dispatchStatus == null ? "" : dispatchStatus
+        )));
+        event.setOperatorId(0L);
+        event.setOperatorName("系统");
+        ticketProcessEventMapper.insert(event);
+    }
+}

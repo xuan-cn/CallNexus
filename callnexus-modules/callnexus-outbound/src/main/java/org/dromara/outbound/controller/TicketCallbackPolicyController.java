@@ -2,6 +2,7 @@ package org.dromara.outbound.controller;
 
 import cn.dev33.satoken.annotation.SaCheckLogin;
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -14,7 +15,10 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 @SaCheckLogin
-@SaCheckPermission("callcenter:auto-outbound-task:update")
+@SaCheckPermission(value = {
+    "callcenter:auto-outbound-task:update",
+    "callcenter:water:biz-config"
+}, mode = SaMode.OR)
 @RestController
 @RequestMapping("/api/v1/form-templates/{templateId}/callback-policy")
 @RequiredArgsConstructor

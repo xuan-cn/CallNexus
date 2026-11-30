@@ -55,3 +55,8 @@ nbdist/
 .env
 .env.*
 !.env.*.example
+
+# Local ops / HA scratch (do not commit with hotline feature)
+/scripts/
+/ha/
+/tmp_*.py

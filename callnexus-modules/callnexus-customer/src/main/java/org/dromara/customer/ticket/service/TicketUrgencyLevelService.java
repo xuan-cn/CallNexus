@@ -119,7 +119,7 @@ public class TicketUrgencyLevelService {
                 insertDefault("NORMAL", "普通", 10, "#909399", true, 10);
                 insertDefault("MEDIUM", "较急", 30, "#409EFF", false, 20);
                 insertDefault("URGENT", "紧急", 60, "#E6A23C", false, 30);
-                insertDefault("CRITICAL", "特急", 100, "#F56C6C", false, 40);
+                insertDefault("CRITICAL", "非常紧急", 100, "#F56C6C", false, 40);
             } catch (DuplicateKeyException ignored) {
                 // Another request initialized the tenant at the same time.
             }

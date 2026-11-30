@@ -177,6 +177,9 @@ public class TicketCallbackService {
     public void enqueueAutomatic(Long ticketId, LocalDateTime now) {
         Ticket ticket = lockTicket(ticketId);
         if (ticket == null || !resolved(ticket.getTicketStatus()) || ticket.getResolvedAt() == null) return;
+        if (isConsultationTicket(ticket) && !"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+            return;
+        }
         LocalDateTime cycle = cycle(ticket);
         Policy policy = policy(ticket.getTemplateId());
         if (policy == null || !"AUTO".equals(policy.mode()) || !cycle.isAfter(policy.enabledSince())
@@ -184,13 +187,82 @@ public class TicketCallbackService {
             || existingCallback(ticketId, cycle)) return;
         Contact contact = policies.contact(TenantHelper.getTenantId(), ticketId);
         if (contact == null) return;
-        if (!isAutomaticPhone(ticket, contact.phone(), policy)) {
+        if (!isAutomaticPhone(ticket, contact.phone(), policy) && !isConsultationAiPhone(ticket, contact.phone())) {
             policies.revokeContact(TenantHelper.getTenantId(), ticketId);
             return;
         }
         OutboundTask task = lockTask(policy.taskId());
         if (task == null) return;
         insertMember(ticket, task, contact.phone(), policy, contact, blacklist.check(task.getId(), contact.phone()) != null);
+    }
+
+    /**
+     * 咨询/简易工单开启「是否回访」后：登记来电号码并入智能体自动回访。
+     * 模板策略为 AUTO 时走调度延迟；否则有可用智能体外呼任务则立即入队。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void armSimpleAiCallback(Long ticketId) {
+        Ticket ticket = lockTicket(ticketId);
+        if (ticket == null) {
+            throw new ServiceException("工单不存在");
+        }
+        if (!isSimpleTicket(ticket)) {
+            throw new ServiceException("仅咨询/简易工单支持一键智能回访");
+        }
+        if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+            return;
+        }
+        requireResolved(ticket.getTicketStatus());
+        String phone = phones.normalize(ticket.getCallerNumber());
+        if (!phones.isValid(phone)) {
+            throw new ServiceException("无有效来电号码，无法自动回访");
+        }
+        String tenant = TenantHelper.getTenantId();
+        Contact current = policies.contact(tenant, ticketId);
+        if (current == null || !phone.equals(current.phone())) {
+            policies.saveContact(tenant, ticketId, new Contact(phone, UUID.randomUUID().toString()));
+        }
+        Policy policy = policy(ticket.getTemplateId());
+        if (policy != null && "AUTO".equals(policy.mode())) {
+            enqueueAutomatic(ticketId, LocalDateTime.now());
+            return;
+        }
+        if (existingCallback(ticketId, cycle(ticket))) {
+            return;
+        }
+        OutboundTask candidate = firstEligibleTask();
+        OutboundTask task = candidate == null ? null : lockTask(candidate.getId());
+        if (task == null) {
+            throw new ServiceException("未配置可用的智能体外呼任务，无法自动回访");
+        }
+        insertMember(ticket, task, phone, null, null, blacklist.check(task.getId(), phone) != null);
+    }
+
+    private boolean isSimpleTicket(Ticket ticket) {
+        return "simple".equalsIgnoreCase(blankTo(ticket.getTicketKind(), "simple"));
+    }
+
+    private boolean isConsultationTicket(Ticket ticket) {
+        String kind = blankTo(ticket.getTicketKind(), "simple").toLowerCase();
+        return "simple".equals(kind) || "feedback".equals(kind);
+    }
+
+    private boolean isConsultationAiPhone(Ticket ticket, String phone) {
+        return isConsultationTicket(ticket)
+            && "AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))
+            && phones.isValid(phone)
+            && phone.equals(phones.normalize(ticket.getCallerNumber()));
+    }
+
+    private OutboundTask firstEligibleTask() {
+        return tasks.selectList(taskQuery().orderByDesc(OutboundTask::getId).last("LIMIT 20")).stream()
+            .filter(task -> canUseTask(task.getId()))
+            .findFirst()
+            .orElse(null);
+    }
+
+    private String blankTo(String value, String fallback) {
+        return value == null || value.isBlank() ? fallback : value.trim();
     }
 
     public String automaticStopReason(OutboundMember member, LocalDateTime now) {

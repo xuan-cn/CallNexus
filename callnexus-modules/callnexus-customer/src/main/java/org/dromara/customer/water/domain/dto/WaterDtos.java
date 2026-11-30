@@ -1,0 +1,303 @@
+package org.dromara.customer.water.domain.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import lombok.Data;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/** 供水对接 API */
+public final class WaterDtos {
+    private WaterDtos() {
+    }
+
+    @Data
+    public static class EndpointConfig {
+        private String key;
+        private String name;
+        private Boolean enabled = true;
+        private String path;
+        private String direction;
+    }
+
+    @Data
+    public static class ConfigView {
+        private String mode;
+        private String baseUrl;
+        private Integer timeoutMs;
+        private String authType;
+        /** 脱敏展示；更新时传明文或空表示不改 */
+        private String authSecret;
+        private Boolean authSecretSet;
+        private String callbackSecret;
+        private Boolean callbackSecretSet;
+        private List<EndpointConfig> endpoints = new ArrayList<>();
+        /** 12345/媒体等强制转人工识别规则 */
+        private List<ForceHumanRule> forceHumanRules = new ArrayList<>();
+        private String updatedAt;
+    }
+
+    @Data
+    public static class ConfigSaveRequest {
+        @NotBlank
+        private String mode;
+        private String baseUrl;
+        @NotNull
+        private Integer timeoutMs;
+        @NotBlank
+        private String authType;
+        private String authSecret;
+        private String callbackSecret;
+        private List<EndpointConfig> endpoints = new ArrayList<>();
+        private List<ForceHumanRule> forceHumanRules = new ArrayList<>();
+    }
+
+    /**
+     * 匹配来电/被叫号码，识别强制转人工来源。
+     * matchField: CALLER | CALLED | ANY；pattern 支持包含匹配或正则（以 regex: 开头）。
+     * callSource: USER | GOV_12345 | MEDIA | DEPT
+     */
+    @Data
+    public static class ForceHumanRule {
+        private Boolean enabled = true;
+        private String matchField = "ANY";
+        private String pattern;
+        private String callSource;
+        private String label;
+        private String hint;
+    }
+
+    /** 坐席弹屏转人工交接上下文 */
+    @Data
+    public static class CallHandoffContext {
+        private String businessCallId;
+        private String callerNumber;
+        private String calledNumber;
+        private String callSource;
+        private String callSourceLabel;
+        private Boolean forceHuman;
+        private String forceHumanHint;
+        private String transferReason;
+        private String summary;
+        private String sourceRefNo;
+        private String suggestedBizCategory;
+        private String suggestedBizTopic;
+        private String suggestedDeptCode;
+        private String suggestedDeptName;
+        private String suggestedUrgency;
+        private String accountNo;
+        private Boolean fromAiTransfer;
+        private Boolean hasAiConversation;
+        private Integer conversationTurns;
+        private Long draftId;
+        private String draftTitle;
+    }
+
+    @Data
+    public static class AccountByPhoneResult {
+        private String phone;
+        private String accountNo;
+    }
+
+    @Data
+    public static class AccountProfile {
+        private String accountNo;
+        private String accountName;
+        private String address;
+        private String region;
+        private String reservedPhone;
+    }
+
+    @Data
+    public static class BillingResult {
+        private String accountNo;
+        private String accountName;
+        private String address;
+        private String businessOffice;
+        private String accountStatus;
+        private String balance;
+        private String currentAmountDue;
+        private String billingPeriod;
+        private String paymentDueDate;
+        private Integer arrearsPeriods;
+        private String arrearsTotal;
+        private List<PaymentItem> recentPayments = new ArrayList<>();
+        private String responseCode;
+    }
+
+    @Data
+    public static class PaymentItem {
+        private String period;
+        private String amount;
+        private String paidAt;
+        private String status;
+    }
+
+    @Data
+    public static class OutageResult {
+        private String accountNo;
+        private Boolean hasOutage;
+        private String outageType;
+        private String reason;
+        private String startTime;
+        private String expectedRestoreTime;
+        private String impactScope;
+        private String emergencyWaterPoints;
+        private String sourceUnit;
+    }
+
+    @Data
+    public static class DepartmentNode {
+        private String deptCode;
+        private String deptName;
+        private String parentDeptCode;
+    }
+
+    @Data
+    public static class DepartmentSuggestRequest {
+        private String bizCategory;
+        private String bizTopic;
+        private String address;
+        private String district;
+        private String accountNo;
+        private String urgency;
+        private String issueDescription;
+        private String summary;
+    }
+
+    @Data
+    public static class DepartmentSuggestResult {
+        private String deptCode;
+        private String deptName;
+        private String reason;
+        private List<DepartmentNode> alternatives = new ArrayList<>();
+    }
+
+    @Data
+    public static class TicketPushRequest {
+        @NotBlank
+        private String ticketNo;
+        private Long ticketId;
+        private String callerNumber;
+        private String accountNo;
+        private String address;
+        private String contactName;
+        @NotBlank
+        private String issueDescription;
+        private String urgency;
+        @NotBlank
+        private String suggestedDeptCode;
+        private String suggestedDeptName;
+        private String recordingUrl;
+        private String pushedAt;
+    }
+
+    @Data
+    public static class TicketPushResult {
+        private Boolean accepted;
+        private String externalTicketNo;
+        private String message;
+    }
+
+    /**
+     * 正式工单二次操作：催办 / 重发 / 终止 / 跟进（新诉求）。
+     * 催办、重发、跟进均为子表追加，不改变原办理环节（终止除外）。
+     */
+    @Data
+    public static class TicketSecondaryOpRequest {
+        /** URGE | RESEND | TERMINATE | FOLLOW */
+        @NotBlank
+        private String opType;
+        @NotBlank
+        private String ticketNo;
+        private Long ticketId;
+        private String externalTicketNo;
+        private String callerNumber;
+        private String bizCategory;
+        private String bizTopic;
+        private String district;
+        /** 重发改派时建议处置单位编码 */
+        private String suggestedDeptCode;
+        /** 重发改派时建议处置单位名称 */
+        private String suggestedDeptName;
+        @NotBlank
+        private String content;
+        private String operatedAt;
+        private String operatorName;
+    }
+
+    @Data
+    public static class TicketSecondaryOpResult {
+        private Boolean accepted;
+        private String message;
+        private String externalOpNo;
+    }
+
+    @Data
+    public static class DispatchStatusView {
+        private String externalTicketNo;
+        private String ticketNo;
+        private Long ticketId;
+        private String status;
+        private String signDept;
+        private String signPerson;
+        private String signTime;
+        private String assignTime;
+        private String responsiblePerson;
+        private String responsiblePhone;
+        private String expectedArrivalTime;
+        private String expectedArrivalNote;
+        private String actualArrivalTime;
+        private String actualArrivalSystemTime;
+        private String eventCause;
+        private String handleMeasure;
+        private String handleResult;
+        private String attachments;
+        private String reportTime;
+        private String reporter;
+        private String arrivalOnTime;
+        private String overtime;
+        private String qualified;
+        private String resent;
+        private String terminated;
+        private String urged;
+        private String misjudged;
+        private String closeTime;
+        private String closer;
+        private BigDecimal workHours;
+        private String satisfaction;
+        private String responsibility;
+        private String userOpinion;
+        private String remark;
+        private String updatedAt;
+    }
+
+    @Data
+    public static class ProbeRequest {
+        @NotBlank
+        private String apiKey;
+        /** 试调入参，按接口不同传 phone/accountNo/ticketNo 等 */
+        private Map<String, Object> params = new java.util.LinkedHashMap<>();
+    }
+
+    @Data
+    public static class ProbeResult {
+        private Boolean ok;
+        private String mode;
+        private String apiKey;
+        private Integer elapsedMs;
+        private String message;
+        private Object request;
+        private Object sample;
+    }
+
+    @Data
+    public static class QueryContext {
+        private String sourceCallId;
+        private String phone;
+        private String district;
+    }
+}

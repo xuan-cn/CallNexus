@@ -1,6 +1,7 @@
 package org.dromara.customer.ticket.service;
 
 import org.dromara.customer.ticket.domain.request.CreateTicketRequest;
+import org.dromara.customer.ticket.domain.request.TicketCloseRequest;
 import org.dromara.customer.ticket.domain.request.TicketPageQuery;
 import org.dromara.customer.ticket.domain.request.UpdateTicketDeadlineRequest;
 import org.dromara.customer.ticket.domain.request.UpdateTicketUrgencyRequest;
@@ -14,6 +15,7 @@ public interface TicketApplicationService {
     Long create(CreateTicketRequest request);
     void submit(Long id);
     void resolveDirectly(Long id);
+    void resolveDirectly(Long id, TicketCloseRequest request);
     void close(Long id);
     void updateDeadline(Long id, UpdateTicketDeadlineRequest request);
     void updateUrgency(Long id, UpdateTicketUrgencyRequest request);

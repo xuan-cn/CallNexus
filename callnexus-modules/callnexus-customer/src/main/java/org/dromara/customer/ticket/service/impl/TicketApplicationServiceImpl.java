@@ -16,25 +16,38 @@ import org.dromara.customer.form.domain.FormTemplate;
 import org.dromara.customer.form.mapper.FormTemplateMapper;
 import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.form.service.DynamicFormQueryService;
+import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.customer.ticket.domain.Ticket;
+import org.dromara.customer.ticket.domain.TicketProcessEvent;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.domain.request.CreateTicketRequest;
+import org.dromara.customer.ticket.domain.request.TicketCloseRequest;
 import org.dromara.customer.ticket.domain.request.TicketPageQuery;
 import org.dromara.customer.ticket.domain.request.UpdateTicketDeadlineRequest;
 import org.dromara.customer.ticket.domain.request.UpdateTicketUrgencyRequest;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
 import org.dromara.customer.ticket.service.TicketDeadlineService;
 import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
+import org.dromara.customer.water.domain.WaterTicketDispatch;
+import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
+import org.dromara.customer.water.service.WaterVisitPolicyService;
+import org.dromara.customer.water.support.WaterVisitSupport;
 import org.dromara.call.service.CallBusinessAssociationService;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
+import java.math.BigDecimal;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 import java.time.LocalDateTime;
 import java.time.Duration;
 import java.time.ZoneId;
@@ -55,6 +68,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private final ObjectProvider<WorkflowService> workflowServiceProvider;
     private final TicketDeadlineService ticketDeadlineService;
     private final TicketUrgencyLevelService ticketUrgencyLevelService;
+    private final WaterTicketDispatchMapper waterTicketDispatchMapper;
+    private final TicketProcessEventMapper ticketProcessEventMapper;
+    private final WaterVisitPolicyService waterVisitPolicyService;
 
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
@@ -68,6 +84,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .eq(safeQuery.getTemplateId() != null, Ticket::getTemplateId, safeQuery.getTemplateId())
             .last("ORDER BY CASE WHEN ticket_status IN ('OPEN', 'PROCESSING') THEN 0 ELSE 1 END, "
                 + "urgency_weight DESC, CASE deadline_status WHEN 'OVERDUE' THEN 0 WHEN 'DUE_SOON' THEN 1 ELSE 2 END, create_time DESC");
+        applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
         DynamicFormQueryService.QueryCondition dynamicCondition = formQueryService.build(
             FormBusinessType.TICKET, safeQuery.getTemplateId(), safeQuery.getDynamicFilters(), "cc_ticket");
         if (!dynamicCondition.isEmpty()) {
@@ -78,9 +95,11 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             : ticketMapper.selectPage(pageQuery.build(), wrapper);
         List<Long> ticketIds = page.getRecords().stream().map(Ticket::getId).toList();
         Map<Long, Map<String, Object>> formDataByTicket = formSubmissionService.getFormData(FormBusinessType.TICKET, ticketIds);
+        Map<Long, String> dispatchStatusByTicket = loadDispatchStatusMap(ticketIds);
         List<TicketResponse> responses = page.getRecords().stream().map(ticket -> {
             TicketResponse response = toResponse(ticket);
             response.setFormData(formDataByTicket.getOrDefault(ticket.getId(), Map.of()));
+            response.setDispatchStatus(dispatchStatusByTicket.get(ticket.getId()));
             return response;
         }).toList();
         return new TableDataInfo<>(responses, page.getTotal());
@@ -91,6 +110,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         Ticket ticket = requireReadableTicket(id);
         TicketResponse response = toResponse(ticket);
         response.setFormData(formSubmissionService.getFormData(FormBusinessType.TICKET, id));
+        response.setDispatchStatus(loadDispatchStatusMap(List.of(id)).get(id));
         return response;
     }
 
@@ -107,6 +127,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setSourceDraftId(request.getSourceDraftId());
         ticket.setAiAgentId(request.getAiAgentId());
         ticket.setTemplateId(request.getTemplateId());
+        applyWaterFields(ticket, request);
         ticketUrgencyLevelService.applyToTicket(ticket, request.getUrgencyLevelId());
         FormTemplate template = requireTicketTemplate(request.getTemplateId());
         ticket.setWorkflowCode(normalizeWorkflowCode(template.getWorkflowCode()));
@@ -168,9 +189,15 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void resolveDirectly(Long id) {
+        resolveDirectly(id, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void resolveDirectly(Long id, TicketCloseRequest request) {
         Ticket ticket = requireTicket(id);
-        if (ticket.getTicketStatus() != TicketStatus.OPEN) {
-            throw new ServiceException("只有待处理工单可以直接办结");
+        if (ticket.getTicketStatus() != TicketStatus.OPEN && ticket.getTicketStatus() != TicketStatus.PROCESSING) {
+            throw new ServiceException("只有待处理或处理中的工单可以办结");
         }
         if (ticket.getFlowInstanceId() != null) {
             throw new ServiceException("工单已进入流程，不能直接办结");
@@ -179,12 +206,203 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (workflowService != null && workflowService.getInstanceIdByBusinessId(ticket.getId().toString()) != null) {
             throw new ServiceException("工单已存在流程实例，不能直接办结");
         }
+        assertFormalReportedBeforeClose(ticket);
+        assertVisitBeforeCloseIfRequired(ticket);
+        TicketCloseRequest closeForm = normalizeCloseRequest(request);
+        applyCloseToDispatch(ticket, closeForm);
+        appendCloseEvent(ticket, closeForm);
+
         ticket.setTicketStatus(TicketStatus.RESOLVED);
         ticket.setProcessStatus(BusinessStatusEnum.FINISH.getStatus());
         Date resolvedAt = new Date();
         ticket.setResolvedAt(resolvedAt);
         ticketDeadlineService.complete(ticket, resolvedAt);
         ticketMapper.updateById(ticket);
+    }
+
+    /** 正式交办单需二级环节到「上报」（或已办结）后方可本侧办结；简易/反馈不限制 */
+    private void assertFormalReportedBeforeClose(Ticket ticket) {
+        if (!WaterVisitSupport.isFormalTicket(ticket)) {
+            return;
+        }
+        WaterTicketDispatch dispatch = findDispatchForTicket(ticket);
+        String status = dispatch == null ? null : dispatch.getDispatchStatus();
+        if (!isReportedOrBeyond(status)) {
+            throw new ServiceException("正式单需二级上报后方可办结");
+        }
+    }
+
+    private boolean isReportedOrBeyond(String status) {
+        if (!StringUtils.hasText(status)) {
+            return false;
+        }
+        String normalized = status.trim();
+        return normalized.contains("上报") || "办结".equals(normalized) || "已办结".equals(normalized);
+    }
+
+    /** 正式单且策略开启时，必须先选人工/智能回访，不能仍是 NONE/空 */
+    private void assertVisitBeforeCloseIfRequired(Ticket ticket) {
+        if (!WaterVisitSupport.isFormalTicket(ticket) || !waterVisitPolicyService.requireVisitBeforeClose()) {
+            return;
+        }
+        String mode = ticket.getVisitMode() == null ? "" : ticket.getVisitMode().trim();
+        if (!StringUtils.hasText(mode) || "NONE".equalsIgnoreCase(mode)) {
+            throw new ServiceException("当前策略要求正式单先完成回访分流（人工/智能），再办结或关闭");
+        }
+    }
+
+    private TicketCloseRequest normalizeCloseRequest(TicketCloseRequest request) {
+        TicketCloseRequest form = request == null ? new TicketCloseRequest() : request;
+        if (form.getWorkHours() == null) {
+            form.setWorkHours(BigDecimal.ONE);
+        }
+        if (!StringUtils.hasText(form.getSatisfaction())) {
+            form.setSatisfaction("未评价");
+        }
+        if (!StringUtils.hasText(form.getResponsibility())) {
+            form.setResponsibility("我方");
+        }
+        if (!StringUtils.hasText(form.getArrivalOnTime())) {
+            form.setArrivalOnTime("及时");
+        }
+        if (!StringUtils.hasText(form.getOvertime())) {
+            form.setOvertime("未超时");
+        }
+        if (!StringUtils.hasText(form.getQualified())) {
+            form.setQualified("合格");
+        }
+        if (!StringUtils.hasText(form.getResent())) {
+            form.setResent("否");
+        }
+        if (!StringUtils.hasText(form.getTerminated())) {
+            form.setTerminated("否");
+        }
+        if (!StringUtils.hasText(form.getMisjudged())) {
+            form.setMisjudged("没有误判");
+        }
+        return form;
+    }
+
+    private void applyCloseToDispatch(Ticket ticket, TicketCloseRequest form) {
+        WaterTicketDispatch dispatch = findDispatchForTicket(ticket);
+        if (dispatch == null) {
+            // 简易办结无二级记录也可办结；正式单无 dispatch 时补一条本地办结态
+            if (!"formal".equalsIgnoreCase(blankTo(ticket.getTicketKind(), "formal"))) {
+                return;
+            }
+            dispatch = new WaterTicketDispatch();
+            dispatch.setTicketId(ticket.getId());
+            dispatch.setTicketNo(ticket.getTicketNo());
+            dispatch.setExternalTicketNo(ticket.getExternalTicketNo());
+        }
+        Date now = new Date();
+        dispatch.setDispatchStatus("办结");
+        dispatch.setWorkHours(form.getWorkHours());
+        dispatch.setSatisfaction(trimToNull(form.getSatisfaction()));
+        dispatch.setResponsibility(trimToNull(form.getResponsibility()));
+        dispatch.setUserOpinion(trimToNull(form.getUserOpinion()));
+        dispatch.setArrivalOnTime(trimToNull(form.getArrivalOnTime()));
+        dispatch.setOvertime(trimToNull(form.getOvertime()));
+        dispatch.setQualified(trimToNull(form.getQualified()));
+        dispatch.setResent(trimToNull(form.getResent()));
+        dispatch.setIsTerminated(trimToNull(form.getTerminated()));
+        dispatch.setMisjudged(trimToNull(form.getMisjudged()));
+        dispatch.setRemark(trimToNull(form.getRemark()));
+        dispatch.setCloseTime(now);
+        dispatch.setCloser(operatorDisplayName());
+        if (dispatch.getId() == null) {
+            waterTicketDispatchMapper.insert(dispatch);
+        } else {
+            waterTicketDispatchMapper.updateById(dispatch);
+        }
+    }
+
+    private void appendCloseEvent(Ticket ticket, TicketCloseRequest form) {
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("workHours", form.getWorkHours());
+        extra.put("satisfaction", blankTo(form.getSatisfaction(), ""));
+        extra.put("responsibility", blankTo(form.getResponsibility(), ""));
+        extra.put("arrivalOnTime", blankTo(form.getArrivalOnTime(), ""));
+        extra.put("overtime", blankTo(form.getOvertime(), ""));
+        extra.put("qualified", blankTo(form.getQualified(), ""));
+        extra.put("resent", blankTo(form.getResent(), ""));
+        extra.put("terminated", blankTo(form.getTerminated(), ""));
+        extra.put("misjudged", blankTo(form.getMisjudged(), ""));
+        if (StringUtils.hasText(form.getUserOpinion())) {
+            extra.put("userOpinion", form.getUserOpinion().trim());
+        }
+        if (StringUtils.hasText(form.getRemark())) {
+            extra.put("remark", form.getRemark().trim());
+        }
+
+        String content = "工时" + form.getWorkHours() + "小时；满意度" + form.getSatisfaction()
+            + "；责任方" + form.getResponsibility()
+            + "；进场" + form.getArrivalOnTime()
+            + "；超时" + form.getOvertime()
+            + "；合格" + form.getQualified()
+            + "；重发" + form.getResent()
+            + "；终止" + form.getTerminated()
+            + "；误判" + form.getMisjudged();
+        if (StringUtils.hasText(form.getUserOpinion())) {
+            content += "；用户意见：" + form.getUserOpinion().trim();
+        }
+        if (StringUtils.hasText(form.getRemark())) {
+            content += "；备注：" + form.getRemark().trim();
+        }
+
+        TicketProcessEvent event = new TicketProcessEvent();
+        event.setTicketId(ticket.getId());
+        event.setTicketNo(ticket.getTicketNo());
+        event.setEventType("CLOSE");
+        event.setTitle("办结");
+        event.setContent(content);
+        event.setExtraJson(JsonUtils.toJsonString(extra));
+        event.setOperatorId(LoginHelper.getUserId());
+        event.setOperatorName(operatorDisplayName());
+        ticketProcessEventMapper.insert(event);
+    }
+
+    private WaterTicketDispatch findDispatchForTicket(Ticket ticket) {
+        if (ticket.getId() != null) {
+            WaterTicketDispatch byId = waterTicketDispatchMapper.selectOne(
+                new LambdaQueryWrapper<WaterTicketDispatch>()
+                    .eq(WaterTicketDispatch::getTicketId, ticket.getId())
+                    .last("LIMIT 1"));
+            if (byId != null) {
+                return byId;
+            }
+        }
+        LambdaQueryWrapper<WaterTicketDispatch> wrapper = new LambdaQueryWrapper<>();
+        if (StringUtils.hasText(ticket.getExternalTicketNo())) {
+            wrapper.eq(WaterTicketDispatch::getExternalTicketNo, ticket.getExternalTicketNo());
+        } else if (StringUtils.hasText(ticket.getTicketNo())) {
+            wrapper.eq(WaterTicketDispatch::getTicketNo, ticket.getTicketNo());
+        } else {
+            return null;
+        }
+        wrapper.last("LIMIT 1");
+        return waterTicketDispatchMapper.selectOne(wrapper);
+    }
+
+    private String operatorDisplayName() {
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user != null && StringUtils.hasText(user.getNickname())) {
+                return user.getNickname();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        String username = LoginHelper.getUsername();
+        return StringUtils.hasText(username) ? username : "系统";
+    }
+
+    private String blankTo(String value, String fallback) {
+        return StringUtils.hasText(value) ? value.trim() : fallback;
+    }
+
+    private String trimToNull(String value) {
+        return StringUtils.hasText(value) ? value.trim() : null;
     }
 
     @Override
@@ -194,6 +412,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (ticket.getTicketStatus() != TicketStatus.RESOLVED) {
             throw new ServiceException("只有已解决工单可以关闭");
         }
+        assertVisitBeforeCloseIfRequired(ticket);
         ticket.setTicketStatus(TicketStatus.CLOSED);
         ticket.setClosedAt(new Date());
         ticketMapper.updateById(ticket);
@@ -309,6 +528,20 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return variables;
     }
 
+    private Map<Long, String> loadDispatchStatusMap(List<Long> ticketIds) {
+        if (ticketIds == null || ticketIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        List<WaterTicketDispatch> rows = waterTicketDispatchMapper.selectList(
+            new LambdaQueryWrapper<WaterTicketDispatch>().in(WaterTicketDispatch::getTicketId, ticketIds));
+        if (rows == null || rows.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        return rows.stream()
+            .filter(row -> row.getTicketId() != null)
+            .collect(Collectors.toMap(WaterTicketDispatch::getTicketId, WaterTicketDispatch::getDispatchStatus, (a, b) -> a));
+    }
+
     private TicketResponse toResponse(Ticket ticket) {
         TicketResponse response = new TicketResponse();
         response.setId(ticket.getId());
@@ -323,6 +556,28 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         response.setCallerNumber(ticket.getCallerNumber());
         response.setSourceCallId(ticket.getSourceCallId());
         response.setTemplateId(ticket.getTemplateId());
+        response.setTicketKind(ticket.getTicketKind());
+        response.setBizCategory(ticket.getBizCategory());
+        response.setBizTopic(ticket.getBizTopic());
+        response.setDistrict(ticket.getDistrict());
+        response.setAccountNo(ticket.getAccountNo());
+        response.setAssignDeptCode(ticket.getAssignDeptCode());
+        response.setAssignDeptName(ticket.getAssignDeptName());
+        response.setExternalTicketNo(ticket.getExternalTicketNo());
+        response.setOutageHit(ticket.getOutageHit());
+        response.setCallSource(ticket.getCallSource());
+        response.setSourceRefNo(ticket.getSourceRefNo());
+        response.setCallReason(ticket.getCallReason());
+        response.setAuditStatus(ticket.getAuditStatus());
+        response.setReturnStatus(ticket.getReturnStatus());
+        response.setReturnChannel(ticket.getReturnChannel());
+        response.setReturnRefNo(ticket.getReturnRefNo());
+        response.setReturnContent(ticket.getReturnContent());
+        response.setMediaChecked(ticket.getMediaChecked());
+        response.setMediaCheckNote(ticket.getMediaCheckNote());
+        response.setVisitMode(ticket.getVisitMode());
+        response.setAiSatisfaction(ticket.getAiSatisfaction());
+        response.setAiCustomerOpinion(ticket.getAiCustomerOpinion());
         response.setWorkflowCode(ticket.getWorkflowCode());
         response.setProcessStatus(ticket.getProcessStatus());
         response.setFlowInstanceId(ticket.getFlowInstanceId());
@@ -344,5 +599,102 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
 
     private LocalDateTime toLocalDateTime(Date date) {
         return date == null ? null : date.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime();
+    }
+
+    private void applyTicketKindFilter(LambdaQueryWrapper<Ticket> wrapper, String ticketKind) {
+        if (ticketKind == null || ticketKind.isBlank() || "ALL".equalsIgnoreCase(ticketKind)) {
+            return;
+        }
+        String kind = ticketKind.trim();
+        if ("formal".equalsIgnoreCase(kind)) {
+            // 兼容历史未写 kind 的交办单
+            wrapper.and(w -> w.eq(Ticket::getTicketKind, "formal").or().isNull(Ticket::getTicketKind).or().eq(Ticket::getTicketKind, ""));
+            return;
+        }
+        wrapper.eq(Ticket::getTicketKind, kind);
+    }
+
+    private void applyWaterFields(Ticket ticket, CreateTicketRequest request) {
+        Map<String, Object> formData = request.getFormData() == null ? Map.of() : request.getFormData();
+        ticket.setTicketKind(firstText(request.getTicketKind(), formText(formData, "ticketKind", "kind", "工单类型")));
+        ticket.setBizCategory(firstText(request.getBizCategory(), formText(formData, "bizCategory", "level1", "业务类别", "一级类型")));
+        ticket.setBizTopic(firstText(request.getBizTopic(), formText(formData, "bizTopic", "level2", "业务主题", "二级主题")));
+        ticket.setDistrict(firstText(request.getDistrict(), formText(formData, "district", "region", "片区")));
+        ticket.setAccountNo(firstText(request.getAccountNo(), formText(formData, "accountNo", "户号", "缴费档案号")));
+        ticket.setAssignDeptCode(firstText(request.getAssignDeptCode(), formText(formData, "assignDeptCode", "suggestedDeptCode", "转办部门编码")));
+        ticket.setAssignDeptName(firstText(request.getAssignDeptName(), formText(formData, "assignDeptName", "suggestedDeptName", "转办部门")));
+        Boolean outageHit = request.getOutageHit();
+        if (outageHit == null) {
+            Object raw = firstValue(formData, "outageHit", "hasOutage", "命中停水");
+            if (raw instanceof Boolean bool) {
+                outageHit = bool;
+            } else if (raw != null) {
+                String text = String.valueOf(raw).trim();
+                outageHit = "1".equals(text) || "true".equalsIgnoreCase(text) || "是".equals(text);
+            }
+        }
+        ticket.setOutageHit(outageHit);
+        ticket.setCallSource(firstText(request.getCallSource(), formText(formData, "callSource", "来电来源", "sourceChannel")));
+        ticket.setSourceRefNo(firstText(request.getSourceRefNo(), formText(formData, "sourceRefNo", "来源单号", "12345单号")));
+        ticket.setCallReason(firstText(request.getCallReason(), formText(formData, "callReason", "来电原因", "issueDescription", "问题描述")));
+        if (ticket.getTicketKind() == null || ticket.getTicketKind().isBlank()) {
+            ticket.setTicketKind("simple");
+        }
+        if (ticket.getCallSource() == null || ticket.getCallSource().isBlank()) {
+            ticket.setCallSource("USER");
+        }
+        String source = ticket.getCallSource().toUpperCase();
+        if ("GOV_12345".equals(source) || "MEDIA".equals(source)) {
+            if (ticket.getAuditStatus() == null || ticket.getAuditStatus().isBlank()) {
+                ticket.setAuditStatus("PENDING");
+            }
+            if (ticket.getReturnStatus() == null || ticket.getReturnStatus().isBlank()) {
+                ticket.setReturnStatus("NONE");
+            }
+        } else if (ticket.getAuditStatus() == null || ticket.getAuditStatus().isBlank()) {
+            ticket.setAuditStatus("NONE");
+            ticket.setReturnStatus("NONE");
+        }
+        String visitMode = firstText(request.getVisitMode(), formText(formData, "visitMode", "回访方式"));
+        if (visitMode != null && !visitMode.isBlank()) {
+            String normalized = visitMode.trim().toUpperCase();
+            if ("AI".equals(normalized) || "MANUAL".equals(normalized) || "NONE".equals(normalized)) {
+                ticket.setVisitMode(normalized);
+            } else if ("智能回访".equals(visitMode.trim()) || "是".equals(visitMode.trim())) {
+                ticket.setVisitMode("AI");
+            } else if ("人工回访".equals(visitMode.trim())) {
+                ticket.setVisitMode("MANUAL");
+            } else {
+                ticket.setVisitMode("NONE");
+            }
+        }
+        if (ticket.getVisitMode() == null || ticket.getVisitMode().isBlank()) {
+            ticket.setVisitMode("NONE");
+        }
+    }
+
+    private String firstText(String preferred, String fallback) {
+        if (preferred != null && !preferred.isBlank()) {
+            return preferred.trim();
+        }
+        return fallback;
+    }
+
+    private String formText(Map<String, Object> formData, String... keys) {
+        Object value = firstValue(formData, keys);
+        if (value == null) {
+            return null;
+        }
+        String text = String.valueOf(value).trim();
+        return text.isEmpty() || "null".equalsIgnoreCase(text) ? null : text;
+    }
+
+    private Object firstValue(Map<String, Object> formData, String... keys) {
+        for (String key : keys) {
+            if (formData.containsKey(key) && formData.get(key) != null) {
+                return formData.get(key);
+            }
+        }
+        return null;
     }
 }

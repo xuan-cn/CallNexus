@@ -8,19 +8,27 @@ import org.dromara.common.core.domain.R;
 import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
 import org.dromara.customer.ticket.domain.request.CreateTicketRequest;
+import org.dromara.customer.ticket.domain.request.TicketCloseRequest;
 import org.dromara.customer.ticket.domain.request.TicketPageQuery;
+import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
 import org.dromara.customer.ticket.domain.request.UpdateTicketDeadlineRequest;
 import org.dromara.customer.ticket.domain.request.UpdateTicketUrgencyRequest;
+import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketProcessService;
 import org.dromara.customer.form.service.BusinessDataExportService;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.PutMapping;
+
+import java.util.List;
+import java.util.Map;
 
 @SaCheckLogin
 @RestController
@@ -29,6 +37,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 public class TicketController {
     private static final int MAX_EXPORT_ROWS = 5000;
     private final TicketApplicationService applicationService;
+    private final TicketProcessService processService;
     private final BusinessDataExportService exportService;
 
     @GetMapping
@@ -69,8 +78,9 @@ public class TicketController {
 
     @PostMapping("/{id}/resolve")
     @SaCheckPermission("callcenter:ticket:create")
-    public R<Void> resolveDirectly(@PathVariable Long id) {
-        applicationService.resolveDirectly(id);
+    public R<Void> resolveDirectly(@PathVariable Long id,
+                                   @RequestBody(required = false) TicketCloseRequest request) {
+        applicationService.resolveDirectly(id, request);
         return R.ok();
     }
 
@@ -92,6 +102,24 @@ public class TicketController {
     public R<Void> updateUrgency(@PathVariable Long id, @Valid @RequestBody UpdateTicketUrgencyRequest request) {
         applicationService.updateUrgency(id, request);
         return R.ok();
+    }
+
+    @GetMapping("/{id}/events")
+    public R<List<TicketProcessEventResponse>> events(@PathVariable Long id) {
+        return R.ok(processService.listEvents(id));
+    }
+
+    @PostMapping("/{id}/process")
+    @SaCheckPermission("callcenter:ticket:create")
+    public R<TicketResponse> process(@PathVariable Long id, @Valid @RequestBody TicketProcessActionRequest request) {
+        return R.ok(processService.applyAction(id, request));
+    }
+
+    @PostMapping("/{id}/extract-opinion")
+    @SaCheckPermission("callcenter:ticket:create")
+    public R<TicketResponse> extractOpinion(@PathVariable Long id, @RequestBody(required = false) Map<String, String> body) {
+        String sourceText = body == null ? null : body.get("sourceText");
+        return R.ok(processService.extractOpinion(id, sourceText));
     }
 
     private int normalizePageNum(Integer pageNum) {

@@ -23,6 +23,13 @@ public class AiCallTranscriptController {
     private final AiSpeechApplicationService service;
     private final AiCallTranscriptStreamService streamService;
 
+    /** 按业务通话聚合 AI+人工全部转写句子（正式历史/详情优先用这个） */
+    @GetMapping("/by-business/{businessCallId}")
+    @SaCheckPermission("callcenter:ai-speech:list")
+    public AiCallTranscriptResponse getByBusinessCallId(@PathVariable String businessCallId) {
+        return service.callTranscriptByBusinessCallId(businessCallId);
+    }
+
     @GetMapping("/{callSessionId}")
     @SaCheckPermission("callcenter:ai-speech:list")
     public AiCallTranscriptResponse get(@PathVariable Long callSessionId) {

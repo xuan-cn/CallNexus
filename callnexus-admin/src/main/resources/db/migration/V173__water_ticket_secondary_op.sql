@@ -1,0 +1,25 @@
+-- 正式工单二次操作子表：催办 / 重发 / 跟进诉求补充；终止也会落一条记录
+CREATE TABLE IF NOT EXISTS cc_water_ticket_secondary_op (
+    id              BIGINT       NOT NULL COMMENT '主键',
+    tenant_id       VARCHAR(20)  DEFAULT '000000' COMMENT '租户',
+    ticket_id       BIGINT       NOT NULL COMMENT '平台工单ID',
+    ticket_no       VARCHAR(64)  NOT NULL COMMENT '平台工单号',
+    external_ticket_no VARCHAR(64) DEFAULT NULL COMMENT '客户二级工单号',
+    op_type         VARCHAR(16)  NOT NULL COMMENT 'URGE|RESEND|TERMINATE|FOLLOW',
+    caller_number   VARCHAR(32)  DEFAULT NULL COMMENT '再次来电号码',
+    biz_category    VARCHAR(64)  DEFAULT NULL COMMENT '诉求类别（跟进）',
+    biz_topic       VARCHAR(128) DEFAULT NULL COMMENT '诉求主题（跟进）',
+    district        VARCHAR(64)  DEFAULT NULL COMMENT '片区',
+    content         VARCHAR(2000) NOT NULL COMMENT '说明/诉求内容',
+    sync_status     VARCHAR(16)  DEFAULT 'LOCAL' COMMENT 'LOCAL|SYNCED|FAILED',
+    sync_message    VARCHAR(500) DEFAULT NULL COMMENT '同步结果说明',
+    synced_at       DATETIME     DEFAULT NULL COMMENT '同步时间',
+    create_dept     BIGINT       DEFAULT NULL,
+    create_by       BIGINT       DEFAULT NULL,
+    create_time     DATETIME     DEFAULT NULL,
+    update_by       BIGINT       DEFAULT NULL,
+    update_time     DATETIME     DEFAULT NULL,
+    PRIMARY KEY (id),
+    KEY idx_water_sec_op_ticket (tenant_id, ticket_id, op_type),
+    KEY idx_water_sec_op_no (tenant_id, ticket_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='供水工单二次操作子表';
