@@ -11,6 +11,7 @@ public class CustomerResponse {
     private Long id;
     private String primaryPhone;
     private String customerName;
+    private String accountNo;
     private Long templateId;
     private String sourceCallId;
     private LocalDateTime createTime;

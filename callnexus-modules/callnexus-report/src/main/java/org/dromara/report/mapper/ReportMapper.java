@@ -469,6 +469,9 @@ public interface ReportMapper {
                COUNT(*) AS totalCalls,
                COALESCE(SUM(s.answered_at IS NOT NULL), 0) AS answeredCalls,
                COALESCE(ROUND(SUM(s.answered_at IS NOT NULL) * 100.0 / NULLIF(COUNT(*), 0), 2), 0) AS answerRate,
+               COALESCE(SUM(s.answered_at IS NOT NULL AND s.ended_at IS NOT NULL), 0) AS completedCalls,
+               COALESCE(ROUND(SUM(s.answered_at IS NOT NULL AND s.ended_at IS NOT NULL) * 100.0
+                    / NULLIF(SUM(s.answered_at IS NOT NULL), 0), 2), 0) AS successRate,
                COALESCE(SUM(s.direction = 'OUTBOUND'), 0) AS outboundCalls,
                COALESCE(SUM(s.direction = 'OUTBOUND' AND s.answered_at IS NOT NULL), 0) AS outboundAnsweredCalls,
                COALESCE(ROUND(SUM(s.direction = 'OUTBOUND' AND s.answered_at IS NOT NULL) * 100.0
@@ -540,6 +543,8 @@ public interface ReportMapper {
                COALESCE(cs.handled_count, 0) AS handledCount,
                COALESCE(cs.inbound_answered_count, 0) AS inboundAnsweredCount,
                COALESCE(cs.outbound_answered_count, 0) AS outboundAnsweredCount,
+               COALESCE(cs.completed_count, 0) AS completedCount,
+               COALESCE(ROUND(cs.completed_count * 100.0 / NULLIF(cs.handled_count, 0), 2), 0) AS successRate,
                COALESCE(cs.missed_count, 0) AS missedCount,
                COALESCE(cs.total_talk_seconds, 0) AS totalTalkSeconds,
                COALESCE(cs.average_talk_seconds, 0) AS averageTalkSeconds,
@@ -558,6 +563,7 @@ public interface ReportMapper {
                  COUNT(DISTINCT CASE WHEN leg.answered_at IS NOT NULL THEN leg.leg_uuid END) AS handled_count,
                  COUNT(DISTINCT CASE WHEN leg.answered_at IS NOT NULL AND session.direction = 'INBOUND' THEN leg.leg_uuid END) AS inbound_answered_count,
                  COUNT(DISTINCT CASE WHEN leg.answered_at IS NOT NULL AND session.direction = 'OUTBOUND' THEN leg.leg_uuid END) AS outbound_answered_count,
+                 COUNT(DISTINCT CASE WHEN leg.answered_at IS NOT NULL AND leg.ended_at IS NOT NULL THEN leg.leg_uuid END) AS completed_count,
                  COUNT(DISTINCT CASE WHEN leg.ringing_at IS NOT NULL AND leg.answered_at IS NULL AND leg.active = 0
                     AND COALESCE(leg.hangup_cause, '') NOT IN ('LOSE_RACE','ORIGINATOR_CANCEL') THEN leg.leg_uuid END) AS missed_count,
                  COALESCE(SUM(CASE WHEN leg.answered_at IS NOT NULL THEN GREATEST(0, TIMESTAMPDIFF(SECOND, leg.answered_at, COALESCE(leg.ended_at, #{nowAt}))) ELSE 0 END), 0) AS total_talk_seconds,
@@ -583,7 +589,7 @@ public interface ReportMapper {
         <if test="skillGroupId != null">AND EXISTS (SELECT 1 FROM cc_skill_group_member selected_member WHERE selected_member.tenant_id = a.tenant_id AND selected_member.agent_id = a.id AND selected_member.skill_group_id = #{skillGroupId} AND selected_member.deleted = 0)</if>
         <if test="keyword != null and keyword != ''">AND (a.agent_code LIKE CONCAT('%', #{keyword}, '%') OR a.agent_name LIKE CONCAT('%', #{keyword}, '%') OR sip.extension LIKE CONCAT('%', #{keyword}, '%'))</if>
         GROUP BY a.id, a.agent_code, a.agent_name, sip.extension, cs.handled_count, cs.inbound_answered_count,
-                 cs.outbound_answered_count, cs.missed_count, cs.total_talk_seconds, cs.average_talk_seconds,
+                 cs.outbound_answered_count, cs.completed_count, cs.missed_count, cs.total_talk_seconds, cs.average_talk_seconds,
                  cs.average_response_seconds, ps.online_seconds, ps.not_ready_seconds, ps.after_call_seconds
         ORDER BY handledCount DESC, a.agent_code ASC
         </script>

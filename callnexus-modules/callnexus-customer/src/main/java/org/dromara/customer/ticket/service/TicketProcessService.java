@@ -13,4 +13,10 @@ public interface TicketProcessService {
 
     /** 从文本抽取满意度/客户意见（规则启发式，可被人工覆盖） */
     TicketResponse extractOpinion(Long ticketId, String sourceText);
+
+    /**
+     * 智能体外呼写回过程事件，并在结束时同步二级办理满意度/用户意见。
+     * @param visitStatus IN_PROGRESS | DONE | FAILED
+     */
+    void recordAiCallback(Long ticketId, String visitStatus, String satisfaction, String opinion, String resultLabel);
 }

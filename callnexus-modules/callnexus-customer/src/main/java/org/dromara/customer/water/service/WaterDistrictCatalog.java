@@ -68,11 +68,27 @@ public class WaterDistrictCatalog {
         return map;
     }
 
+    /** 客户 Excel / 旧表单常用简称 → 标准片区名 */
+    private static final Map<String, String> ALIASES = Map.ofEntries(
+        Map.entry("东区", "城东区"),
+        Map.entry("西区", "城西区"),
+        Map.entry("北区", "城北区"),
+        Map.entry("南区", "城南新区"),
+        Map.entry("城西新区", "城西区"),
+        Map.entry("城东", "城东区"),
+        Map.entry("城西", "城西区"),
+        Map.entry("城北", "城北区")
+    );
+
     public String normalize(String district) {
         if (!StringUtils.hasText(district)) {
             return "其他";
         }
         String text = district.trim();
+        String aliased = ALIASES.get(text);
+        if (aliased != null) {
+            text = aliased;
+        }
         List<DistrictDef> all = listAll();
         for (DistrictDef d : all) {
             if (text.equalsIgnoreCase(d.label()) || text.equalsIgnoreCase(d.prop())) {

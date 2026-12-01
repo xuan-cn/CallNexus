@@ -16,6 +16,8 @@ public class Customer extends TenantEntity {
     private Long id;
     private String primaryPhone;
     private String customerName;
+    /** 供水户号（列表检索用） */
+    private String accountNo;
     private Long templateId;
     private String sourceCallId;
     @Version

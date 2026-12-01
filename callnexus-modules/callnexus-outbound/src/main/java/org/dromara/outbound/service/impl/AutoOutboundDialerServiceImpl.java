@@ -270,6 +270,7 @@ public class AutoOutboundDialerServiceImpl implements AutoOutboundDialerService 
             .set(OutboundMember::getBusinessCallId, businessCallId)
             .set(OutboundMember::getAttemptCount, dispatch.getAttemptNo()));
         if (updated == 0) throw new ServiceException("名单状态已变化，取消本次拨打");
+        callbacks.markVisitInProgress(member);
     }
 
     private OutboundRoute toRoute(OutboundAuthorizationResult authorization) {

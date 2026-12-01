@@ -196,6 +196,11 @@ public class Ticket extends TenantEntity {
     private String visitMode;
 
     /**
+     * 【新增】回访状态：NONE暂不回访|PENDING待回访|IN_PROGRESS回访中|DONE已回访|FAILED回访失败
+     */
+    private String visitStatus;
+
+    /**
      * 【新增】AI 满意度
      */
     private String aiSatisfaction;

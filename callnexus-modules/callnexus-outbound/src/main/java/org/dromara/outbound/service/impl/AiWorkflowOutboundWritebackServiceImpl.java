@@ -37,6 +37,7 @@ public class AiWorkflowOutboundWritebackServiceImpl implements AiWorkflowOutboun
     private final OutboundAttemptMapper attemptMapper;
     private final CustomerApplicationService customerService;
     private final OutboundBlacklistService blacklistService;
+    private final TicketCallbackService ticketCallbacks;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -110,6 +111,14 @@ public class AiWorkflowOutboundWritebackServiceImpl implements AiWorkflowOutboun
                 .set(OutboundTask::getStatus, "RUNNING"));
         } else {
             completeTaskIfFinished(taskId);
+        }
+        if (TicketCallbackService.SOURCE.equals(member.getSourceType())) {
+            boolean failed = Set.of("WORKFLOW_FAILED", "FAILED", "NO_ANSWER", "BUSY").contains(resultCode);
+            if (callback) {
+                ticketCallbacks.markVisitInProgress(member);
+            } else {
+                ticketCallbacks.markVisitFinished(member, resultCode, failed);
+            }
         }
         log.info("AI 工作流外呼结果已回写，taskId={}，memberId={}，businessCallId={}，resultCode={}，nextFollowUpAt={}",
             taskId, memberId, businessCallId, resultCode, nextFollowUpAt);

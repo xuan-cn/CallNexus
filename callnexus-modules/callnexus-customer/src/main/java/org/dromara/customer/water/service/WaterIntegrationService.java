@@ -12,6 +12,7 @@ import org.dromara.ai.mapper.AiTicketDraftMapper;
 import org.dromara.call.domain.CallSession;
 import org.dromara.call.mapper.CallSessionMapper;
 import org.dromara.common.core.exception.ServiceException;
+import org.dromara.common.core.service.OssService;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.common.tenant.helper.TenantHelper;
@@ -35,6 +36,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -61,6 +63,7 @@ public class WaterIntegrationService {
     private final AiTicketDraftMapper aiTicketDraftMapper;
     private final AiRealtimeCallSessionMapper aiRealtimeCallSessionMapper;
     private final AiCallTranscriptSegmentMapper aiCallTranscriptSegmentMapper;
+    private final OssService ossService;
     private final WaterMockClient mockClient;
     private final WaterHttpClient httpClient;
     private final WaterVisitPolicyService waterVisitPolicyService;
@@ -347,17 +350,7 @@ public class WaterIntegrationService {
         ensureEnabled(config, "ticketPush");
         Ticket ticket = findTicketByNo(request.getTicketNo());
         if (ticket != null) {
-            request.setTicketId(ticket.getId());
-            if (!StringUtils.hasText(request.getCallerNumber())) {
-                request.setCallerNumber(ticket.getCallerNumber());
-            }
-            if (!StringUtils.hasText(request.getAccountNo())) {
-                request.setAccountNo(ticket.getAccountNo());
-            }
-            if (!StringUtils.hasText(request.getSuggestedDeptCode()) && StringUtils.hasText(ticket.getAssignDeptCode())) {
-                request.setSuggestedDeptCode(ticket.getAssignDeptCode());
-                request.setSuggestedDeptName(ticket.getAssignDeptName());
-            }
+            fillPushRequestFromTicket(request, ticket);
         }
         if (!StringUtils.hasText(request.getPushedAt())) {
             request.setPushedAt(LocalDateTime.now().format(TS));
@@ -369,6 +362,81 @@ public class WaterIntegrationService {
             upsertDispatchAfterPush(ticket, request, result);
         }
         return result;
+    }
+
+    /** 按平台工单号重新组装并推送二级（失败重试 / 未推送补推） */
+    public WaterDtos.TicketPushResult repushTicket(String ticketNo) {
+        Ticket ticket = findTicketByNo(ticketNo);
+        if (ticket == null) {
+            throw new ServiceException("工单不存在");
+        }
+        if (!WaterVisitSupport.isFormalTicket(ticket)) {
+            throw new ServiceException("仅正式工单可推送二级");
+        }
+        if (!StringUtils.hasText(ticket.getAssignDeptCode())) {
+            throw new ServiceException("请先填写转办部门后再推送");
+        }
+        WaterDtos.TicketPushRequest request = new WaterDtos.TicketPushRequest();
+        request.setTicketNo(ticket.getTicketNo());
+        fillPushRequestFromTicket(request, ticket);
+        if (!StringUtils.hasText(request.getIssueDescription())) {
+            request.setIssueDescription(StringUtils.hasText(ticket.getCallReason()) ? ticket.getCallReason() : "正式工单补推二级");
+        }
+        if (!StringUtils.hasText(request.getUrgency())) {
+            request.setUrgency(StringUtils.hasText(ticket.getUrgencyName()) ? ticket.getUrgencyName() : "普通");
+        }
+        if (!StringUtils.hasText(request.getSuggestedDeptCode())) {
+            request.setSuggestedDeptCode(ticket.getAssignDeptCode());
+            request.setSuggestedDeptName(ticket.getAssignDeptName());
+        }
+        return pushTicket(request);
+    }
+
+    private void fillPushRequestFromTicket(WaterDtos.TicketPushRequest request, Ticket ticket) {
+        request.setTicketId(ticket.getId());
+        if (!StringUtils.hasText(request.getCallerNumber())) {
+            request.setCallerNumber(ticket.getCallerNumber());
+        }
+        if (!StringUtils.hasText(request.getAccountNo())) {
+            request.setAccountNo(ticket.getAccountNo());
+        }
+        if (!StringUtils.hasText(request.getBizCategory()) && StringUtils.hasText(ticket.getBizCategory())) {
+            request.setBizCategory(ticket.getBizCategory());
+        }
+        if (!StringUtils.hasText(request.getBizTopic()) && StringUtils.hasText(ticket.getBizTopic())) {
+            request.setBizTopic(ticket.getBizTopic());
+        }
+        if (!StringUtils.hasText(request.getIssueDescription()) && StringUtils.hasText(ticket.getCallReason())) {
+            request.setIssueDescription(ticket.getCallReason());
+        }
+        if (!StringUtils.hasText(request.getUrgency()) && StringUtils.hasText(ticket.getUrgencyName())) {
+            request.setUrgency(ticket.getUrgencyName());
+        }
+        if (!StringUtils.hasText(request.getSuggestedDeptCode()) && StringUtils.hasText(ticket.getAssignDeptCode())) {
+            request.setSuggestedDeptCode(ticket.getAssignDeptCode());
+            request.setSuggestedDeptName(ticket.getAssignDeptName());
+        }
+        if (!StringUtils.hasText(request.getRecordingUrl())) {
+            request.setRecordingUrl(resolveRecordingUrl(ticket.getSourceCallId()));
+        }
+    }
+
+    private String resolveRecordingUrl(String businessCallId) {
+        if (!StringUtils.hasText(businessCallId)) {
+            return null;
+        }
+        CallSession session = callSessionMapper.selectOne(new LambdaQueryWrapper<CallSession>()
+            .eq(CallSession::getBusinessCallId, businessCallId.trim())
+            .orderByDesc(CallSession::getId)
+            .last("LIMIT 1"));
+        if (session == null || session.getRecordingOssId() == null) {
+            return null;
+        }
+        try {
+            return ossService.selectUrlById(session.getRecordingOssId(), Duration.ofHours(24));
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public WaterDtos.DispatchStatusView getDispatch(String ticketNo, String externalTicketNo) {
@@ -463,10 +531,13 @@ public class WaterIntegrationService {
                     req.setAccountNo(param(params, "accountNo", "0101028831"));
                     req.setAddress(param(params, "address", "城东区五四大街12号"));
                     req.setContactName(param(params, "contactName", ""));
+                    req.setBizCategory(param(params, "bizCategory", "业务报修"));
+                    req.setBizTopic(param(params, "bizTopic", "管道故障"));
                     req.setIssueDescription(param(params, "issueDescription", "配置页连通性试推送"));
                     req.setUrgency(param(params, "urgency", "普通"));
                     req.setSuggestedDeptCode(param(params, "suggestedDeptCode", "D220"));
                     req.setSuggestedDeptName(param(params, "suggestedDeptName", "管网管理部"));
+                    req.setRecordingUrl(blankToNull(param(params, "recordingUrl", "")));
                     yield pushTicket(req);
                 }
                 case "ticketStatus" -> queryStatus(
@@ -500,6 +571,8 @@ public class WaterIntegrationService {
                     cb.setSignDept(param(params, "signDept", "管网管理部"));
                     cb.setSignPerson(param(params, "signPerson", "试调员"));
                     cb.setSignTime(param(params, "signTime", LocalDateTime.now().format(TS)));
+                    cb.setHandleResult(blankToNull(param(params, "handleResult", "")));
+                    cb.setAttachments(blankToNull(param(params, "attachments", "")));
                     yield persistDispatchFromRemote(cb, true);
                 }
                 default -> throw new ServiceException("未知接口: " + apiKey);

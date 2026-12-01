@@ -19,5 +19,11 @@ public class TicketPageQuery {
     private Long templateId;
     /** formal | simple | feedback；空表示全部 */
     private String ticketKind;
+    /** NONE|MANUAL|AI；回访列表可筛 */
+    private String visitMode;
+    /** NONE|PENDING|IN_PROGRESS|DONE|FAILED */
+    private String visitStatus;
+    /** true=仅看需回访（MANUAL/AI） */
+    private Boolean visitOnly;
     private List<DynamicFieldFilter> dynamicFilters;
 }

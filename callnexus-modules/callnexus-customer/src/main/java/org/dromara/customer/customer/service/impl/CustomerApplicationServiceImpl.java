@@ -48,6 +48,7 @@ import org.springframework.dao.DuplicateKeyException;
 
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
@@ -92,6 +93,7 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         }
         LambdaQueryWrapper<Customer> wrapper = new LambdaQueryWrapper<Customer>()
             .like(safeQuery.getCustomerName() != null && !safeQuery.getCustomerName().isBlank(), Customer::getCustomerName, safeQuery.getCustomerName())
+            .like(safeQuery.getAccountNo() != null && !safeQuery.getAccountNo().isBlank(), Customer::getAccountNo, safeQuery.getAccountNo().trim())
             .eq(safeQuery.getTemplateId() != null, Customer::getTemplateId, safeQuery.getTemplateId())
             .orderByDesc(Customer::getCreateTime);
         DynamicFormQueryService.QueryCondition dynamicCondition = formQueryService.build(
@@ -171,6 +173,7 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         Customer customer = new Customer();
         customer.setPrimaryPhone(primaryPhone);
         customer.setCustomerName(request.getCustomerName());
+        customer.setAccountNo(resolveAccountNo(request.getAccountNo(), request.getFormData()));
         customer.setTemplateId(request.getTemplateId());
         customer.setSourceCallId(request.getSourceCallId());
         customerMapper.insert(customer);
@@ -350,6 +353,9 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         Customer customer = new Customer();
         customer.setPrimaryPhone(primaryPhone);
         customer.setCustomerName(data.getCustomerName());
+        if (data.getAccountNo() != null && !data.getAccountNo().isBlank()) {
+            customer.setAccountNo(data.getAccountNo().trim());
+        }
         customerMapper.insert(customer);
         try {
             insertImportedPhone(customer.getId(), primaryPhone, "主号码", true, 0);
@@ -368,6 +374,10 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
     public void update(Long id, UpdateCustomerRequest request) {
         Customer customer = requireVisibleCustomer(id);
         customer.setCustomerName(request.getCustomerName());
+        String accountNo = resolveAccountNo(request.getAccountNo(), request.getFormData());
+        if (accountNo != null) {
+            customer.setAccountNo(accountNo);
+        }
         customer.setTemplateId(request.getTemplateId());
         customerMapper.updateById(customer);
         formSubmissionService.validateAndSave(request.getTemplateId(), FormBusinessType.CUSTOMER, id, request.getFormData());
@@ -704,6 +714,7 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         response.setId(customer.getId());
         response.setPrimaryPhone(customer.getPrimaryPhone());
         response.setCustomerName(customer.getCustomerName());
+        response.setAccountNo(customer.getAccountNo());
         response.setTemplateId(customer.getTemplateId());
         response.setSourceCallId(customer.getSourceCallId());
         response.setCreateTime(customer.getCreateTime().toInstant()
@@ -712,6 +723,34 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         response.setPhones(phones == null || phones.isEmpty() ? legacyPhone(customer) : phones);
         applyAssignment(response, assignment);
         return response;
+    }
+
+    /** 优先显式户号，其次从表单字段抽取 */
+    private String resolveAccountNo(String explicit, Map<String, Object> formData) {
+        if (explicit != null && !explicit.isBlank()) {
+            return explicit.trim();
+        }
+        if (formData == null || formData.isEmpty()) {
+            return null;
+        }
+        for (String key : List.of("accountNo", "account_no", "户号", "waterAccountNo", "water_account_no")) {
+            Object value = formData.get(key);
+            if (value != null && !String.valueOf(value).isBlank()) {
+                return String.valueOf(value).trim();
+            }
+        }
+        for (Map.Entry<String, Object> entry : formData.entrySet()) {
+            String key = entry.getKey() == null ? "" : entry.getKey();
+            Object value = entry.getValue();
+            if (value == null || String.valueOf(value).isBlank()) {
+                continue;
+            }
+            String lower = key.toLowerCase(Locale.ROOT);
+            if (lower.contains("account") || key.contains("户号")) {
+                return String.valueOf(value).trim();
+            }
+        }
+        return null;
     }
 
     private void applyAssignment(CustomerResponse response, CustomerAssignment assignment) {

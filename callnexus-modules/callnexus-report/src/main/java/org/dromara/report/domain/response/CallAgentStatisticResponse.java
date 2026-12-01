@@ -18,10 +18,17 @@ public class CallAgentStatisticResponse {
     private String agentExtension;
     @ExcelProperty("总话务量")
     private Long totalCalls;
-    @ExcelProperty("总接通量")
+    /** 接听量：已接通通话数 */
+    @ExcelProperty("接听量")
     private Long answeredCalls;
-    @ExcelProperty("总接通率(%)")
+    @ExcelProperty("接通率(%)")
     private BigDecimal answerRate;
+    /** 完成量：已接通且已挂机结束 */
+    @ExcelProperty("完成量")
+    private Long completedCalls;
+    /** 成功率：完成量 / 接听量 */
+    @ExcelProperty("成功率(%)")
+    private BigDecimal successRate;
     @ExcelProperty("呼出总量")
     private Long outboundCalls;
     @ExcelProperty("呼出接通量")
