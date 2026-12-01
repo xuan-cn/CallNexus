@@ -96,7 +96,7 @@ public class Ticket extends TenantEntity {
     private Long templateId;
 
     /**
-     * 【新增】工单类型：formal=正式推二级，simple=简易办结，feedback=信息反馈
+     * 【新增】工单类型：formal=正式推二级，simple=简易办结（含信息反馈）；feedback=历史信息反馈，已并入 simple 查询
      */
     private String ticketKind;
 

@@ -10,6 +10,7 @@ import org.dromara.common.core.domain.dto.StartProcessDTO;
 import org.dromara.common.core.enums.BusinessStatusEnum;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.service.WorkflowService;
+import org.dromara.common.core.utils.DateUtils;
 import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.customer.customer.domain.Customer;
 import org.dromara.customer.customer.mapper.CustomerMapper;
@@ -78,6 +79,8 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
         TicketPageQuery safeQuery = query == null ? new TicketPageQuery() : query;
+        Date createTimeBegin = DateUtils.parseDate(safeQuery.getCreateTimeBegin());
+        Date createTimeEnd = DateUtils.parseDate(safeQuery.getCreateTimeEnd());
         LambdaQueryWrapper<Ticket> wrapper = new LambdaQueryWrapper<Ticket>()
             .like(safeQuery.getTicketNo() != null && !safeQuery.getTicketNo().isBlank(), Ticket::getTicketNo, safeQuery.getTicketNo())
             .like(safeQuery.getCallerNumber() != null && !safeQuery.getCallerNumber().isBlank(), Ticket::getCallerNumber, safeQuery.getCallerNumber())
@@ -86,6 +89,8 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .eq(safeQuery.getUrgencyCode() != null && !safeQuery.getUrgencyCode().isBlank(), Ticket::getUrgencyCode, safeQuery.getUrgencyCode())
             .eq(safeQuery.getTemplateId() != null, Ticket::getTemplateId, safeQuery.getTemplateId())
             .eq(safeQuery.getVisitMode() != null && !safeQuery.getVisitMode().isBlank(), Ticket::getVisitMode, safeQuery.getVisitMode())
+            .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
+            .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd)
             .last("ORDER BY CASE WHEN ticket_status IN ('OPEN', 'PROCESSING') THEN 0 ELSE 1 END, "
                 + "urgency_weight DESC, CASE deadline_status WHEN 'OVERDUE' THEN 0 WHEN 'DUE_SOON' THEN 1 ELSE 2 END, create_time DESC");
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
@@ -702,6 +707,15 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if ("formal".equalsIgnoreCase(kind)) {
             // 兼容历史未写 kind 的交办单
             wrapper.and(w -> w.eq(Ticket::getTicketKind, "formal").or().isNull(Ticket::getTicketKind).or().eq(Ticket::getTicketKind, ""));
+            return;
+        }
+        if ("simple".equalsIgnoreCase(kind)) {
+            // 信息反馈已并入简易；兼容历史 ticket_kind=feedback
+            wrapper.and(w -> w.eq(Ticket::getTicketKind, "simple").or().eq(Ticket::getTicketKind, "feedback"));
+            return;
+        }
+        if ("feedback".equalsIgnoreCase(kind)) {
+            wrapper.and(w -> w.eq(Ticket::getTicketKind, "feedback").or().eq(Ticket::getTicketKind, "simple"));
             return;
         }
         wrapper.eq(Ticket::getTicketKind, kind);

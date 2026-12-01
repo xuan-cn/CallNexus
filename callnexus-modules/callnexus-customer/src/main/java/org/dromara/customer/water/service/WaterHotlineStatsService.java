@@ -1,9 +1,20 @@
 package org.dromara.customer.water.service;
 
 import cn.idev.excel.FastExcel;
+import cn.idev.excel.metadata.data.WriteCellData;
+import cn.idev.excel.write.handler.CellWriteHandler;
+import cn.idev.excel.write.handler.SheetWriteHandler;
+import cn.idev.excel.write.handler.context.CellWriteHandlerContext;
+import cn.idev.excel.write.metadata.holder.WriteSheetHolder;
+import cn.idev.excel.write.metadata.holder.WriteWorkbookHolder;
+import cn.idev.excel.write.metadata.style.WriteCellStyle;
+import cn.idev.excel.write.style.column.LongestMatchColumnWidthStyleStrategy;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import org.apache.poi.ss.usermodel.HorizontalAlignment;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.VerticalAlignment;
 import org.dromara.ai.domain.AiRealtimeCallSession;
 import org.dromara.ai.mapper.AiRealtimeCallSessionMapper;
 import org.dromara.call.domain.CallRecord;
@@ -257,18 +268,98 @@ public class WaterHotlineStatsService {
             List<Object> line = new ArrayList<>();
             for (Map<String, Object> col : columns) {
                 Object prop = col.get("prop");
-                line.add(prop == null ? "" : row.getOrDefault(String.valueOf(prop), ""));
+                Object raw = prop == null ? "" : row.getOrDefault(String.valueOf(prop), "");
+                line.add(excelCellValue(raw));
             }
             if (line.isEmpty()) {
                 line.add("");
             }
             body.add(line);
         }
+        List<Integer> colWidths = new ArrayList<>();
+        for (Map<String, Object> col : columns) {
+            String label = String.valueOf(col.getOrDefault("label", ""));
+            int fromMeta = col.get("width") instanceof Number n ? n.intValue() : 0;
+            // 中文标题按字数加宽，避免表头折行；meta width 按约 1px≈0.12 字符宽粗算
+            int fromLabel = Math.max(label.length() * 2 + 2, 8);
+            int fromPx = fromMeta > 0 ? Math.max(fromMeta / 7, fromLabel) : fromLabel;
+            colWidths.add(Math.min(Math.max(fromPx, fromLabel), 40));
+        }
         FastExcel.write(response.getOutputStream())
             .autoCloseStream(false)
             .head(head)
+            .registerWriteHandler(new LongestMatchColumnWidthStyleStrategy())
+            .registerWriteHandler(reportHeaderStyleHandler())
+            .registerWriteHandler(reportColumnWidthHandler(colWidths))
             .sheet(title)
             .doWrite(body);
+    }
+
+    /** 表头不折行、垂直居中 */
+    private CellWriteHandler reportHeaderStyleHandler() {
+        return new CellWriteHandler() {
+            @Override
+            public void afterCellDispose(CellWriteHandlerContext context) {
+                WriteCellData<?> cellData = context.getFirstCellData();
+                if (cellData == null) {
+                    return;
+                }
+                WriteCellStyle style = cellData.getOrCreateStyle();
+                style.setWrapped(false);
+                if (Boolean.TRUE.equals(context.getHead())) {
+                    style.setHorizontalAlignment(HorizontalAlignment.CENTER);
+                    style.setVerticalAlignment(VerticalAlignment.CENTER);
+                }
+            }
+        };
+    }
+
+    /** 按标题预留列宽，减少表头折行 */
+    private SheetWriteHandler reportColumnWidthHandler(List<Integer> colWidths) {
+        return new SheetWriteHandler() {
+            @Override
+            public void afterSheetCreate(WriteWorkbookHolder writeWorkbookHolder, WriteSheetHolder writeSheetHolder) {
+                Sheet sheet = writeSheetHolder.getSheet();
+                for (int i = 0; i < colWidths.size(); i++) {
+                    int width = Math.max(colWidths.get(i), 8);
+                    sheet.setColumnWidth(i, width * 256);
+                }
+            }
+        };
+    }
+
+    /**
+     * Excel 单元格：数字写 Number（右对齐）；「—」表示无法计算，导出留空。
+     */
+    private Object excelCellValue(Object value) {
+        if (value == null) {
+            return "";
+        }
+        if (value instanceof Number) {
+            return value;
+        }
+        String s = String.valueOf(value).trim();
+        // 「—」= 分母为 0 / 无对比意义，导出留空，避免看起来像数据杠
+        if (s.isEmpty() || "—".equals(s) || "-".equals(s) || "null".equalsIgnoreCase(s)) {
+            return "";
+        }
+        // "+12" / "-3" / "0"
+        if (s.matches("[+-]?\\d+")) {
+            return Long.parseLong(s.charAt(0) == '+' ? s.substring(1) : s);
+        }
+        // "+3.2" / "12.50"
+        if (s.matches("[+-]?\\d+\\.\\d+")) {
+            return Double.parseDouble(s.charAt(0) == '+' ? s.substring(1) : s);
+        }
+        // "12.5%" / "+3%" / "0%" → 写入百分数数值（如 12.5），便于右对齐与计算
+        if (s.matches("[+-]?\\d+(\\.\\d+)?%")) {
+            String n = s.substring(0, s.length() - 1);
+            if (n.charAt(0) == '+') {
+                n = n.substring(1);
+            }
+            return n.contains(".") ? Double.parseDouble(n) : Long.parseLong(n);
+        }
+        return s;
     }
 
     private List<Map<String, Object>> reportKpis(String id,
