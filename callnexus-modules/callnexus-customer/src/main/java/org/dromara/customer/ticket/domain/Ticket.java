@@ -10,72 +10,285 @@ import org.dromara.common.tenant.core.TenantEntity;
 
 import java.util.Date;
 
+/**
+ * 平台工单主表 cc_ticket。
+ * 二级办理环节在 cc_water_ticket_dispatch.dispatch_status，按 ticket_id 关联。
+ */
 @Data
 @EqualsAndHashCode(callSuper = true)
 @TableName("cc_ticket")
 public class Ticket extends TenantEntity {
+
+    /**
+     * 主键
+     */
     @TableId
     private Long id;
+
+    /**
+     * 工单编号
+     */
     private String ticketNo;
+
+    /**
+     * 工单状态：OPEN/PROCESSING/RESOLVED/CLOSED 等
+     */
     private TicketStatus ticketStatus;
+
+    /**
+     * 【新增】紧急程度ID
+     */
     private Long urgencyLevelId;
+
+    /**
+     * 【新增】紧急程度编码快照
+     */
     private String urgencyCode;
+
+    /**
+     * 【新增】紧急程度名称快照（列表「紧急程度」）
+     */
     private String urgencyName;
+
+    /**
+     * 【新增】紧急程度权重快照
+     */
     private Integer urgencyWeight;
+
+    /**
+     * 【新增】紧急程度颜色快照
+     */
     private String urgencyColor;
+
+    /**
+     * 客户ID
+     */
     private Long customerId;
+
+    /**
+     * 来电号码
+     */
     private String callerNumber;
+
+    /**
+     * 来源通话 businessCallId
+     */
     private String sourceCallId;
+
+    /**
+     * 【新增】来源类型（如 AI / 人工建单）
+     */
     private String sourceType;
+
+    /**
+     * 【新增】AI 填单草稿ID
+     */
     private Long sourceDraftId;
+
+    /**
+     * 【新增】智能体ID
+     */
     private Long aiAgentId;
+
+    /**
+     * 表单模板ID
+     */
     private Long templateId;
-    /** formal=推二级, simple=直接办结 */
+
+    /**
+     * 【新增】工单类型：formal=正式推二级，simple=简易办结，feedback=信息反馈
+     */
     private String ticketKind;
+
+    /**
+     * 【新增】业务类型 / 一级业务类别（列表「业务类型」）
+     */
     private String bizCategory;
+
+    /**
+     * 【新增】业务主题 / 二级主题（列表「业务主题」）
+     */
     private String bizTopic;
+
+    /**
+     * 【新增】所属片区 / 区域
+     */
     private String district;
+
+    /**
+     * 【新增】供水户号（列表「户号」）
+     */
     private String accountNo;
+
+    /**
+     * 【新增】转办部门编码
+     */
     private String assignDeptCode;
+
+    /**
+     * 【新增】转办部门名称（列表「转办部门」）
+     */
     private String assignDeptName;
+
+    /**
+     * 【新增】客户二级系统工单号
+     */
     private String externalTicketNo;
+
+    /**
+     * 【新增】建单时是否命中停水 0/1
+     */
     private Boolean outageHit;
-    /** USER | GOV_12345 | MEDIA | DEPT */
+
+    /**
+     * 【新增】工单来源：USER | GOV_12345 | MEDIA | DEPT
+     */
     private String callSource;
+
+    /**
+     * 【新增】12345/媒体来源单号
+     */
     private String sourceRefNo;
+
+    /**
+     * 【新增】问题描述 / 来电原因摘要
+     */
     private String callReason;
-    /** NONE|PENDING|SECTION_PASS|DIRECTOR_PASS|RETURNED */
+
+    /**
+     * 【新增】审核状态：NONE|PENDING|SECTION_PASS|DIRECTOR_PASS|RETURNED
+     */
     private String auditStatus;
-    /** NONE|PENDING|DONE */
+
+    /**
+     * 【新增】回传状态：NONE|PENDING|DONE
+     */
     private String returnStatus;
-    /** GOV_12345|MEDIA|OTHER */
+
+    /**
+     * 【新增】回传渠道：GOV_12345|MEDIA|OTHER
+     */
     private String returnChannel;
+
+    /**
+     * 【新增】回传单号
+     */
     private String returnRefNo;
+
+    /**
+     * 【新增】回传内容
+     */
     private String returnContent;
-    /** 媒体刊登核对 0/1 */
+
+    /**
+     * 【新增】媒体刊登核对 0/1
+     */
     private Integer mediaChecked;
+
+    /**
+     * 【新增】媒体核对说明
+     */
     private String mediaCheckNote;
-    /** NONE|MANUAL|AI */
+
+    /**
+     * 【新增】回访方式：NONE|MANUAL|AI
+     */
     private String visitMode;
+
+    /**
+     * 【新增】AI 满意度
+     */
     private String aiSatisfaction;
+
+    /**
+     * 【新增】AI 客户意见
+     */
     private String aiCustomerOpinion;
+
+    /**
+     * 【新增】创建工单时固化的流程编码
+     */
     private String workflowCode;
+
+    /**
+     * 【新增】工作流状态：draft、waiting、back、finish 等
+     */
     private String processStatus;
+
+    /**
+     * 【新增】工作流实例ID
+     */
     private Long flowInstanceId;
+
+    /**
+     * 【新增】当前流程节点编码
+     */
     private String currentNodeCode;
+
+    /**
+     * 【新增】当前流程节点名称
+     */
     private String currentNodeName;
+
+    /**
+     * 【新增】提交时间
+     */
     private Date submittedAt;
+
+    /**
+     * 【新增】办结/解决时间
+     */
     private Date resolvedAt;
+
+    /**
+     * 【新增】关闭时间
+     */
     private Date closedAt;
+
+    /**
+     * 【新增】时限快照（自然分钟）
+     */
     private Integer resolutionLimitMinutes;
+
+    /**
+     * 【新增】应办结截止时间
+     */
     private Date dueAt;
+
+    /**
+     * 【新增】即将超时提醒时间
+     */
     private Date remindAt;
+
+    /**
+     * 【新增】时限状态：NORMAL/DUE_SOON/OVERDUE/COMPLETED 等
+     */
     private TicketDeadlineStatus deadlineStatus;
+
+    /**
+     * 【新增】即将超时提醒已发送时间
+     */
     private Date dueSoonRemindedAt;
+
+    /**
+     * 【新增】首次判定超时时间
+     */
     private Date overdueAt;
+
+    /**
+     * 【新增】超时提醒已发送时间
+     */
     private Date overdueRemindedAt;
+
+    /**
+     * 乐观锁版本
+     */
     @Version
     private Integer version;
+
+    /**
+     * 逻辑删除
+     */
     @TableLogic
     private Boolean deleted;
 }
