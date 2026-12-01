@@ -1482,14 +1482,17 @@ public class WaterHotlineStatsService {
             .limit(3)
             .map(m -> m.get("name") + "(" + m.get("count") + ")")
             .collect(Collectors.joining("、"));
-        if (!StringUtils.hasText(hot)) {
-            hot = "暂无明显热点";
+        StringBuilder sb = new StringBuilder();
+        sb.append(period).append("：呼入 ").append(traffic.inbound()).append(" 通（有效 ")
+            .append(traffic.valid()).append(" / 无效 ").append(traffic.invalid()).append("），留言 ")
+            .append(leaveMsg).append(" 条；智能客服接待 ").append(aiRecv).append(" 通，直接办结 ")
+            .append(simpleFinish).append(" 通，正式交办 ").append(assign)
+            .append(" 件（转人工率 ").append(formatRate(toAgentRate)).append("%）；相关工单 ")
+            .append(tickets.size()).append(" 件。");
+        if (StringUtils.hasText(hot)) {
+            sb.append("热点诉求：").append(hot).append("。");
         }
-        return period + "：呼入 " + traffic.inbound() + " 通（有效 " + traffic.valid()
-            + " / 无效 " + traffic.invalid() + "），留言 " + leaveMsg + " 条；"
-            + "智能客服接待 " + aiRecv + " 通，直接办结 " + simpleFinish + " 通，正式交办 "
-            + assign + " 件（转人工率 " + formatRate(toAgentRate) + "%）；"
-            + "相关工单 " + tickets.size() + " 件。热点诉求：" + hot + "。";
+        return sb.toString();
     }
 
     private String shareText(long part, long total) {
