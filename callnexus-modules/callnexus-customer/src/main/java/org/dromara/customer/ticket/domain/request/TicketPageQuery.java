@@ -17,7 +17,17 @@ public class TicketPageQuery {
     private TicketDeadlineStatus deadlineStatus;
     private String urgencyCode;
     private Long templateId;
-    /** formal | simple | feedback；空表示全部 */
+    /** formal | simple（含历史 feedback）| feedback；空/ALL=全部 */
     private String ticketKind;
+    /** NONE|MANUAL|AI；回访列表可筛 */
+    private String visitMode;
+    /** NONE|PENDING|IN_PROGRESS|DONE|FAILED */
+    private String visitStatus;
+    /** true=仅看需回访（MANUAL/AI） */
+    private Boolean visitOnly;
+    /** 创建时间起（含），格式 yyyy-MM-dd HH:mm:ss */
+    private String createTimeBegin;
+    /** 创建时间止（含），格式 yyyy-MM-dd HH:mm:ss */
+    private String createTimeEnd;
     private List<DynamicFieldFilter> dynamicFilters;
 }

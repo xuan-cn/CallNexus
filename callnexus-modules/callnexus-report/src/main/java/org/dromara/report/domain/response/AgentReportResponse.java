@@ -18,12 +18,19 @@ public class AgentReportResponse {
     private String extension;
     @ExcelProperty("技能组")
     private String skillGroupNames;
-    @ExcelProperty("处理量")
+    /** 接听量：已接通通话腿数 */
+    @ExcelProperty("接听量")
     private Long handledCount;
     @ExcelProperty("呼入接听")
     private Long inboundAnsweredCount;
     @ExcelProperty("呼出接听")
     private Long outboundAnsweredCount;
+    /** 完成量：已接通且已挂机 */
+    @ExcelProperty("完成量")
+    private Long completedCount;
+    /** 成功率：完成量 / 接听量 */
+    @ExcelProperty("成功率(%)")
+    private BigDecimal successRate;
     @ExcelProperty("未接量")
     private Long missedCount;
     @ExcelProperty("总通话时长(秒)")

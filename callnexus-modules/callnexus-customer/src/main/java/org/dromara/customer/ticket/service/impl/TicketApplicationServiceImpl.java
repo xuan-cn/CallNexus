@@ -10,7 +10,10 @@ import org.dromara.common.core.domain.dto.StartProcessDTO;
 import org.dromara.common.core.enums.BusinessStatusEnum;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.service.WorkflowService;
+import org.dromara.common.core.utils.DateUtils;
 import org.dromara.common.satoken.utils.LoginHelper;
+import org.dromara.customer.customer.domain.Customer;
+import org.dromara.customer.customer.mapper.CustomerMapper;
 import org.dromara.customer.form.domain.FormBusinessType;
 import org.dromara.customer.form.domain.FormTemplate;
 import org.dromara.customer.form.mapper.FormTemplateMapper;
@@ -61,6 +64,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private static final DateTimeFormatter TICKET_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
     private final TicketMapper ticketMapper;
+    private final CustomerMapper customerMapper;
     private final FormTemplateMapper formTemplateMapper;
     private final DynamicFormSubmissionService formSubmissionService;
     private final DynamicFormQueryService formQueryService;
@@ -75,6 +79,8 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
         TicketPageQuery safeQuery = query == null ? new TicketPageQuery() : query;
+        Date createTimeBegin = DateUtils.parseDate(safeQuery.getCreateTimeBegin());
+        Date createTimeEnd = DateUtils.parseDate(safeQuery.getCreateTimeEnd());
         LambdaQueryWrapper<Ticket> wrapper = new LambdaQueryWrapper<Ticket>()
             .like(safeQuery.getTicketNo() != null && !safeQuery.getTicketNo().isBlank(), Ticket::getTicketNo, safeQuery.getTicketNo())
             .like(safeQuery.getCallerNumber() != null && !safeQuery.getCallerNumber().isBlank(), Ticket::getCallerNumber, safeQuery.getCallerNumber())
@@ -82,9 +88,18 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .eq(safeQuery.getDeadlineStatus() != null, Ticket::getDeadlineStatus, safeQuery.getDeadlineStatus())
             .eq(safeQuery.getUrgencyCode() != null && !safeQuery.getUrgencyCode().isBlank(), Ticket::getUrgencyCode, safeQuery.getUrgencyCode())
             .eq(safeQuery.getTemplateId() != null, Ticket::getTemplateId, safeQuery.getTemplateId())
+            .eq(safeQuery.getVisitMode() != null && !safeQuery.getVisitMode().isBlank(), Ticket::getVisitMode, safeQuery.getVisitMode())
+            .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
+            .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd)
             .last("ORDER BY CASE WHEN ticket_status IN ('OPEN', 'PROCESSING') THEN 0 ELSE 1 END, "
                 + "urgency_weight DESC, CASE deadline_status WHEN 'OVERDUE' THEN 0 WHEN 'DUE_SOON' THEN 1 ELSE 2 END, create_time DESC");
+        applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
         applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
+        if (Boolean.TRUE.equals(safeQuery.getVisitOnly())) {
+            wrapper.and(w -> w.in(Ticket::getVisitMode, List.of("MANUAL", "AI"))
+                .or()
+                .in(Ticket::getVisitStatus, List.of("PENDING", "IN_PROGRESS", "DONE", "FAILED")));
+        }
         DynamicFormQueryService.QueryCondition dynamicCondition = formQueryService.build(
             FormBusinessType.TICKET, safeQuery.getTemplateId(), safeQuery.getDynamicFilters(), "cc_ticket");
         if (!dynamicCondition.isEmpty()) {
@@ -181,6 +196,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticketMapper.insert(ticket);
         formSubmissionService.validateAndSave(request.getTemplateId(), FormBusinessType.TICKET, ticket.getId(), request.getFormData());
         callBusinessAssociationService.associateTicket(request.getSourceCallId(), ticket.getId(), request.getCustomerId());
+        syncCustomerAccountNo(request.getCustomerId(), ticket.getAccountNo());
         return ticket.getId();
     }
 
@@ -253,7 +269,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         }
         assertFormalReportedBeforeClose(ticket);
         assertVisitBeforeCloseIfRequired(ticket);
-        TicketCloseRequest closeForm = normalizeCloseRequest(request);
+        TicketCloseRequest closeForm = normalizeCloseRequest(request, ticket);
         applyCloseToDispatch(ticket, closeForm);
         appendCloseEvent(ticket, closeForm);
 
@@ -285,24 +301,58 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return normalized.contains("上报") || "办结".equals(normalized) || "已办结".equals(normalized);
     }
 
-    /** 正式单且策略开启时，必须先选人工/智能回访，不能仍是 NONE/空 */
+    /** 待回访兼容：库中 PENDING，或已选人工/智能但 status 仍为空/NONE */
+    private void applyVisitStatusFilter(LambdaQueryWrapper<Ticket> wrapper, String visitStatus) {
+        if (visitStatus == null || visitStatus.isBlank()) {
+            return;
+        }
+        String status = visitStatus.trim().toUpperCase();
+        if ("PENDING".equals(status)) {
+            wrapper.and(w -> w.eq(Ticket::getVisitStatus, "PENDING")
+                .or(q -> q.in(Ticket::getVisitMode, List.of("MANUAL", "AI"))
+                    .and(inner -> inner.isNull(Ticket::getVisitStatus)
+                        .or()
+                        .eq(Ticket::getVisitStatus, "")
+                        .or()
+                        .eq(Ticket::getVisitStatus, "NONE"))));
+            return;
+        }
+        wrapper.eq(Ticket::getVisitStatus, visitStatus.trim());
+    }
+
+    /**
+     * 正式单且策略开启时：
+     * - 必须先选人工/智能回访（不能仍是 NONE/空）
+     * - 人工回访须已登记结果（DONE）；智能体回访在办结后外呼，办结前仅要求已分流
+     */
     private void assertVisitBeforeCloseIfRequired(Ticket ticket) {
         if (!WaterVisitSupport.isFormalTicket(ticket) || !waterVisitPolicyService.requireVisitBeforeClose()) {
             return;
         }
-        String mode = ticket.getVisitMode() == null ? "" : ticket.getVisitMode().trim();
-        if (!StringUtils.hasText(mode) || "NONE".equalsIgnoreCase(mode)) {
+        String mode = ticket.getVisitMode() == null ? "" : ticket.getVisitMode().trim().toUpperCase();
+        if (!StringUtils.hasText(mode) || "NONE".equals(mode)) {
             throw new ServiceException("当前策略要求正式单先完成回访分流（人工/智能），再办结或关闭");
+        }
+        if ("MANUAL".equals(mode)) {
+            String status = resolveVisitStatus(ticket.getVisitMode(), ticket.getVisitStatus(), ticket.getAiSatisfaction());
+            if (!"DONE".equals(status)) {
+                throw new ServiceException("当前策略要求正式单人工回访先登记结果（满意度/意见），再办结或关闭");
+            }
         }
     }
 
-    private TicketCloseRequest normalizeCloseRequest(TicketCloseRequest request) {
+    private TicketCloseRequest normalizeCloseRequest(TicketCloseRequest request, Ticket ticket) {
         TicketCloseRequest form = request == null ? new TicketCloseRequest() : request;
         if (form.getWorkHours() == null) {
             form.setWorkHours(BigDecimal.ONE);
         }
-        if (!StringUtils.hasText(form.getSatisfaction())) {
-            form.setSatisfaction("未评价");
+        String visitSat = ticket == null ? "" : blankTo(ticket.getAiSatisfaction(), "");
+        String formSat = blankTo(form.getSatisfaction(), "");
+        if (!StringUtils.hasText(formSat) || "未评价".equals(formSat)) {
+            form.setSatisfaction(StringUtils.hasText(visitSat) ? visitSat : "未评价");
+        }
+        if (!StringUtils.hasText(form.getUserOpinion()) && ticket != null && StringUtils.hasText(ticket.getAiCustomerOpinion())) {
+            form.setUserOpinion(ticket.getAiCustomerOpinion().trim());
         }
         if (!StringUtils.hasText(form.getResponsibility())) {
             form.setResponsibility("我方");
@@ -343,9 +393,22 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         Date now = new Date();
         dispatch.setDispatchStatus("办结");
         dispatch.setWorkHours(form.getWorkHours());
-        dispatch.setSatisfaction(trimToNull(form.getSatisfaction()));
+        // normalize 已优先带回访结果；若仍为空则保留二级已有值，避免被空覆盖
+        String closeSatisfaction = blankTo(form.getSatisfaction(), "");
+        if ((!StringUtils.hasText(closeSatisfaction) || "未评价".equals(closeSatisfaction))
+            && StringUtils.hasText(dispatch.getSatisfaction())
+            && !"未评价".equals(dispatch.getSatisfaction())) {
+            closeSatisfaction = dispatch.getSatisfaction();
+            form.setSatisfaction(closeSatisfaction);
+        }
+        String closeOpinion = blankTo(form.getUserOpinion(), "");
+        if (!StringUtils.hasText(closeOpinion) && StringUtils.hasText(dispatch.getUserOpinion())) {
+            closeOpinion = dispatch.getUserOpinion();
+            form.setUserOpinion(closeOpinion);
+        }
+        dispatch.setSatisfaction(trimToNull(closeSatisfaction));
         dispatch.setResponsibility(trimToNull(form.getResponsibility()));
-        dispatch.setUserOpinion(trimToNull(form.getUserOpinion()));
+        dispatch.setUserOpinion(trimToNull(closeOpinion));
         dispatch.setArrivalOnTime(trimToNull(form.getArrivalOnTime()));
         dispatch.setOvertime(trimToNull(form.getOvertime()));
         dispatch.setQualified(trimToNull(form.getQualified()));
@@ -621,6 +684,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         response.setMediaChecked(ticket.getMediaChecked());
         response.setMediaCheckNote(ticket.getMediaCheckNote());
         response.setVisitMode(ticket.getVisitMode());
+        response.setVisitStatus(resolveVisitStatus(ticket.getVisitMode(), ticket.getVisitStatus(), ticket.getAiSatisfaction()));
         response.setAiSatisfaction(ticket.getAiSatisfaction());
         response.setAiCustomerOpinion(ticket.getAiCustomerOpinion());
         response.setWorkflowCode(ticket.getWorkflowCode());
@@ -646,6 +710,40 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return date == null ? null : date.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime();
     }
 
+    /** 回访状态：优先落库明确状态；已选人工/智能体时 NONE 视为待回访，避免列表显示「暂不回访」 */
+    public static String resolveVisitStatus(String visitMode, String visitStatus, String satisfaction) {
+        String mode = visitMode == null ? "" : visitMode.trim().toUpperCase();
+        String status = visitStatus == null ? "" : visitStatus.trim().toUpperCase();
+        // FAILED/进行中等以库值为准，避免有满意度文案时把失败盖成已回访
+        if ("FAILED".equals(status) || "IN_PROGRESS".equals(status) || "PENDING".equals(status) || "DONE".equals(status)) {
+            return status;
+        }
+        if (satisfaction != null && !satisfaction.isBlank()) {
+            return "DONE";
+        }
+        if (!status.isEmpty() && !"NONE".equals(status)) {
+            return status;
+        }
+        if (mode.isEmpty() || "NONE".equals(mode)) {
+            return "NONE";
+        }
+        if ("MANUAL".equals(mode) || "AI".equals(mode)) {
+            return "PENDING";
+        }
+        return "NONE";
+    }
+
+    public static String visitStatusFromMode(String visitMode) {
+        String mode = visitMode == null ? "" : visitMode.trim().toUpperCase();
+        if (mode.isEmpty() || "NONE".equals(mode)) {
+            return "NONE";
+        }
+        if ("MANUAL".equals(mode) || "AI".equals(mode)) {
+            return "PENDING";
+        }
+        return "NONE";
+    }
+
     private void applyTicketKindFilter(LambdaQueryWrapper<Ticket> wrapper, String ticketKind) {
         if (ticketKind == null || ticketKind.isBlank() || "ALL".equalsIgnoreCase(ticketKind)) {
             return;
@@ -654,6 +752,15 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if ("formal".equalsIgnoreCase(kind)) {
             // 兼容历史未写 kind 的交办单
             wrapper.and(w -> w.eq(Ticket::getTicketKind, "formal").or().isNull(Ticket::getTicketKind).or().eq(Ticket::getTicketKind, ""));
+            return;
+        }
+        if ("simple".equalsIgnoreCase(kind)) {
+            // 信息反馈已并入简易；兼容历史 ticket_kind=feedback
+            wrapper.and(w -> w.eq(Ticket::getTicketKind, "simple").or().eq(Ticket::getTicketKind, "feedback"));
+            return;
+        }
+        if ("feedback".equalsIgnoreCase(kind)) {
+            wrapper.and(w -> w.eq(Ticket::getTicketKind, "feedback").or().eq(Ticket::getTicketKind, "simple"));
             return;
         }
         wrapper.eq(Ticket::getTicketKind, kind);
@@ -672,15 +779,33 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return value instanceof String text && !text.isBlank() ? text.strip() : original;
     }
 
+    /** 建单时把户号回写客户主表，避免只落工单、客户列表仍空 */
+    private void syncCustomerAccountNo(Long customerId, String accountNo) {
+        if (customerId == null || !StringUtils.hasText(accountNo)) {
+            return;
+        }
+        String normalized = accountNo.trim();
+        customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
+            .eq(Customer::getId, customerId)
+            .and(w -> w.isNull(Customer::getAccountNo)
+                .or().eq(Customer::getAccountNo, "")
+                .or().ne(Customer::getAccountNo, normalized))
+            .set(Customer::getAccountNo, normalized));
+    }
+
     private void applyWaterFields(Ticket ticket, CreateTicketRequest request) {
         Map<String, Object> formData = request.getFormData() == null ? Map.of() : request.getFormData();
         ticket.setTicketKind(firstText(request.getTicketKind(), formText(formData, "ticketKind", "kind", "工单类型")));
-        ticket.setBizCategory(firstText(request.getBizCategory(), formText(formData, "bizCategory", "level1", "业务类别", "一级类型")));
-        ticket.setBizTopic(firstText(request.getBizTopic(), formText(formData, "bizTopic", "level2", "业务主题", "二级主题")));
-        ticket.setDistrict(firstText(request.getDistrict(), formText(formData, "district", "region", "片区")));
+        ticket.setBizCategory(firstText(request.getBizCategory(), formText(formData, "bizCategory", "level1", "业务类别", "一级类型", "工单类别")));
+        ticket.setBizTopic(firstText(request.getBizTopic(), formText(formData, "bizTopic", "level2", "业务主题", "二级主题", "工单主题")));
+        ticket.setDistrict(firstText(request.getDistrict(), formText(formData, "district", "region", "片区", "所属区域")));
         ticket.setAccountNo(firstText(request.getAccountNo(), formText(formData, "accountNo", "户号", "缴费档案号")));
         ticket.setAssignDeptCode(firstText(request.getAssignDeptCode(), formText(formData, "assignDeptCode", "suggestedDeptCode", "转办部门编码")));
         ticket.setAssignDeptName(firstText(request.getAssignDeptName(), formText(formData, "assignDeptName", "suggestedDeptName", "转办部门")));
+        // 来电号优先用请求入参；为空时从模板自定义字段回填，不覆盖已有值
+        if (ticket.getCallerNumber() == null || ticket.getCallerNumber().isBlank()) {
+            ticket.setCallerNumber(formText(formData, "callerNumber", "contactPhone", "phone", "联系电话"));
+        }
         Boolean outageHit = request.getOutageHit();
         if (outageHit == null) {
             Object raw = firstValue(formData, "outageHit", "hasOutage", "命中停水");
@@ -692,7 +817,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             }
         }
         ticket.setOutageHit(outageHit);
-        ticket.setCallSource(firstText(request.getCallSource(), formText(formData, "callSource", "来电来源", "sourceChannel")));
+        ticket.setCallSource(firstText(request.getCallSource(), formText(formData, "callSource", "来电来源", "sourceChannel", "工单来源")));
         ticket.setSourceRefNo(firstText(request.getSourceRefNo(), formText(formData, "sourceRefNo", "来源单号", "12345单号")));
         ticket.setCallReason(firstText(request.getCallReason(), formText(formData, "callReason", "来电原因", "issueDescription", "问题描述")));
         if (ticket.getTicketKind() == null || ticket.getTicketKind().isBlank()) {
@@ -729,6 +854,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (ticket.getVisitMode() == null || ticket.getVisitMode().isBlank()) {
             ticket.setVisitMode("NONE");
         }
+        ticket.setVisitStatus(visitStatusFromMode(ticket.getVisitMode()));
     }
 
     private String firstText(String preferred, String fallback) {

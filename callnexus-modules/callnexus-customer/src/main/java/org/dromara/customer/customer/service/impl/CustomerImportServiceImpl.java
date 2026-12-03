@@ -83,6 +83,10 @@ public class CustomerImportServiceImpl implements CustomerImportService {
     private static final Set<String> EXTRA_PHONE_HEADERS = Set.of(
         "其他号码", "备用号码", "多个号码", "附加号码", "additionalphones", "additional_phones"
     );
+    private static final Set<String> ACCOUNT_NO_HEADERS = Set.of(
+        "户号", "用水户号", "客户户号", "水表户号", "供水户号",
+        "accountno", "account_no", "wateraccountno", "water_account_no"
+    );
     private static final Set<String> TYPE_HEADERS = Set.of(
         "客户类型", "类型", "客户分类", "分类", "customer_type", "customertype"
     );
@@ -116,7 +120,7 @@ public class CustomerImportServiceImpl implements CustomerImportService {
             downloadTemplate(response);
             return;
         }
-        List<String> headers = new ArrayList<>(List.of("客户姓名", "主号码", "其他号码", "客户类型", "来源渠道", "标签", "备注"));
+        List<String> headers = new ArrayList<>(List.of("客户姓名", "主号码", "户号", "其他号码", "客户类型", "来源渠道", "标签", "备注"));
         headers.addAll(taskTemplateMapping(task.getFormTemplateId()).keySet());
         try (Workbook workbook = new XSSFWorkbook()) {
             Sheet sheet = workbook.createSheet("客户资料");
@@ -508,16 +512,22 @@ public class CustomerImportServiceImpl implements CustomerImportService {
             return;
         }
 
+        String accountNo = resolveImportAccountNo(draft);
         var existing = customerApplicationService.getByPhone(row.getNormalizedPhone());
         if (existing != null) {
             row.setCustomerId(Long.valueOf(String.valueOf(existing.getId())));
             if ("UPDATE".equals(defaultIfBlank(request.getDuplicateStrategy(), "SKIP"))) {
                 Customer customer = customerMapper.selectById(row.getCustomerId());
-                if (customer != null && !isBlank(row.getCustomerName())) {
-                    customer.setCustomerName(row.getCustomerName());
+                if (customer != null) {
+                    if (!isBlank(row.getCustomerName())) {
+                        customer.setCustomerName(row.getCustomerName());
+                    }
+                    if (!isBlank(accountNo)) {
+                        customer.setAccountNo(accountNo);
+                    }
                     customerMapper.updateById(customer);
                 }
-                saveDynamicForm(row, draft, request);
+                saveDynamicForm(row, draft, request, accountNo);
                 row.setStatus("IMPORTED");
                 row.setErrorMessage("客户已存在，已更新客户资料");
             } else {
@@ -530,6 +540,7 @@ public class CustomerImportServiceImpl implements CustomerImportService {
         CustomerImportData data = new CustomerImportData();
         data.setCustomerName(row.getCustomerName());
         data.setPrimaryPhone(row.getNormalizedPhone());
+        data.setAccountNo(accountNo);
         for (String phone : splitPhones(row.getAdditionalPhones())) {
             if (phone.equals(row.getNormalizedPhone())) {
                 continue;
@@ -542,24 +553,64 @@ public class CustomerImportServiceImpl implements CustomerImportService {
         Long customerId = customerApplicationService.importCustomer(data);
         row.setCustomerId(customerId);
         saveImportMetadata(row, request.getDefaultRemark());
-        saveDynamicForm(row, draft, request);
+        saveDynamicForm(row, draft, request, accountNo);
         row.setStatus("IMPORTED");
         row.setErrorMessage(NEW_CUSTOMER_RESULT);
     }
 
-    private void saveDynamicForm(CustomerImportRow row, ImportDraft draft, CustomerImportRequest request) {
-        if (request.getFormTemplateId() == null || draft.formValues().isEmpty()) {
-            return;
+    private void saveDynamicForm(CustomerImportRow row, ImportDraft draft, CustomerImportRequest request, String accountNo) {
+        if (request.getFormTemplateId() != null && !draft.formValues().isEmpty()) {
+            dynamicFormSubmissionService.validateAndSave(
+                request.getFormTemplateId(),
+                FormBusinessType.CUSTOMER,
+                row.getCustomerId(),
+                new HashMap<>(draft.formValues())
+            );
+            customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
+                .eq(Customer::getId, row.getCustomerId())
+                .set(Customer::getTemplateId, request.getFormTemplateId()));
         }
-        dynamicFormSubmissionService.validateAndSave(
-            request.getFormTemplateId(),
-            FormBusinessType.CUSTOMER,
-            row.getCustomerId(),
-            new HashMap<>(draft.formValues())
-        );
-        customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
-            .eq(Customer::getId, row.getCustomerId())
-            .set(Customer::getTemplateId, request.getFormTemplateId()));
+        // 表单列可能带户号；固定列已写入时仍再对齐一次，避免只映射了表单字段
+        String formAccountNo = resolveAccountNoFromForm(draft.formValues());
+        String finalAccountNo = !isBlank(accountNo) ? accountNo : formAccountNo;
+        if (!isBlank(finalAccountNo)) {
+            customerMapper.update(null, new LambdaUpdateWrapper<Customer>()
+                .eq(Customer::getId, row.getCustomerId())
+                .set(Customer::getAccountNo, finalAccountNo));
+        }
+    }
+
+    /** Excel 固定「户号」列，或表单字段中的户号 */
+    private String resolveImportAccountNo(ImportDraft draft) {
+        String direct = trim(draft.value("accountNo"));
+        if (!isBlank(direct)) {
+            return direct;
+        }
+        return resolveAccountNoFromForm(draft.formValues());
+    }
+
+    private String resolveAccountNoFromForm(Map<String, Object> formValues) {
+        if (formValues == null || formValues.isEmpty()) {
+            return null;
+        }
+        for (String key : List.of("accountNo", "account_no", "户号", "waterAccountNo", "water_account_no")) {
+            Object value = formValues.get(key);
+            if (value != null && !String.valueOf(value).isBlank()) {
+                return String.valueOf(value).trim();
+            }
+        }
+        for (Map.Entry<String, Object> entry : formValues.entrySet()) {
+            String key = entry.getKey() == null ? "" : entry.getKey();
+            Object value = entry.getValue();
+            if (value == null || String.valueOf(value).isBlank()) {
+                continue;
+            }
+            String lower = key.toLowerCase(Locale.ROOT);
+            if (lower.contains("account") || key.contains("户号")) {
+                return String.valueOf(value).trim();
+            }
+        }
+        return null;
     }
 
     private void saveImportMetadata(CustomerImportRow row, String remark) {
@@ -781,6 +832,7 @@ public class CustomerImportServiceImpl implements CustomerImportService {
         if (NAME_HEADERS.contains(header)) return "name";
         if (PHONE_HEADERS.contains(header)) return "phone";
         if (EXTRA_PHONE_HEADERS.contains(header)) return "additionalPhones";
+        if (ACCOUNT_NO_HEADERS.contains(header)) return "accountNo";
         if (TYPE_HEADERS.contains(header)) return "customerType";
         if (SOURCE_HEADERS.contains(header)) return "sourceChannel";
         if (TAG_HEADERS.contains(header)) return "tags";

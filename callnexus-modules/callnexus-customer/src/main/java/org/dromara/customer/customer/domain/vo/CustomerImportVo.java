@@ -11,6 +11,9 @@ public class CustomerImportVo {
     @ExcelProperty("主号码")
     private String primaryPhone;
 
+    @ExcelProperty("户号")
+    private String accountNo;
+
     @ExcelProperty("其他号码")
     private String additionalPhones;
 }

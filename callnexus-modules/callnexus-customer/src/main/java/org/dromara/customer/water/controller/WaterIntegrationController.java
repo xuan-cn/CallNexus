@@ -9,6 +9,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
 import org.dromara.customer.water.domain.dto.WaterDtos;
+import org.dromara.customer.water.service.WaterDispatchStatusSyncService;
 import org.dromara.customer.water.service.WaterIntegrationService;
 import org.springframework.web.bind.annotation.*;
 
@@ -20,6 +21,7 @@ import java.util.List;
 @RequiredArgsConstructor
 public class WaterIntegrationController {
     private final WaterIntegrationService waterIntegrationService;
+    private final WaterDispatchStatusSyncService waterDispatchStatusSyncService;
 
     /** 坐席只读运行模式，不含密钥 */
     @GetMapping("/runtime")
@@ -121,6 +123,12 @@ public class WaterIntegrationController {
         return R.ok(waterIntegrationService.pushTicket(request));
     }
 
+    /** 正式工单未推送 / 推送失败后按工单号补推二级 */
+    @PostMapping("/tickets/repush")
+    public R<WaterDtos.TicketPushResult> repush(@RequestParam String ticketNo) {
+        return R.ok(waterIntegrationService.repushTicket(ticketNo));
+    }
+
     /** 催办 / 重发 / 终止 / 跟进（新诉求）同步客户二级系统 */
     @PostMapping("/tickets/secondary-op")
     public R<WaterDtos.TicketSecondaryOpResult> secondaryOp(@Valid @RequestBody WaterDtos.TicketSecondaryOpRequest request) {
@@ -142,6 +150,13 @@ public class WaterIntegrationController {
     @PostMapping("/tickets/mock-advance")
     public R<WaterDtos.DispatchStatusView> mockAdvance(@RequestParam String ticketNo) {
         return R.ok(waterIntegrationService.mockAdvance(ticketNo));
+    }
+
+    /** 主动拉取未办结二级单进度（补偿回调缺失） */
+    @PostMapping("/tickets/dispatch/sync")
+    @SaCheckPermission(value = {"callcenter:water:dispatch", "callcenter:water:query", "callcenter:water:view"}, mode = SaMode.OR)
+    public R<Integer> syncDispatchStatus() {
+        return R.ok(waterDispatchStatusSyncService.syncOpenDispatches());
     }
 
     /** 客户系统回调入口：免登录，按租户 + 回调密钥校验 */

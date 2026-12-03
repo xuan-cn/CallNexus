@@ -14,6 +14,8 @@ public class CreateCustomerRequest {
     private String primaryPhone;
     @Size(max = 64)
     private String customerName;
+    @Size(max = 64)
+    private String accountNo;
     private Long templateId;
     private Long importTaskId;
     @Size(max = 64)

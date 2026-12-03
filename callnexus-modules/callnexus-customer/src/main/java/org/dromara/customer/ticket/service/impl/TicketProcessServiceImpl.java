@@ -101,6 +101,49 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         return ticketApplicationService.get(ticketId);
     }
 
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void recordAiCallback(Long ticketId, String visitStatus, String satisfaction, String opinion, String resultLabel) {
+        if (ticketId == null) {
+            return;
+        }
+        Ticket ticket = ticketMapper.selectById(ticketId);
+        if (ticket == null) {
+            return;
+        }
+        String status = visitStatus == null ? "" : visitStatus.trim().toUpperCase();
+        if ("IN_PROGRESS".equals(status)) {
+            appendEvent(ticket, "VISIT", "智能体回访拨打中",
+                "智能体外呼已开始拨打",
+                Map.of("visitMode", "AI", "visitStatus", "IN_PROGRESS", "source", "AI_CALLBACK"));
+            return;
+        }
+        boolean failed = "FAILED".equals(status);
+        String title = failed ? "智能体回访失败" : "智能体回访完成";
+        String content = "结果：" + nullToDash(firstNonBlank(resultLabel, opinion))
+            + "；满意度：" + nullToDash(satisfaction);
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("visitMode", "AI");
+        extra.put("visitStatus", failed ? "FAILED" : "DONE");
+        extra.put("source", "AI_CALLBACK");
+        if (StringUtils.hasText(satisfaction)) {
+            extra.put("satisfaction", satisfaction.trim());
+            ticket.setAiSatisfaction(satisfaction.trim());
+        }
+        if (StringUtils.hasText(opinion)) {
+            extra.put("customerOpinion", opinion.trim());
+            ticket.setAiCustomerOpinion(opinion.trim());
+        }
+        if (StringUtils.hasText(resultLabel)) {
+            extra.put("resultLabel", resultLabel.trim());
+        }
+        appendEvent(ticket, "SATISFACTION", title, content, extra);
+        // 字段可能已由外呼模块写入；此处再同步二级办理展示
+        if (StringUtils.hasText(ticket.getAiSatisfaction()) || StringUtils.hasText(ticket.getAiCustomerOpinion())) {
+            syncDispatchSatisfaction(ticket);
+        }
+    }
+
     private TicketResponse urge(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
         assertInProgressFormal(ticket);
@@ -355,9 +398,10 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             mode = suggestVisitMode(ticket);
         }
         ticket.setVisitMode(mode);
+        ticket.setVisitStatus(TicketApplicationServiceImpl.visitStatusFromMode(mode));
         ticketMapper.updateById(ticket);
         String content = firstNonBlank(request.getContent(), "回访方式：" + visitModeLabel(mode));
-        appendEvent(ticket, "VISIT", "回访分流", content, Map.of("visitMode", mode));
+        appendEvent(ticket, "VISIT", "回访分流", content, Map.of("visitMode", mode, "visitStatus", ticket.getVisitStatus()));
         return ticketApplicationService.get(ticket.getId());
     }
 
@@ -376,7 +420,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private String visitModeLabel(String mode) {
         return switch (blankTo(mode, "").toUpperCase(Locale.ROOT)) {
             case "MANUAL" -> "人工回访";
-            case "AI" -> "智能回访";
+            case "AI" -> "智能体回访";
             case "NONE" -> "暂不回访";
             default -> "未指定";
         };
@@ -405,11 +449,14 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             if (user != null && StringUtils.hasText(user.getNickname())) {
                 return user.getNickname();
             }
+            String username = LoginHelper.getUsername();
+            if (StringUtils.hasText(username)) {
+                return username;
+            }
         } catch (Exception ignored) {
-            // fall through
+            // 外呼回写等无登录上下文时记为系统
         }
-        String username = LoginHelper.getUsername();
-        return StringUtils.hasText(username) ? username : "系统";
+        return "系统";
     }
 
     private TicketResponse satisfaction(Ticket ticket, TicketProcessActionRequest request) {
@@ -423,12 +470,20 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         if (StringUtils.hasText(request.getCustomerOpinion())) {
             ticket.setAiCustomerOpinion(request.getCustomerOpinion().trim());
         }
+        // 人工登记满意度视为完成回访；未分流时默认记为人工回访
+        if (!StringUtils.hasText(ticket.getVisitMode()) || "NONE".equalsIgnoreCase(ticket.getVisitMode().trim())) {
+            ticket.setVisitMode("MANUAL");
+        }
+        if (StringUtils.hasText(ticket.getAiSatisfaction()) || StringUtils.hasText(ticket.getAiCustomerOpinion())) {
+            ticket.setVisitStatus("DONE");
+        }
         ticketMapper.updateById(ticket);
         appendEvent(ticket, "SATISFACTION", "满意度/客户意见",
             "满意度：" + nullToDash(ticket.getAiSatisfaction()) + "；意见：" + nullToDash(ticket.getAiCustomerOpinion()),
             Map.of(
                 "satisfaction", nullToEmpty(ticket.getAiSatisfaction()),
-                "customerOpinion", nullToEmpty(ticket.getAiCustomerOpinion())));
+                "customerOpinion", nullToEmpty(ticket.getAiCustomerOpinion()),
+                "visitStatus", nullToEmpty(ticket.getVisitStatus())));
         syncDispatchSatisfaction(ticket);
         return ticketApplicationService.get(ticket.getId());
     }
@@ -530,9 +585,17 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         event.setTitle(title);
         event.setContent(content);
         event.setExtraJson(extra == null || extra.isEmpty() ? null : JsonUtils.toJsonString(extra));
-        event.setOperatorId(LoginHelper.getUserId());
+        event.setOperatorId(safeOperatorId());
         event.setOperatorName(operatorDisplayName());
         eventMapper.insert(event);
+    }
+
+    private Long safeOperatorId() {
+        try {
+            return LoginHelper.isLogin() ? LoginHelper.getUserId() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private Ticket requireTicket(Long id) {

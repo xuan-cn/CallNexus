@@ -11,6 +11,7 @@ public class CustomerPageQuery {
     private Integer pageSize = 10;
     private String primaryPhone;
     private String customerName;
+    private String accountNo;
     private String customerType;
     private String sourceChannel;
     private String tags;

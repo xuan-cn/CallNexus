@@ -210,6 +210,12 @@ public class WaterMockClient {
                 current.setResent("否");
                 current.setTerminated("否");
                 current.setUrged("否");
+                current.setHandleResult("现场已处置完毕，供水恢复正常");
+                // 二级办理回传的现场照片（逗号分隔 URL；正式对接同字段）
+                current.setAttachments(
+                    "https://picsum.photos/seed/xining-water-before/640/480,"
+                        + "https://picsum.photos/seed/xining-water-after/640/480"
+                );
             }
             case "办结" -> {
                 current.setCloseTime(now);
@@ -217,6 +223,15 @@ public class WaterMockClient {
                 current.setWorkHours(new java.math.BigDecimal("2.5"));
                 current.setSatisfaction("未评价");
                 current.setResponsibility("我方");
+                if (current.getAttachments() == null || current.getAttachments().isBlank()) {
+                    current.setAttachments(
+                        "https://picsum.photos/seed/xining-water-before/640/480,"
+                            + "https://picsum.photos/seed/xining-water-after/640/480"
+                    );
+                }
+                if (current.getHandleResult() == null || current.getHandleResult().isBlank()) {
+                    current.setHandleResult("现场已处置完毕，供水恢复正常");
+                }
             }
             default -> {
             }

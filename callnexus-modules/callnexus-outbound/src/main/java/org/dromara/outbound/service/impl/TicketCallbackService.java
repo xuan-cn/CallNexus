@@ -22,6 +22,7 @@ import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketProcessService;
 import org.dromara.outbound.domain.OutboundMember;
 import org.dromara.outbound.domain.OutboundTask;
 import org.dromara.outbound.domain.OutboundTaskSource;
@@ -51,9 +52,11 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class TicketCallbackService {
     public static final String SOURCE = "TICKET_CALLBACK";
-    private static final Set<String> ENQUEUE_STATES = Set.of("DRAFT", "RUNNING", "COMPLETED");
+    /** 仅允许已启用/运行中任务入队，禁止草稿被悄悄拉起 */
+    private static final Set<String> ENQUEUE_STATES = Set.of("RUNNING", "COMPLETED");
     private static final Set<String> ACTIVE = Set.of("PENDING", "RETRY", "SCHEDULED", "CLAIMED", "DIALING");
     private final TicketApplicationService tickets;
+    private final TicketProcessService ticketProcessService;
     private final TicketMapper ticketMapper;
     private final CustomerApplicationService customers;
     private final FormTemplateApplicationService templates;
@@ -107,7 +110,9 @@ public class TicketCallbackService {
             throw new ServiceException("该号码不在当前工单的可选号码中，请刷新后重试");
         }
         OutboundTask task = lockTask(request.taskId());
-        if (task == null) throw new ServiceException("请选择没有普通名单或资料来源的 AI 自动外呼任务");
+        if (task == null) {
+            throw new ServiceException("请选择已启用的专用 AI 自动外呼任务（草稿任务不可入队）");
+        }
         if (blacklist.check(task.getId(), phone) != null) throw new ServiceException("号码命中外呼黑名单，未发起回访");
         return insertMember(ticket, task, phone, null, null, false);
     }
@@ -247,6 +252,76 @@ public class TicketCallbackService {
         return "simple".equals(kind) || "feedback".equals(kind);
     }
 
+    /** 智能体外呼开始拨打：回访中 */
+    public void markVisitInProgress(OutboundMember member) {
+        Long ticketId = ticketIdOf(member);
+        if (ticketId == null) {
+            return;
+        }
+        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticketId)
+            .set(Ticket::getVisitMode, "AI")
+            .set(Ticket::getVisitStatus, "IN_PROGRESS"));
+        try {
+            ticketProcessService.recordAiCallback(ticketId, "IN_PROGRESS", null, null, null);
+        } catch (Exception ignored) {
+            // 过程事件失败不影响外呼主流程
+        }
+    }
+
+    /** 智能体外呼结束：回写满意度并完成/失败回访状态 */
+    public void markVisitFinished(OutboundMember member, String resultCode, boolean failed) {
+        Long ticketId = ticketIdOf(member);
+        if (ticketId == null) {
+            return;
+        }
+        String satisfaction = mapTicketSatisfaction(resultCode);
+        String opinion = resultCode == null || resultCode.isBlank()
+            ? null
+            : org.dromara.ai.workflow.AiWorkflowTicketCallbackResults.label(resultCode);
+        LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticketId)
+            .set(Ticket::getVisitMode, "AI")
+            .set(Ticket::getVisitStatus, failed ? "FAILED" : "DONE");
+        if (satisfaction != null) {
+            update.set(Ticket::getAiSatisfaction, satisfaction);
+        }
+        if (opinion != null && !opinion.equals(resultCode)) {
+            update.set(Ticket::getAiCustomerOpinion, opinion);
+        }
+        ticketMapper.update(null, update);
+        try {
+            ticketProcessService.recordAiCallback(
+                ticketId,
+                failed ? "FAILED" : "DONE",
+                satisfaction,
+                opinion != null && !opinion.equals(resultCode) ? opinion : null,
+                opinion);
+        } catch (Exception ignored) {
+            // 过程事件/二级同步失败不影响外呼主流程
+        }
+    }
+
+    private Long ticketIdOf(OutboundMember member) {
+        if (member == null || !SOURCE.equals(member.getSourceType()) || member.getSourceId() == null) {
+            return null;
+        }
+        return member.getSourceId();
+    }
+
+    private String mapTicketSatisfaction(String resultCode) {
+        if (resultCode == null) {
+            return null;
+        }
+        return switch (resultCode) {
+            case "TICKET_SATISFIED" -> "满意";
+            case "TICKET_ACCEPTABLE" -> "一般";
+            case "TICKET_DISSATISFIED", "TICKET_UNRESOLVED" -> "不满意";
+            case "TICKET_DECLINED", "TICKET_UNCLEAR" -> "未知";
+            default -> null;
+        };
+    }
+
     private boolean isConsultationAiPhone(Ticket ticket, String phone) {
         return isConsultationTicket(ticket)
             && "AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))
@@ -304,6 +379,11 @@ public class TicketCallbackService {
         }
         member.setAttemptCount(0);
         members.insert(member);
+        // 同步工单回访状态，供回访列表展示
+        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getVisitMode, ticket.getVisitMode() == null || ticket.getVisitMode().isBlank() ? "AI" : ticket.getVisitMode())
+            .set(Ticket::getVisitStatus, blocked ? "FAILED" : "PENDING"));
         if (!blocked && !"RUNNING".equals(task.getStatus())) {
             tasks.update(null, new LambdaUpdateWrapper<OutboundTask>().eq(OutboundTask::getId, task.getId())
                 .set(OutboundTask::getStatus, "RUNNING")

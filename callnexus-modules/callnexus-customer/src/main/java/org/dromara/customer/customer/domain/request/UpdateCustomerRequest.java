@@ -11,6 +11,8 @@ public class UpdateCustomerRequest {
     @Size(max = 64)
     private String customerName;
     @Size(max = 64)
+    private String accountNo;
+    @Size(max = 64)
     private String sourceCallId;
     private Long templateId;
     private Long importTaskId;

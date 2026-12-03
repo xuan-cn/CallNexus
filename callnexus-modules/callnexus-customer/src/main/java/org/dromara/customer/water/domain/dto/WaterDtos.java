@@ -185,6 +185,10 @@ public final class WaterDtos {
         private String accountNo;
         private String address;
         private String contactName;
+        /** 一级业务类别（如业务报修） */
+        private String bizCategory;
+        /** 二级业务主题（如管道故障） */
+        private String bizTopic;
         @NotBlank
         private String issueDescription;
         private String urgency;

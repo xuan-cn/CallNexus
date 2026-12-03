@@ -16,6 +16,7 @@ import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketProcessService;
 import org.dromara.outbound.domain.OutboundMember;
 import org.dromara.outbound.domain.OutboundTask;
 import org.dromara.outbound.domain.response.OutboundBlacklistMatch;
@@ -57,7 +58,7 @@ class TicketCallbackServiceTest {
     private final FormTemplateApplicationService templates = mock(FormTemplateApplicationService.class);
     private final DynamicFormSubmissionService formData = mock(DynamicFormSubmissionService.class);
     private final CallSessionMapper calls = mock(CallSessionMapper.class);
-    private final TicketCallbackService service = new TicketCallbackService(tickets, ticketMapper,
+    private final TicketCallbackService service = new TicketCallbackService(tickets, mock(TicketProcessService.class), ticketMapper,
         mock(CustomerApplicationService.class), templates, tasks,
         mock(OutboundTaskSourceMapper.class), members, new PhoneNumberNormalizer(), blacklist, policies, formData, calls);
 
