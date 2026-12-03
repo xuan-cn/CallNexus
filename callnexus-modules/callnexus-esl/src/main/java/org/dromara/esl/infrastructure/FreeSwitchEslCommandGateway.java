@@ -19,6 +19,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -38,10 +39,22 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     @Override
     public void originate(EslEndpoint endpoint, String callId, String agentExtension, String destination,
                           OutboundRoute outboundRoute, CallOriginateContext context) {
+        CallOriginateContext safeContext = context == null ? CallOriginateContext.empty() : context;
+        String businessCallId = businessCallId(callId, safeContext);
+        String command = buildAgentOriginateCommand(endpoint, callId, agentExtension, destination, outboundRoute, safeContext);
+        sendCommand(endpoint, command);
+        log.info("FreeSWITCH 发起呼叫命令已提交，channelUuid={}，businessCallId={}，agentExtension={}，destination={}，external={}，gatewayCode={}，callerIdNumber={}，customerId={}，outboundTaskId={}，outboundMemberId={}",
+            callId, businessCallId, agentExtension, destination, outboundRoute != null && outboundRoute.isExternal(),
+            outboundRoute == null ? null : outboundRoute.getGatewayCode(), outboundCallerId(agentExtension, outboundRoute),
+            safeContext.customerId(), safeContext.outboundTaskId(), safeContext.outboundMemberId());
+    }
+
+    String buildAgentOriginateCommand(EslEndpoint endpoint, String callId, String agentExtension, String destination,
+                                      OutboundRoute outboundRoute, CallOriginateContext context) {
         requireDialValue(agentExtension);
         requireDialValue(destination);
         requireDialValue(endpoint.sipDomain());
-        String callerIdNumber = outboundRoute != null && outboundRoute.isExternal() ? outboundRoute.getCallerIdNumber() : agentExtension;
+        String callerIdNumber = outboundCallerId(agentExtension, outboundRoute);
         requireDialValue(callerIdNumber);
         CallOriginateContext safeContext = context == null ? CallOriginateContext.empty() : context;
         String businessCallId = businessCallId(callId, context);
@@ -54,22 +67,25 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             + optionalVariable("callnexus_customer_id", safeContext.customerId())
             + optionalVariable("callnexus_outbound_task_id", safeContext.outboundTaskId())
             + optionalVariable("callnexus_outbound_member_id", safeContext.outboundMemberId())
-            + ",recording_follow_transfer=true,recording_follow_attxfer=true"
             + ",origination_caller_id_number=" + callerIdNumber
             + ",origination_caller_id_name=" + callerIdNumber
-            + ",execute_on_answer=record_session::/var/lib/freeswitch/recordings/" + callId + ".wav"
-            + ",api_hangup_hook='bg_system /opt/callnexus/bin/upload-recording.sh " + businessCallId
-            + " /var/lib/freeswitch/recordings/" + callId + ".wav'"
             + ",hangup_after_bridge=true}";
+        // The called channel survives when an agent sends the live call to IVR.
         String destinationDialString = destinationDialString(endpoint, destination, endpoint.sipDomain(), outboundRoute,
-            businessCallId, agentExtension);
-        String command = "bgapi originate " + variables + userDialString(agentExtension, endpoint.sipDomain())
+            businessCallId, agentExtension, recordingVariables(callId, businessCallId));
+        return "bgapi originate " + variables + userDialString(agentExtension, endpoint.sipDomain())
             + " &bridge(" + destinationDialString + ")";
-        sendCommand(endpoint, command);
-        log.info("FreeSWITCH 发起呼叫命令已提交，channelUuid={}，businessCallId={}，agentExtension={}，destination={}，external={}，gatewayCode={}，callerIdNumber={}，customerId={}，outboundTaskId={}，outboundMemberId={}",
-            callId, businessCallId, agentExtension, destination, outboundRoute != null && outboundRoute.isExternal(),
-            outboundRoute == null ? null : outboundRoute.getGatewayCode(), callerIdNumber,
-            safeContext.customerId(), safeContext.outboundTaskId(), safeContext.outboundMemberId());
+    }
+
+    private static String outboundCallerId(String agentExtension, OutboundRoute outboundRoute) {
+        return outboundRoute != null && outboundRoute.isExternal() ? outboundRoute.getCallerIdNumber() : agentExtension;
+    }
+
+    private static String recordingVariables(String callId, String businessCallId) {
+        String path = "/var/lib/freeswitch/recordings/" + callId + ".wav";
+        return "RECORD_STEREO=true,record_sample_rate=8000,recording_follow_transfer=true,recording_follow_attxfer=true"
+            + ",execute_on_answer=record_session::" + path
+            + ",api_hangup_hook='bg_system /opt/callnexus/bin/upload-recording.sh " + businessCallId + " " + path + "'";
     }
 
     @Override
@@ -107,7 +123,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
         }
         variables.append('}');
         String dialString = destinationDialString(endpoint, destination, endpoint.sipDomain(), outboundRoute,
-            businessCallId, callerIdNumber);
+            businessCallId, callerIdNumber, "");
         String command = "bgapi originate " + variables + dialString
             + " &transfer(" + answeredDestination + " XML default)";
         sendCommand(endpoint, command);
@@ -690,7 +706,18 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     }
 
     EslFrame executeCommand(EslEndpoint endpoint, String command) {
+        return executeCommands(endpoint, List.of(command), false);
+    }
+
+    void sendRawCommands(EslEndpoint endpoint, List<String> commands) {
+        executeCommands(endpoint, commands, true);
+    }
+
+    private EslFrame executeCommands(EslEndpoint endpoint, List<String> commands, boolean validateResponses) {
         requireEndpoint(endpoint);
+        if (commands.isEmpty() || commands.stream().anyMatch(command -> command == null || command.isBlank())) {
+            throw new ServiceException("话务服务 ESL 命令不能为空");
+        }
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(endpoint.host(), endpoint.port()), CONNECT_TIMEOUT_MILLIS);
             socket.setSoTimeout(READ_TIMEOUT_MILLIS);
@@ -702,8 +729,13 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
                 }
                 write(output, "auth " + endpoint.password());
                 requireSuccess(readFrame(input), "FREESWITCH_ESL_AUTH_FAILED", "auth ******");
-                write(output, command);
-                return readFrame(input);
+                EslFrame response = null;
+                for (String command : commands) {
+                    write(output, command);
+                    response = readFrame(input);
+                    if (validateResponses) requireSuccess(response, "FREESWITCH_ESL_COMMAND_FAILED", command);
+                }
+                return response;
             }
         } catch (IOException exception) {
             log.error("FreeSWITCH ESL command failed, host={}, port={}", endpoint.host(), endpoint.port(), exception);
@@ -810,13 +842,14 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     }
 
     private String destinationDialString(EslEndpoint endpoint, String destination, String domain, OutboundRoute outboundRoute,
-                                         String businessCallId, String originalCaller) {
+                                         String businessCallId, String originalCaller, String channelVariables) {
         if (outboundRoute == null || !outboundRoute.isExternal()) {
             return "[absolute_codec_string=" + INTERNAL_ENDPOINT_CODEC
                 + ",callnexus_business_call_id=" + businessCallId
                 + ",callnexus_direction=INTERNAL"
                 + ",callnexus_original_caller=" + originalCaller
-                + ",callnexus_original_called=" + destination + "]"
+                + ",callnexus_original_called=" + destination
+                + (channelVariables.isEmpty() ? "" : "," + channelVariables) + "]"
                 + userDialString(destination, domain);
         }
         requireDialValue(outboundRoute.getGatewayCode());
@@ -830,6 +863,10 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             + ",effective_caller_id_name=" + callerIdNumber
             + ",absolute_codec_string=" + OUTBOUND_GATEWAY_CODEC
             + ",codec_string=" + OUTBOUND_GATEWAY_CODEC + "}";
+        String calledVariables = channelVariables.isEmpty() ? "" : "[callnexus_business_call_id=" + businessCallId
+            + ",callnexus_direction=OUTBOUND"
+            + ",callnexus_original_caller=" + originalCaller
+            + ",callnexus_original_called=" + destination + "," + channelVariables + "]";
         if (OutboundGatewayDialString.DEVICE_REGISTER.equals(outboundRoute.getGatewayAccessMode())) {
             String identity = outboundRoute.getRegisteredIdentity();
             String sipProfile = outboundRoute.getGatewaySipProfile();
@@ -842,9 +879,9 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             String deviceDialString = OutboundGatewayDialString.buildFromRegisteredContact(contact, destination);
             log.info("设备注册线路实时路由已解析，gatewayCode={}，registeredIdentity={}，destination={}，contact={}，dialString={}",
                 outboundRoute.getGatewayCode(), identity, destination, contact, deviceDialString);
-            return originateVariables + deviceDialString;
+            return originateVariables + calledVariables + deviceDialString;
         }
-        return originateVariables + OutboundGatewayDialString.build(outboundRoute.getGatewayAccessMode(),
+        return originateVariables + calledVariables + OutboundGatewayDialString.build(outboundRoute.getGatewayAccessMode(),
             outboundRoute.getGatewayCode(), outboundRoute.getRegisteredIdentity(), outboundRoute.getGatewaySipProfile(),
             outboundRoute.getSipDomain(), destination);
     }

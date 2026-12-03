@@ -584,7 +584,10 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             if (config.path("disclosureMaxInterruptions").asInt(2) < 1 || config.path("disclosureMaxInterruptions").asInt(2) > 5) result.getErrors().add("必要告知最多打断次数应为 1 到 5：" + nodeId);
         }
         if ("DIALOGUE_STEP".equals(type)) {
-            try { org.dromara.ai.workflow.handler.DialogueStepNodeHandler.options(config); }
+            try {
+                org.dromara.ai.workflow.handler.DialogueStepNodeHandler.confidenceThresholdPercent(config);
+                org.dromara.ai.workflow.handler.DialogueStepNodeHandler.options(config);
+            }
             catch (ServiceException exception) { result.getErrors().add(exception.getMessage() + "：" + nodeId); }
             if (config.has("collectedFields")) {
                 var fields = config.path("collectedFields");

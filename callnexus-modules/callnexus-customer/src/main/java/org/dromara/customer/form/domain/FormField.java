@@ -18,6 +18,7 @@ public class FormField extends TenantEntity {
     private String fieldCode;
     private String fieldName;
     private FormFieldType fieldType;
+    private String parentFieldCode;
     private Boolean requiredFlag;
     private Integer sortOrder;
     private Integer layoutSpan;

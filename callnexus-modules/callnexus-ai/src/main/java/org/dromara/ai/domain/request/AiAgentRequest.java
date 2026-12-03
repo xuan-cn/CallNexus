@@ -15,6 +15,12 @@ public class AiAgentRequest {
     @Size(max = 2000) private String welcomeMessage;
     @Size(max = 16) private String voiceTransport;
     @Size(max = 256) private String voiceTransportWsUrl;
+    private Boolean guidedServiceEnabled;
+    @Size(max = 32) private String guidedHandoffQueueCode;
+    @Size(max = 2000) private String guidedHandoffPhrases;
+    @Size(max = 2000) private String guidedHandoffGuidance;
+    @Size(max = 4000) private String guidedBusinessPrompt;
+    @Size(max = 1000) private String guidedConfirmationPhrases;
     private Boolean bargeInEnabled;
     private Boolean openingBargeInEnabled;
     @Pattern(regexp = "SENSITIVE|STANDARD|NOISY") private String bargeInMode;
@@ -32,7 +38,7 @@ public class AiAgentRequest {
     @DecimalMin("0") @DecimalMax("1") private BigDecimal faqScoreThreshold;
     @DecimalMin("0") @DecimalMax("2") private BigDecimal temperature;
     @Min(1) @Max(32768) private Integer maxOutputTokens;
-    @Min(0) @Max(50) private Integer historyMessageLimit;
+    @Min(0) @Max(999) private Integer historyMessageLimit;
     private Boolean systemAssistant;
     private Boolean enabled;
     private List<Long> knowledgeBaseIds;

@@ -49,6 +49,8 @@ public class SaveFormTemplateRequest {
         private String fieldName;
         @NotNull
         private FormFieldType fieldType;
+        @Size(max = 32)
+        private String parentFieldCode;
         @NotNull
         private Boolean required;
         private Integer sortOrder;
@@ -86,6 +88,7 @@ public class SaveFormTemplateRequest {
         @NotBlank
         @Size(max = 64)
         private String value;
+        private List<@NotBlank @Size(max = 64) String> parentOptionValues;
         private Integer sortOrder;
     }
 }

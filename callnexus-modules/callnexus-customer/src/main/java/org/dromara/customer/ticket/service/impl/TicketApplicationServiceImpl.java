@@ -96,10 +96,14 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         List<Long> ticketIds = page.getRecords().stream().map(Ticket::getId).toList();
         Map<Long, Map<String, Object>> formDataByTicket = formSubmissionService.getFormData(FormBusinessType.TICKET, ticketIds);
         Map<Long, String> dispatchStatusByTicket = loadDispatchStatusMap(ticketIds);
+        Map<Long, String> suggestedDeptByTicket = loadSuggestedDeptMap(ticketIds);
+        var optionsByTicket = loadBusinessOptions(ticketIds);
         List<TicketResponse> responses = page.getRecords().stream().map(ticket -> {
             TicketResponse response = toResponse(ticket);
             response.setFormData(formDataByTicket.getOrDefault(ticket.getId(), Map.of()));
             response.setDispatchStatus(dispatchStatusByTicket.get(ticket.getId()));
+            response.setSuggestedDeptName(suggestedDeptByTicket.get(ticket.getId()));
+            applyBusinessLabels(response, optionsByTicket.getOrDefault(ticket.getId(), List.of()));
             return response;
         }).toList();
         return new TableDataInfo<>(responses, page.getTotal());
@@ -111,7 +115,43 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         TicketResponse response = toResponse(ticket);
         response.setFormData(formSubmissionService.getFormData(FormBusinessType.TICKET, id));
         response.setDispatchStatus(loadDispatchStatusMap(List.of(id)).get(id));
+        response.setSuggestedDeptName(loadSuggestedDeptMap(List.of(id)).get(id));
+        applyBusinessLabels(response, loadBusinessOptions(List.of(id)).getOrDefault(id, List.of()));
         return response;
+    }
+
+    private Map<Long, List<TicketMapper.TicketBusinessOption>> loadBusinessOptions(List<Long> readableTicketIds) {
+        if (readableTicketIds.isEmpty()) return Map.of();
+        return ticketMapper.selectTicketBusinessOptions(readableTicketIds).stream()
+            .collect(Collectors.groupingBy(TicketMapper.TicketBusinessOption::ticketId));
+    }
+
+    static void applyBusinessLabels(TicketResponse response, List<TicketMapper.TicketBusinessOption> options) {
+        response.setBizCategoryLabel(resolveBusinessLabel(response.getBizCategory(), options, true,
+            List.of("bizCategory", "level1", "业务类别", "一级类型")));
+        response.setBizTopicLabel(resolveBusinessLabel(response.getBizTopic(), options, false,
+            List.of("bizTopic", "level2", "业务主题", "二级主题")));
+    }
+
+    private static String resolveBusinessLabel(String value, List<TicketMapper.TicketBusinessOption> options,
+                                               boolean category, List<String> legacyFields) {
+        if (!StringUtils.hasText(value)) return null;
+        var matches = options.stream().filter(option -> value.equals(option.optionValue())).toList();
+        var exact = matches.stream().filter(option -> option.fieldCode().equals(category ? option.categoryField() : option.topicField()))
+            .map(TicketMapper.TicketBusinessOption::optionLabel).distinct().toList();
+        if (!exact.isEmpty()) return exact.size() == 1 ? exact.get(0) : null;
+        var legacy = matches.stream().filter(option -> legacyFields.contains(option.fieldCode()))
+            .map(TicketMapper.TicketBusinessOption::optionLabel).distinct().toList();
+        return legacy.size() == 1 ? legacy.get(0) : null;
+    }
+
+    private Map<Long, String> loadSuggestedDeptMap(List<Long> readableTicketIds) {
+        if (readableTicketIds.isEmpty()) return Map.of();
+        Map<Long, String> suggestions = new java.util.HashMap<>();
+        for (var suggestion : ticketMapper.selectRoutingSuggestions(readableTicketIds)) {
+            suggestions.put(suggestion.ticketId(), suggestion.departmentName());
+        }
+        return suggestions;
     }
 
     @Override
@@ -128,6 +168,11 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setAiAgentId(request.getAiAgentId());
         ticket.setTemplateId(request.getTemplateId());
         applyWaterFields(ticket, request);
+        String tenant = org.dromara.common.tenant.helper.TenantHelper.getTenantId();
+        if (request.getTemplateId() != null && tenant != null && !tenant.isBlank()) {
+            fillMappedBusinessFields(ticket, request.getFormData(),
+                ticketMapper.selectTicketBusinessFields(tenant, request.getTemplateId()));
+        }
         ticketUrgencyLevelService.applyToTicket(ticket, request.getUrgencyLevelId());
         FormTemplate template = requireTicketTemplate(request.getTemplateId());
         ticket.setWorkflowCode(normalizeWorkflowCode(template.getWorkflowCode()));
@@ -612,6 +657,19 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             return;
         }
         wrapper.eq(Ticket::getTicketKind, kind);
+    }
+
+    static void fillMappedBusinessFields(Ticket ticket, Map<String, Object> data, TicketMapper.TicketBusinessFields mapping) {
+        if (data == null || mapping == null) return;
+        ticket.setBizCategory(mappedField(ticket.getBizCategory(), data, mapping.categoryField()));
+        ticket.setBizTopic(mappedField(ticket.getBizTopic(), data, mapping.topicField()));
+        ticket.setDistrict(mappedField(ticket.getDistrict(), data, mapping.regionField()));
+    }
+
+    private static String mappedField(String original, Map<String, Object> data, String key) {
+        if (original != null && !original.isBlank() || key == null || key.isBlank()) return original;
+        Object value = data.get(key);
+        return value instanceof String text && !text.isBlank() ? text.strip() : original;
     }
 
     private void applyWaterFields(Ticket ticket, CreateTicketRequest request) {

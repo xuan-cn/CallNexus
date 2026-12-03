@@ -30,8 +30,9 @@ public class AiAgentNodeCompiler implements IvrNodeCompiler {
             return;
         }
         if (realtimeDialplanService.isUniMrcpTransport()) {
-            AiRealtimeDialplanService.UniMrcpOpeningPrompt opening = realtimeDialplanService.buildUniMrcpOpeningPrompt(agentId);
-            context.xml().append("      <action application=\"export\" data=\"callnexus_ai_active=true\"/>\n")
+            realtimeDialplanService.validate(agentId);
+            context.xml().append("      <action application=\"export\" data=\"callnexus_ai_opening_preplayed=false\"/>\n")
+                .append("      <action application=\"export\" data=\"callnexus_ai_active=true\"/>\n")
                 .append("      <action application=\"export\" data=\"callnexus_ai_transport=UNIMRCP\"/>\n")
                 .append("      <action application=\"export\" data=\"callnexus_ai_agent_id=")
                 .append(agentId)
@@ -43,12 +44,6 @@ public class AiAgentNodeCompiler implements IvrNodeCompiler {
                 .append(context.node().id())
                 .append("\"/>\n")
                 .append("      <action application=\"export\" data=\"callnexus_ai_customer_leg_uuid=${uuid}\"/>\n");
-            if (opening.hasText()) {
-                context.xml().append("      <action application=\"export\" data=\"callnexus_ai_opening_preplayed=true\"/>\n")
-                    .append("      <action application=\"speak\" data=\"")
-                    .append(context.renderSupport().escape(speakData(opening)))
-                    .append("\"/>\n");
-            }
             context.xml().append("      <action application=\"park\"/>\n");
         } else {
             String streamUrl = realtimeDialplanService.buildStreamUrl(agentId, context.flow().getId(), context.freeSwitchNodeId());
@@ -81,11 +76,4 @@ public class AiAgentNodeCompiler implements IvrNodeCompiler {
         }
     }
 
-    private String speakData(AiRealtimeDialplanService.UniMrcpOpeningPrompt opening) {
-        return cleanSegment(opening.profile()) + "|" + cleanSegment(opening.voice()) + "|" + cleanSegment(opening.text());
-    }
-
-    private String cleanSegment(String value) {
-        return value == null ? "" : value.replace('|', '，').trim();
-    }
 }

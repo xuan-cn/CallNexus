@@ -766,10 +766,10 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         if (result != null && "DIALOGUE_STEP".equals(node.path("type").asText())) {
             Map<String, Object> details = new LinkedHashMap<>();
             String prefix = "workflow.dialogue." + node.path("id").asText() + ".";
-            for (String field : List.of("aiCalled", "decision", "confidence", "evidence", "optionCode", "reason", "matchReason", "timings", "missingFields", "limitReached")) {
+            for (String field : List.of("aiCalled", "decision", "confidence", "thresholdPercent", "evidence", "optionCode", "reason", "matchReason", "timings", "missingFields", "limitReached", "promptPreview", "knowledgeTrace")) {
                 if (result.variableUpdates().containsKey(prefix + field)) {
                     Object value = result.variableUpdates().get(prefix + field);
-                    details.put(field, value instanceof String text ? trim(text, 200) : value);
+                    details.put(field, value instanceof String text ? trim(text, "promptPreview".equals(field) ? 1000 : 200) : value);
                 }
             }
             var config = node.path("config");
@@ -790,6 +790,7 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
                 if (payload.length() > 1980) {
                     details.remove("matchedLabels");
                     details.put("detailsTruncated", true);
+                    if (details.get("promptPreview") instanceof String prompt) details.put("promptPreview", trim(prompt, 450));
                     payload = OBJECT_MAPPER.writeValueAsString(Map.of("output", "", "details", details));
                 }
                 if (payload.length() <= 1980) log.setOutputSummary("DIALOGUE_TRACE:" + payload);

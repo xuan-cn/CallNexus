@@ -8,15 +8,23 @@ import org.dromara.ai.provider.AsrProviderRegistry;
 import org.dromara.ai.provider.AsrSegment;
 import org.dromara.ai.provider.AsrTranscribeRequest;
 import org.dromara.ai.provider.AsrTranscribeResult;
+import org.dromara.ai.provider.StreamingAsrListener;
+import org.dromara.ai.provider.StreamingAsrProviderRegistry;
+import org.dromara.ai.provider.StreamingAsrRequest;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.resource.node.service.FreeSwitchNodeQueryService;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * AI 实时 ASR 桥接服务，与 {@link AiRealtimeTtsInternalService} 对称：
@@ -36,6 +44,93 @@ public class AiRealtimeAsrInternalService {
     private final FreeSwitchNodeQueryService nodeQueryService;
     private final AsrProviderRegistry asrProviderRegistry;
     private final AiSpeechProviderSelector speechProviderSelector;
+    private final StreamingAsrProviderRegistry streamingAsrRegistry;
+
+    public AiRealtimeAsrResponse transcribeStream(String nodeCode, String nodeToken, String tenantId,
+                                                  String contentType, InputStream audio) {
+        if (StringUtils.isBlank(tenantId) || StringUtils.isBlank(nodeCode) || StringUtils.isBlank(nodeToken)) {
+            throw new ServiceException("AI 实时 ASR 节点鉴权失败");
+        }
+        Long nodeId = nodeQueryService.resolveEnabledNodeIdByAgentToken(tenantId, nodeCode, nodeToken);
+        if (nodeId == null) {
+            throw new ServiceException("AI 实时 ASR 节点鉴权失败");
+        }
+        AudioFormat format = parseContentType(contentType);
+        int rate = format.sampleRate();
+        if (!"pcm".equals(format.format()) || (rate != 8000 && rate != 16000)) {
+            throw new ServiceException("流式 ASR 只接受 8kHz 或 16kHz 单声道 PCM");
+        }
+        return TenantHelper.dynamic(tenantId, () -> streamInTenant(nodeId, rate, audio));
+    }
+
+    AiRealtimeAsrResponse streamInTenant(Long nodeId, int rate, InputStream audio) {
+        long started = System.nanoTime();
+        var provider = speechProviderSelector.requireDefaultStreamingAsr();
+        var result = new CompletableFuture<AsrTranscribeResult>();
+        var firstText = new AtomicBoolean();
+        var listener = new StreamingAsrListener() {
+            @Override
+            public void onResult(AsrSegment segment) {
+                if (StringUtils.isNotBlank(segment.text()) && firstText.compareAndSet(false, true)) {
+                    log.info("AI MRCP 流式 ASR 首字，nodeId={}，final={}，requestToFirstTextMs={}",
+                        nodeId, segment.finalResult(), (System.nanoTime() - started) / 1_000_000L);
+                }
+            }
+
+            @Override
+            public void onCompleted(AsrTranscribeResult finalResult) {
+                result.complete(finalResult);
+            }
+
+            @Override
+            public void onError(String message) {
+                result.completeExceptionally(new ServiceException(message));
+            }
+        };
+        var request = new StreamingAsrRequest("pcm", 16000, DEFAULT_LANGUAGE,
+            Map.of("nodeId", nodeId, "mrcpStreamingTurn", true));
+        try (var session = streamingAsrRegistry.get(provider.getProviderType()).open(provider, request, listener)) {
+            int total = 0;
+            // Batch 40 ms; readNBytes also keeps PCM sample boundaries across transport chunks.
+            for (byte[] pcm; (pcm = audio.readNBytes(rate * 2 * 40 / 1000)).length > 0; ) {
+                total += pcm.length;
+                if ((pcm.length & 1) != 0 || total > MAX_AUDIO_BYTES) {
+                    throw new ServiceException("流式 ASR PCM 长度无效");
+                }
+                if (result.isDone()) {
+                    throw new ServiceException("流式 ASR 在音频结束前关闭");
+                }
+                session.send(rate == 8000 ? upsamplePcm(pcm) : pcm);
+            }
+            if (total == 0) {
+                throw new ServiceException("ASR 音频不能为空");
+            }
+            long finishedAudio = System.nanoTime();
+            session.finish();
+            AsrTranscribeResult recognized = result.get(5, TimeUnit.SECONDS);
+            String transcript = recognized == null ? null : recognized.fullText();
+            log.info("AI MRCP 流式 ASR 完成，nodeId={}，sampleRate={}，bytes={}，audioEndToFinalMs={}",
+                nodeId, rate, total, (System.nanoTime() - finishedAudio) / 1_000_000L);
+            return new AiRealtimeAsrResponse(StringUtils.blankToDefault(transcript, "").trim(),
+                confidenceOf(recognized), DEFAULT_LANGUAGE);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new ServiceException("流式 ASR 已中断");
+        } catch (IOException exception) {
+            throw new ServiceException("流式 ASR 音频连接已断开");
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException exception) {
+            throw new ServiceException("流式 ASR 未取得最终结果");
+        }
+    }
+
+    private static byte[] upsamplePcm(byte[] input) {
+        byte[] output = new byte[input.length * 2];
+        for (int i = 0; i < input.length; i += 2) {
+            output[i * 2] = output[i * 2 + 2] = input[i];
+            output[i * 2 + 1] = output[i * 2 + 3] = input[i + 1];
+        }
+        return output;
+    }
 
     public AiRealtimeAsrResponse transcribe(String nodeCode, String nodeToken, String tenantId,
                                             String contentType, String language, String callUuid,

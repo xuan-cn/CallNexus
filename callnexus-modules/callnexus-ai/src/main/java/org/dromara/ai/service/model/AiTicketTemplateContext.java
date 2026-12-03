@@ -10,7 +10,16 @@ public record AiTicketTemplateContext(
     List<Field> fields
 ) {
     public record Field(String code, String name, String type, boolean required,
-                        Object defaultValue, List<String> options) {
+                        Object defaultValue, List<String> options, Map<String, String> optionLabels,
+                        String parentFieldCode, Map<String, List<String>> allowedParentValues) {
+        public Field(String code, String name, String type, boolean required, Object defaultValue, List<String> options) {
+            this(code, name, type, required, defaultValue, options, Map.of(), null, Map.of());
+        }
+
+        public boolean matchesParent(Object value, Object parentValue) {
+            return parentFieldCode == null || (value != null && parentValue != null
+                && allowedParentValues.getOrDefault(String.valueOf(value), List.of()).contains(String.valueOf(parentValue)));
+        }
     }
 
     public Map<String, Field> fieldMap() {

@@ -22,11 +22,14 @@ public class TicketResponse {
     private Long templateId;
     private String ticketKind;
     private String bizCategory;
+    private String bizCategoryLabel;
     private String bizTopic;
+    private String bizTopicLabel;
     private String district;
     private String accountNo;
     private String assignDeptCode;
     private String assignDeptName;
+    private String suggestedDeptName;
     private String externalTicketNo;
     /** 二级办理环节：待签收→已签收→派工→进场→处理中→上报→办结（或终止） */
     private String dispatchStatus;

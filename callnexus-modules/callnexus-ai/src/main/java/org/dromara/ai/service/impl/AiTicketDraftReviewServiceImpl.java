@@ -13,6 +13,7 @@ import org.dromara.ai.service.*;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.ai.service.model.AiWorkflowTicketDraftEvent;
+import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
 import org.dromara.common.satoken.utils.LoginHelper;
@@ -65,6 +66,7 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
             .in(AiTicketDraft::getStatus, REVIEWABLE)
             .set(AiTicketDraft::getTitle, request.getTitle())
             .set(AiTicketDraft::getSummary, request.getSummary())
+            .set(request.getTicketKind() != null, AiTicketDraft::getTicketKind, request.getTicketKind())
             .set(AiTicketDraft::getFormDataJson, JsonUtils.toJsonString(formData))
             .set(AiTicketDraft::getMissingFieldsJson, JsonUtils.toJsonString(missingFields))
             .setSql("version = version + 1"));
@@ -94,7 +96,11 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
     public Long approve(Long id, AiTicketDraftReviewRequest request) {
         AiTicketDraft draft = requireReviewable(id);
         if (!Objects.equals(draft.getVersion(), request.getVersion())) throw conflict();
-        if (Objects.equals(draft.getPolicyId(), AiWorkflowTicketDraftEvent.WORKFLOW_POLICY_ID)) {
+        if (Objects.equals(draft.getPolicyId(), GuidedIntake.DRAFT_POLICY_ID)
+            && (draft.getTicketKind() == null || !Set.of("formal", "simple", "feedback").contains(draft.getTicketKind()))) {
+            throw new ServiceException("请先核对并保存办单类型");
+        }
+        if (retainedDraft(draft)) {
             AiTicketBusinessContextProvider provider = contextProviders.getIfAvailable();
             if (provider == null) throw new ServiceException("工单业务上下文提供器未加载");
             if (provider.hasFormalTicket(draft.getSourceCallId())) {
@@ -105,7 +111,8 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
         if (conversion == null) throw new ServiceException("AI 工单转换服务未加载");
         Long ticketId = conversion.convert(new AiTicketConversionService.Command(draft.getId(), draft.getCustomerId(),
             draft.getCallerNumber(), draft.getSourceCallId(), draft.getTicketTemplateId(), draft.getAiAgentId(),
-            map(draft.getFormDataJson()), "REVIEW", null, null, "CREATE_ONLY"));
+            map(draft.getFormDataJson()), Objects.equals(draft.getPolicyId(), GuidedIntake.DRAFT_POLICY_ID)
+                ? "GUIDED_REVIEW" : "REVIEW", null, null, "CREATE_ONLY", draft.getTicketKind()));
         int updated = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getId, id).eq(AiTicketDraft::getVersion, request.getVersion())
             .in(AiTicketDraft::getStatus, REVIEWABLE)
@@ -147,8 +154,8 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
     @Transactional(rollbackFor = Exception.class)
     public void regenerate(Long id, AiTicketDraftReviewRequest request) {
         AiTicketDraft before = require(id);
-        if (Objects.equals(before.getPolicyId(), AiWorkflowTicketDraftEvent.WORKFLOW_POLICY_ID)) {
-            throw new ServiceException("流程留存草稿不支持重新生成，请人工补录");
+        if (retainedDraft(before)) {
+            throw new ServiceException("通话留存草稿不支持重新生成，请人工补录");
         }
         if (!REVIEWABLE.contains(before.getStatus()) && !"FAILED".equals(before.getStatus())) {
             throw new ServiceException("当前草稿状态不能重新生成");
@@ -222,6 +229,10 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
         return value;
     }
     private ServiceException conflict() { return new ServiceException("草稿已被其他用户修改，请刷新后重试"); }
+    private boolean retainedDraft(AiTicketDraft draft) {
+        return Objects.equals(draft.getPolicyId(), AiWorkflowTicketDraftEvent.WORKFLOW_POLICY_ID)
+            || Objects.equals(draft.getPolicyId(), GuidedIntake.DRAFT_POLICY_ID);
+    }
     private void audit(Long id, String action, Object before, Object after, String remark) {
         AiTicketDraftAudit value = new AiTicketDraftAudit(); value.setDraftId(id); value.setActionType(action);
         value.setBeforeDataJson(JsonUtils.toJsonString(before)); value.setAfterDataJson(JsonUtils.toJsonString(after)); value.setRemark(remark);
@@ -232,12 +243,21 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
         response.setId(value.getId()); response.setAiAgentId(value.getAiAgentId()); response.setSourceCallId(value.getSourceCallId());
         response.setCustomerId(value.getCustomerId()); response.setCallerNumber(value.getCallerNumber()); response.setTicketTemplateId(value.getTicketTemplateId());
         response.setStatus(value.getStatus()); response.setConfidence(value.getConfidence()); response.setTitle(value.getTitle()); response.setSummary(value.getSummary());
+        response.setTicketKind(value.getTicketKind());
         response.setWorkflowDraft(Objects.equals(value.getPolicyId(), AiWorkflowTicketDraftEvent.WORKFLOW_POLICY_ID));
+        response.setGuidedDraft(Objects.equals(value.getPolicyId(), GuidedIntake.DRAFT_POLICY_ID));
         response.setFormData(map(value.getFormDataJson())); response.setMissingFields(list(value.getMissingFieldsJson(), String.class));
         response.setEvidence(list(value.getEvidenceJson(), Map.class)); response.setFailureReason(value.getFailureReason());
         response.setFormalTicketId(value.getFormalTicketId()); response.setVersion(value.getVersion());
         if (value.getCreateTime() != null) response.setCreateTime(value.getCreateTime().toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime());
         if (detail) {
+            AiTicketDraftAudit initial = auditMapper.selectOne(new LambdaQueryWrapper<AiTicketDraftAudit>()
+                .eq(AiTicketDraftAudit::getDraftId, value.getId())
+                .in(AiTicketDraftAudit::getActionType, "GENERATE", "REALTIME_CREATE", "WORKFLOW_RETAIN", "GUIDED_RETAIN")
+                .orderByAsc(AiTicketDraftAudit::getId).last("LIMIT 1"));
+            if (initial != null && map(initial.getAfterDataJson()).get("formDataJson") instanceof String data) {
+                response.setInitialFormData(map(data));
+            }
             response.setConversation(conversation(value.getSourceCallId()));
             AiCallRecordingSource source = callSourceMapper.selectOne(new LambdaQueryWrapper<AiCallRecordingSource>()
                 .eq(AiCallRecordingSource::getBusinessCallId, value.getSourceCallId()).last("LIMIT 1"));

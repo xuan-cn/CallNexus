@@ -11,12 +11,17 @@ public interface AiWorkflowContextMapper {
 
     @Select("""
         SELECT
-            call_session.caller_number AS phone,
+            call_session.customer_phone AS phone,
             customer.id AS customerId,
             customer.customer_name AS customerName,
             customer.template_id AS templateId,
             submission.form_data AS formData
-        FROM cc_call_session call_session
+        FROM (
+            SELECT tenant_id, customer_id,
+                CASE WHEN direction = 'OUTBOUND' THEN called_number ELSE caller_number END AS customer_phone
+            FROM cc_call_session
+            WHERE tenant_id = #{tenantId} AND business_call_id = #{businessCallId}
+        ) call_session
         LEFT JOIN cc_customer customer
             ON customer.tenant_id = call_session.tenant_id
             AND customer.deleted = 0
@@ -27,7 +32,7 @@ public interface AiWorkflowContextMapper {
                     FROM cc_customer_phone phone
                     WHERE phone.tenant_id = call_session.tenant_id
                         AND phone.enabled = 1
-                        AND phone.normalized_phone = call_session.caller_number
+                        AND phone.normalized_phone = call_session.customer_phone
                     ORDER BY phone.primary_flag DESC, phone.sort_order ASC, phone.id ASC
                     LIMIT 1
                 ),
@@ -36,7 +41,7 @@ public interface AiWorkflowContextMapper {
                     FROM cc_customer candidate
                     WHERE candidate.tenant_id = call_session.tenant_id
                         AND candidate.deleted = 0
-                        AND candidate.primary_phone = call_session.caller_number
+                        AND candidate.primary_phone = call_session.customer_phone
                     ORDER BY candidate.id ASC
                     LIMIT 1
                 )
@@ -46,12 +51,10 @@ public interface AiWorkflowContextMapper {
             AND submission.business_type = 'CUSTOMER'
             AND submission.business_id = customer.id
             AND submission.deleted = 0
-        WHERE call_session.tenant_id = #{tenantId}
-            AND call_session.business_call_id = #{businessCallId}
         LIMIT 1
         """)
-    AiWorkflowCustomerContext findInboundCustomer(@Param("tenantId") String tenantId,
-                                                   @Param("businessCallId") String businessCallId);
+    AiWorkflowCustomerContext findCallCustomer(@Param("tenantId") String tenantId,
+                                               @Param("businessCallId") String businessCallId);
 
     @Select("""
         SELECT

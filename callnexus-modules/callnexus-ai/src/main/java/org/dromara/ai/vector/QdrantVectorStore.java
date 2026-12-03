@@ -32,6 +32,12 @@ public class QdrantVectorStore implements VectorStore {
     }
 
     @Override
+    public void deleteCollection(String collection) {
+        HttpResponse<String> response = send("DELETE", "/collections/" + collection, null);
+        if (response.statusCode() != 404) requireSuccess(response, "删除 Qdrant Collection");
+    }
+
+    @Override
     public void upsert(String collection, List<VectorPoint> points) {
         if (points.isEmpty()) return;
         List<Map<String, Object>> values = points.stream().map(point -> Map.<String, Object>of(

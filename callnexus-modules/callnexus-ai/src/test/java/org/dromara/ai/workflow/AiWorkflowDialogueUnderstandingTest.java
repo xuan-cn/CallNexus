@@ -68,6 +68,29 @@ class AiWorkflowDialogueUnderstandingTest {
         begin(); config.put("aiAutoAdvance", true); decision("CONFIRM", .5);
         assertEquals("SPEAK_RETRY", run("可能需要").status());
     }
+    @Test void configuredThresholdAppliesAtBoundaryWithoutChangingDefault() {
+        begin(); config.put("aiAutoAdvance", true); decision("CONFIRM", .85);
+        assertNull(run("帮我办理").branchValue());
+        assertEquals(90, variables.get("workflow.dialogue.q.thresholdPercent"));
+        config.put("aiConfidenceThresholdPercent", 85);
+        assertEquals("COMPLETE", run("我要办理").branchValue());
+        assertEquals(85, variables.get("workflow.dialogue.q.thresholdPercent"));
+        config.put("aiConfidenceThresholdPercent", 101);
+        assertThrows(org.dromara.common.core.exception.ServiceException.class, () -> run(""));
+    }
+    @Test void testChannelIncludesPromptInputsAndKnowledgeSummary() {
+        begin();
+        config.put("answerMode", "KNOWLEDGE_ONLY").put("aiConfidenceThresholdPercent", 80);
+        decision("QUESTION", .85);
+        when(agent.chatOnceKnowledgeOnly(8L, null, "怎么上传材料"))
+            .thenReturn(new AiChatTurnResult(1L, "按短信指引操作。", "FAQ_EXACT", Map.of("hit", true, "hitCount", 1)));
+        var test = handler.execute(new AiWorkflowNodeContext(node, variables, "怎么上传材料", 8L, "TEST"));
+        assertTrue(test.variableUpdates().get("workflow.dialogue.q.promptPreview").toString().contains("确认办理需求"));
+        assertEquals(Map.of("sourceType", "FAQ_EXACT", "hit", true, "hitCount", 1), test.variableUpdates().get("workflow.dialogue.q.knowledgeTrace"));
+        var voice = handler.execute(new AiWorkflowNodeContext(node, variables, "怎么上传材料", 8L, "VOICE_INBOUND"));
+        assertFalse(voice.variableUpdates().containsKey("workflow.dialogue.q.promptPreview"));
+        assertFalse(voice.variableUpdates().containsKey("workflow.dialogue.q.knowledgeTrace"));
+    }
     @Test void knowledgeAnswerStaysAtStepWithoutCountingClarification() {
         begin(); config.put("knowledgeQuestionsEnabled", true); decision("QUESTION", .98);
         when(agent.chatOnceKnowledgeOnly(8L, null, "怎么上传材料")).thenReturn(new AiChatTurnResult(1L, "按短信指引操作。", "FAQ_EXACT", Map.of("hit", true, "fallback", false)));

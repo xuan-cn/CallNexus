@@ -54,6 +54,7 @@ public class AiTicketPromptProtocol {
         1. 输出必须是一个可解析的 JSON 对象，不能包含代码块或额外说明。
         2. formData 只能使用当前工单模板允许的字段编码，越权字段将被丢弃。
         3. 不得编造客户身份、联系方式、金额、地址、时间、承诺或处理结果。
+           下拉字段用 optionLabels 理解选项含义，输出 options 里的存储值。对联动字段先确定 parentFieldCode 所指的上级字段，再从 allowedParentValues 允许的子选项中选；无法确定时留待人工审核。
         4. 缺失的必填字段必须进入 missingFields，不能使用猜测值占位。
         5. evidence 必须来自当前会话或系统提供的可信上下文。
         6. 模型输出还会经过字段类型、必填项和长度的服务端校验。

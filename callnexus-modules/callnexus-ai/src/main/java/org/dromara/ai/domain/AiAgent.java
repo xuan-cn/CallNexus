@@ -20,6 +20,12 @@ public class AiAgent extends TenantEntity {
     private String welcomeMessage;
     private String voiceTransport;
     private String voiceTransportWsUrl;
+    private Boolean guidedServiceEnabled;
+    private String guidedHandoffQueueCode;
+    private String guidedHandoffPhrases;
+    private String guidedHandoffGuidance;
+    private String guidedBusinessPrompt;
+    private String guidedConfirmationPhrases;
     private Boolean bargeInEnabled;
     private Boolean openingBargeInEnabled;
     private String bargeInMode;

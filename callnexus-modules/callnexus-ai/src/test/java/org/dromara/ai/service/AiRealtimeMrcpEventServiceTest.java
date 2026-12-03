@@ -16,6 +16,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
     @Test
+    void delegatedOpeningWaitsForParkButLegacyPreplayedOpeningStillStarts() {
+        assertFalse(AiRealtimeMrcpEventService.canStartBeforePark(false, false));
+        assertTrue(AiRealtimeMrcpEventService.canStartBeforePark(false, true));
+        assertTrue(AiRealtimeMrcpEventService.canStartBeforePark(true, false));
+        assertTrue(AiRealtimeMrcpEventService.canStartBeforePark(null, false));
+    }
+
+    @Test
+    void preplayedOpeningKeepsEarlyRecognitionFromAdvancingPlaybackGeneration() {
+        assertFalse(AiRealtimeMrcpEventService.openingAllowsRecognition(false, true, false, false, null));
+        assertFalse(AiRealtimeMrcpEventService.openingAllowsRecognition(true, true, false, false, null));
+        assertTrue(AiRealtimeMrcpEventService.openingAllowsRecognition(true, true, true, false, null));
+        assertTrue(AiRealtimeMrcpEventService.openingAllowsRecognition(true, false, false, false, null));
+        assertTrue(AiRealtimeMrcpEventService.openingAllowsRecognition(true, true, false, true, null));
+    }
+
+    @Test
+    void streamedOpeningDefersEarlyFinalUntilPlaybackCompletesOrIsInterrupted() {
+        var opening = new AiRealtimeMrcpEventService.ActiveSpeak("opening", 1, "欢迎致电", 1L, 0L, true, false);
+        assertFalse(AiRealtimeMrcpEventService.openingAllowsRecognition(false, false, false, false, null));
+        assertFalse(AiRealtimeMrcpEventService.openingAllowsRecognition(true, false, false, false, opening));
+        assertTrue(AiRealtimeMrcpEventService.openingAllowsRecognition(true, false, false, false, null));
+    }
+
+    @Test
     void requiredDisclosureOverridesOrdinaryBargeInAndNeverUsesControlResume() {
         var inherited = new AiRealtimeMrcpEventService.NodeBargeInPolicy(true, true, "CONTROL_RESUME", "听我说完", 2, 5000);
         assertFalse(AiRealtimeMrcpEventService.resolveNodeBargeInPolicy(Map.of("requiredDisclosure", true), inherited).enabled());

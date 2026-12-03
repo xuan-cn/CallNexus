@@ -3,6 +3,7 @@ package org.dromara.customer.water.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.dromara.ai.domain.AiCallTranscriptSegment;
 import org.dromara.ai.domain.AiRealtimeCallSession;
 import org.dromara.ai.domain.AiTicketDraft;
@@ -17,8 +18,10 @@ import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketProcessEvent;
+import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
+import org.dromara.customer.ticket.service.TicketRoutingService;
 import org.dromara.customer.water.domain.dto.WaterVisitPolicyDtos;
 import org.dromara.customer.water.client.WaterHttpClient;
 import org.dromara.customer.water.client.WaterMockClient;
@@ -47,6 +50,7 @@ import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class WaterIntegrationService {
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final String SECRET_MASK = "********";
@@ -65,6 +69,7 @@ public class WaterIntegrationService {
     private final WaterHttpClient httpClient;
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final WaterVisitLexicon waterVisitLexicon;
+    private final TicketRoutingService ticketRoutingService;
 
     public WaterDtos.ConfigView getConfig() {
         return toView(requireConfig());
@@ -346,6 +351,16 @@ public class WaterIntegrationService {
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "ticketPush");
         Ticket ticket = findTicketByNo(request.getTicketNo());
+        boolean useTicketDepartment = !StringUtils.hasText(request.getSuggestedDeptCode());
+        if (useTicketDepartment) {
+            if (ticket == null || ticketMapper.selectDataScopeById(ticket.getId()) == null) {
+                throw new ServiceException("工单不存在或无权操作");
+            }
+            if (!"formal".equalsIgnoreCase(ticket.getTicketKind()) || ticket.getTicketStatus() != TicketStatus.OPEN
+                || StringUtils.hasText(ticket.getExternalTicketNo())) {
+                throw new ServiceException("只有尚未推送的待处理正式工单可以推送");
+            }
+        }
         if (ticket != null) {
             request.setTicketId(ticket.getId());
             if (!StringUtils.hasText(request.getCallerNumber())) {
@@ -354,21 +369,48 @@ public class WaterIntegrationService {
             if (!StringUtils.hasText(request.getAccountNo())) {
                 request.setAccountNo(ticket.getAccountNo());
             }
-            if (!StringUtils.hasText(request.getSuggestedDeptCode()) && StringUtils.hasText(ticket.getAssignDeptCode())) {
-                request.setSuggestedDeptCode(ticket.getAssignDeptCode());
-                request.setSuggestedDeptName(ticket.getAssignDeptName());
-            }
         }
+        var routing = ticket != null && useTicketDepartment
+            ? ticketMapper.selectDispatchDepartment(ticket.getTenantId(), ticket.getId()) : null;
+        fillPushDepartment(request, ticket, routing);
         if (!StringUtils.hasText(request.getPushedAt())) {
             request.setPushedAt(LocalDateTime.now().format(TS));
         }
-        WaterDtos.TicketPushResult result = isMock(config)
+        boolean mock = isMock(config);
+        WaterDtos.TicketPushResult result = mock
             ? mockClient.ticketPush(request)
             : httpClient.ticketPush(config, request);
         if (Boolean.TRUE.equals(result.getAccepted()) && StringUtils.hasText(result.getExternalTicketNo())) {
             upsertDispatchAfterPush(ticket, request, result);
+            if (!mock && ticket != null) {
+                try {
+                    ticketRoutingService.captureDispatchedSample(ticket, request.getSuggestedDeptCode(), request.getSuggestedDeptName());
+                } catch (RuntimeException exception) {
+                    log.warn("已派单工单写入待审样本失败: ticketId={}, type={}", ticket.getId(), exception.getClass().getSimpleName());
+                }
+            }
         }
         return result;
+    }
+
+    static void fillPushDepartment(WaterDtos.TicketPushRequest request, Ticket ticket, TicketMapper.DispatchDepartment routing) {
+        if (!StringUtils.hasText(request.getSuggestedDeptCode())) {
+            boolean confirmed = routing != null && StringUtils.hasText(routing.confirmedCode());
+            if (!confirmed && ticket != null && StringUtils.hasText(ticket.getAssignDeptCode())) {
+                request.setSuggestedDeptCode(ticket.getAssignDeptCode());
+                request.setSuggestedDeptName(ticket.getAssignDeptName());
+            } else if (routing != null) {
+                if (!StringUtils.hasText(routing.externalCode())) {
+                    throw new ServiceException("当前转派部门不可用或未配置第三方部门编码，请在转派配置中核对");
+                }
+                request.setSuggestedDeptCode(routing.externalCode());
+                request.setSuggestedDeptName(routing.departmentName());
+            }
+        }
+        if (!StringUtils.hasText(request.getSuggestedDeptCode())) throw new ServiceException("请填写第三方转办部门编码");
+        if (request.getSuggestedDeptCode().strip().startsWith("SYS_DEPT_")) {
+            throw new ServiceException("系统部门规则编码不能用于第三方推送，请配置第三方部门编码");
+        }
     }
 
     public WaterDtos.DispatchStatusView getDispatch(String ticketNo, String externalTicketNo) {

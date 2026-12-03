@@ -15,6 +15,28 @@ import static org.mockito.Mockito.*;
 @Tag("prod")
 class AiAgentLicenseAdmissionTest {
     @Test
+    void uniMrcpNodeParksWithoutPreplayingOpening() {
+        var service = mock(AiRealtimeDialplanService.class);
+        var compiler = new AiAgentNodeCompiler(service);
+        var flow = new IvrFlow();
+        flow.setId(1L);
+        var node = new IvrNodeDefinition("ai", "AI_AGENT", "AI", JsonNodeFactory.instance.objectNode().put("aiAgentId", 21));
+        var xml = new StringBuilder();
+        when(service.allowVoiceAdmission(21L)).thenReturn(true);
+        when(service.isUniMrcpTransport()).thenReturn(true);
+
+        compiler.compile(new IvrNodeContext("000000", flow, 2L, null, null, null, node, xml, new IvrDialplanRenderSupport(), null));
+
+        String result = xml.toString();
+        assertTrue(result.contains("callnexus_ai_transport=UNIMRCP"));
+        assertTrue(result.contains("callnexus_ai_flow_id=1"));
+        assertTrue(result.contains("callnexus_ai_opening_preplayed=false"));
+        assertTrue(result.contains("application=\"park\""));
+        assertFalse(result.contains("application=\"speak\""));
+        verify(service).validate(21L);
+    }
+
+    @Test
     void blockedAiNodeDoesNotPrepareVoiceOrChangeOtherDialplanNodes() {
         var service = mock(AiRealtimeDialplanService.class);
         var compiler = new AiAgentNodeCompiler(service);

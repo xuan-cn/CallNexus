@@ -14,6 +14,7 @@ import org.dromara.resource.node.service.FreeSwitchNodeQueryService;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 @Slf4j
@@ -55,17 +56,15 @@ public class FreeSwitchAiRealtimeMrcpGateway implements AiRealtimeTelephonyGatew
         requireCallId(customerLegUuid);
         long startNanos = System.nanoTime();
         EslEndpoint endpoint = endpoint(nodeId);
-        eslCommandGateway.sendRawCommand(endpoint, "api uuid_setvar " + customerLegUuid + " fire_asr_events true");
-        eslCommandGateway.sendRawCommand(endpoint, "api uuid_setvar " + customerLegUuid + " callnexus_unimrcp_profile "
-            + safe(properties.getUnimrcp().getProfile()));
-        eslCommandGateway.sendRawCommand(endpoint, "api uuid_setvar " + customerLegUuid + " callnexus_ai_barge_in_enabled "
-            + bargeInEnabled);
-        eslCommandGateway.sendRawCommand(endpoint, "api uuid_setvar " + customerLegUuid + " callnexus_ai_barge_in_mode "
-            + safeBargeInMode(bargeInMode));
-        eslCommandGateway.sendRawCommand(endpoint, "api uuid_setvar " + customerLegUuid + " callnexus_unimrcp_grammar "
-            + safeGrammar(withSensitivity(properties.getUnimrcp().getGrammar(), bargeInEnabled, bargeInMode)));
+        String variables = "api uuid_setvar_multi " + customerLegUuid + " fire_asr_events=true"
+            + ";callnexus_unimrcp_profile=" + safe(properties.getUnimrcp().getProfile())
+            + ";callnexus_ai_barge_in_enabled=" + bargeInEnabled
+            + ";callnexus_ai_barge_in_mode=" + safeBargeInMode(bargeInMode);
+        // Keep grammar separate: custom grammars may contain the multi-variable command's separator.
+        String grammar = "api uuid_setvar " + customerLegUuid + " callnexus_unimrcp_grammar "
+            + safeGrammar(withSensitivity(properties.getUnimrcp().getGrammar(), bargeInEnabled, bargeInMode));
         String command = render(properties.getUnimrcp().getRecognizeCommandTemplate(), customerLegUuid, null, null);
-        eslCommandGateway.sendRawCommand(endpoint, command);
+        eslCommandGateway.sendRawCommands(endpoint, List.of(variables, grammar, command));
         log.info("AI UniMRCP 识别命令已提交，nodeId={}，customerLegUuid={}，bargeInEnabled={}，bargeInMode={}，costMs={}，command={}",
             nodeId, customerLegUuid, bargeInEnabled, safeBargeInMode(bargeInMode), elapsedMillis(startNanos), command);
     }

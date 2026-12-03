@@ -5,10 +5,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dromara.ai.config.AiKnowledgeProperties;
 import org.dromara.ai.domain.AiAgent;
-import org.dromara.ai.domain.AiAgentWorkflowBinding;
-import org.dromara.ai.domain.AiSpeechProvider;
 import org.dromara.ai.mapper.AiAgentMapper;
-import org.dromara.ai.mapper.AiAgentWorkflowBindingMapper;
 import org.dromara.ai.realtime.AiRealtimeTokenService;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
@@ -24,7 +21,6 @@ import org.springframework.stereotype.Service;
 public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
     private final AiKnowledgeProperties properties;
     private final AiAgentMapper agentMapper;
-    private final AiAgentWorkflowBindingMapper workflowBindingMapper;
     private final AiSpeechProviderSelector speechProviderSelector;
     private final AiRealtimeTokenService tokenService;
     private final LicenseFeatureGate licenseGate;
@@ -56,30 +52,6 @@ public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
             + "&businessCallId=${callnexus_business_call_id}&customerLegUuid=${uuid}";
     }
 
-    public UniMrcpOpeningPrompt buildUniMrcpOpeningPrompt(Long agentId) {
-        validate(agentId);
-        if (hasInboundWorkflow(agentId)) {
-            return new UniMrcpOpeningPrompt(null, null, null);
-        }
-        AiAgent agent = requireAgent(agentId);
-        if (StringUtils.isBlank(agent.getWelcomeMessage())) {
-            return new UniMrcpOpeningPrompt(null, null, null);
-        }
-        String text = agent.getWelcomeMessage().trim();
-        AiSpeechProvider provider = defaultRealtimeTtsProvider();
-        String voice = StringUtils.isBlank(provider.getDefaultVoice())
-            ? properties.getUnimrcp().getVoice()
-            : provider.getDefaultVoice();
-        return new UniMrcpOpeningPrompt(properties.getUnimrcp().getProfile(), voice, text);
-    }
-
-    private boolean hasInboundWorkflow(Long agentId) {
-        return workflowBindingMapper.selectCount(new LambdaQueryWrapper<AiAgentWorkflowBinding>()
-            .eq(AiAgentWorkflowBinding::getAiAgentId, agentId)
-            .eq(AiAgentWorkflowBinding::getSceneType, "VOICE_INBOUND")
-            .eq(AiAgentWorkflowBinding::getEnabled, true)) > 0;
-    }
-
     public boolean isUniMrcpTransport() {
         return "UNIMRCP".equalsIgnoreCase(properties.getRealtimeTransport());
     }
@@ -100,7 +72,11 @@ public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
             return directDialplan(destinationNumber, context, "      <action application=\"hangup\" data=\"CALL_REJECTED\"/>\n");
         }
         validate(agentId);
-        StringBuilder actions = new StringBuilder()
+        StringBuilder actions = new StringBuilder();
+        if (isUniMrcpTransport()) {
+            actions.append("      <action application=\"export\" data=\"callnexus_ai_opening_preplayed=false\"/>\n");
+        }
+        actions
             .append("      <action application=\"export\" data=\"callnexus_ai_active=true\"/>\n")
             .append("      <action application=\"export\" data=\"callnexus_ai_agent_id=")
             .append(agentId).append("\"/>\n")
@@ -109,15 +85,7 @@ public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
               .append(nodeId == null ? 0L : nodeId).append("\"/>\n")
             .append("      <action application=\"export\" data=\"callnexus_ai_customer_leg_uuid=${uuid}\"/>\n");
         if (isUniMrcpTransport()) {
-            UniMrcpOpeningPrompt opening = buildUniMrcpOpeningPrompt(agentId);
             actions.append("      <action application=\"export\" data=\"callnexus_ai_transport=UNIMRCP\"/>\n");
-            if (opening.hasText()) {
-                String speak = cleanSegment(opening.profile()) + "|" + cleanSegment(opening.voice()) + "|"
-                    + cleanSegment(opening.text());
-                actions.append("      <action application=\"export\" data=\"callnexus_ai_opening_preplayed=true\"/>\n")
-                    .append("      <action application=\"speak\" data=\"")
-                    .append(FreeSwitchXmlRenderer.escape(speak)).append("\"/>\n");
-            }
         } else {
             String streamUrl = buildStreamUrl(agentId, 0L, nodeId);
             actions.append("      <action application=\"set\" data=\"STREAM_BUFFER_SIZE=100\"/>\n")
@@ -146,10 +114,6 @@ public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
             """.formatted(dialplanContext, destination, destination, actions);
     }
 
-    private String cleanSegment(String value) {
-        return value == null ? "" : value.replace('|', '，').trim();
-    }
-
     private AiAgent requireAgent(Long agentId) {
         AiAgent agent = agentId == null ? null : agentMapper.selectOne(new LambdaQueryWrapper<AiAgent>()
             .eq(AiAgent::getId, agentId)
@@ -161,17 +125,4 @@ public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
         return agent;
     }
 
-    private AiSpeechProvider defaultRealtimeTtsProvider() {
-        try {
-            return speechProviderSelector.requireDefaultStreamingTts();
-        } catch (ServiceException exception) {
-            return speechProviderSelector.requireDefaultTts();
-        }
-    }
-
-    public record UniMrcpOpeningPrompt(String profile, String voice, String text) {
-        public boolean hasText() {
-            return StringUtils.isNotBlank(text);
-        }
-    }
 }

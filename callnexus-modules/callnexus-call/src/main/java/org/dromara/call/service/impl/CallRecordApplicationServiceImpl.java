@@ -1114,25 +1114,26 @@ public class CallRecordApplicationServiceImpl implements CallRecordApplicationSe
     /**
      * 详情查询时，显式关联为空则按号码回查历史客户和工单。
      *
-     * <p>优先用主叫号码查客户（队列来电的主叫通常是客户号码）；
-     * 工单按主叫号码匹配工单的 callerNumber 字段，取最新一条。
+     * <p>外呼使用原被叫号码，呼入使用原主叫号码，避免用坐席号码回查客户或工单。
      * 回查失败不影响详情展示，仅记录 WARN。
      */
     private void applyAssociationFallback(CallRecordResponse response, CallSession session) {
-        if (response.getCustomerId() == null && StringUtils.isNotBlank(session.getCallerNumber())) {
+        String customerPhone = "OUTBOUND".equalsIgnoreCase(session.getDirection()) ? session.getCalledNumber() : session.getCallerNumber();
+        if (StringUtils.isBlank(customerPhone)) return;
+        if (response.getCustomerId() == null) {
             try {
-                Long customerId = businessAssociationQueryService.findCustomerIdByPhone(session.getCallerNumber());
+                Long customerId = businessAssociationQueryService.findCustomerIdByPhone(customerPhone);
                 if (customerId != null) response.setCustomerId(customerId);
             } catch (Exception exception) {
-                log.warn("按号码回查历史客户失败，不影响详情展示，callerNumber={}", session.getCallerNumber(), exception);
+                log.warn("按号码回查历史客户失败，不影响详情展示，businessCallId={}", session.getBusinessCallId(), exception);
             }
         }
-        if (response.getTicketId() == null && StringUtils.isNotBlank(session.getCallerNumber())) {
+        if (response.getTicketId() == null) {
             try {
-                Long ticketId = businessAssociationQueryService.findLatestTicketIdByCallerNumber(session.getCallerNumber());
+                Long ticketId = businessAssociationQueryService.findLatestTicketIdByCallerNumber(customerPhone);
                 if (ticketId != null) response.setTicketId(ticketId);
             } catch (Exception exception) {
-                log.warn("按号码回查历史工单失败，不影响详情展示，callerNumber={}", session.getCallerNumber(), exception);
+                log.warn("按号码回查历史工单失败，不影响详情展示，businessCallId={}", session.getBusinessCallId(), exception);
             }
         }
     }

@@ -17,6 +17,7 @@ public class FormFieldOption extends TenantEntity {
     private Long fieldId;
     private String optionLabel;
     private String optionValue;
+    private String parentOptionValuesJson;
     private Integer sortOrder;
     private Boolean enabled;
     @Version

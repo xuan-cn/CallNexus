@@ -23,6 +23,7 @@ public class AiRealtimeCallSession extends TenantEntity {
     private Long conversationId;
     private Long asrProviderId;
     private Long ttsProviderId;
+    private Boolean guidedReviewRequired;
     private String sessionState;
     private LocalDateTime connectedAt;
     private LocalDateTime lastActivityAt;

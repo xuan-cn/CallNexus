@@ -1,6 +1,7 @@
 package org.dromara.ai.controller;
 
 import jakarta.validation.Valid;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.request.AiRealtimeTtsRequest;
 import org.dromara.ai.domain.response.AiRealtimeAsrResponse;
@@ -14,6 +15,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.io.IOException;
 
 @RestController
 @RequestMapping("/api/internal/ai/realtime")
@@ -30,6 +33,15 @@ public class AiRealtimeInternalController {
 
     private final AiRealtimeTtsInternalService service;
     private final AiRealtimeAsrInternalService asrService;
+
+    @PostMapping("/asr-stream")
+    public R<AiRealtimeAsrResponse> asrStream(@RequestHeader(NODE_HEADER) String nodeCode,
+                                              @RequestHeader(TOKEN_HEADER) String token,
+                                              @RequestHeader(TENANT_HEADER) String tenantId,
+                                              @RequestHeader(CONTENT_TYPE_HEADER) String contentType,
+                                              HttpServletRequest request) throws IOException {
+        return R.ok(asrService.transcribeStream(nodeCode, token, tenantId, contentType, request.getInputStream()));
+    }
 
     @PostMapping("/tts")
     public ResponseEntity<byte[]> tts(@RequestHeader(NODE_HEADER) String nodeCode,

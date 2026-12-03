@@ -3,6 +3,7 @@ package org.dromara.customer.form.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.exception.ServiceException;
+import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.customer.form.domain.FormBusinessType;
 import org.dromara.customer.form.domain.FormField;
 import org.dromara.customer.form.domain.FormFieldOption;
@@ -114,6 +115,7 @@ public class FormTemplateApplicationServiceImpl implements FormTemplateApplicati
             field.setFieldCode(request.getFieldCode());
             field.setFieldName(request.getFieldName());
             field.setFieldType(request.getFieldType());
+            field.setParentFieldCode(request.getParentFieldCode());
             field.setRequiredFlag(request.getRequired());
             field.setSortOrder(request.getSortOrder() == null ? index : request.getSortOrder());
             field.setLayoutSpan(request.getLayoutSpan() == null ? 12 : request.getLayoutSpan());
@@ -139,6 +141,9 @@ public class FormTemplateApplicationServiceImpl implements FormTemplateApplicati
                 option.setFieldId(field.getId());
                 option.setOptionLabel(optionRequest.getLabel());
                 option.setOptionValue(optionRequest.getValue());
+                if (request.getParentFieldCode() != null) {
+                    option.setParentOptionValuesJson(JsonUtils.toJsonString(optionRequest.getParentOptionValues().stream().distinct().toList()));
+                }
                 option.setSortOrder(optionRequest.getSortOrder() == null ? optionIndex : optionRequest.getSortOrder());
                 option.setEnabled(true);
                 optionMapper.insert(option);
@@ -156,6 +161,7 @@ public class FormTemplateApplicationServiceImpl implements FormTemplateApplicati
         long uniqueCodes = fields.stream().map(SaveFormTemplateRequest.FieldRequest::getFieldCode).distinct().count();
         if (uniqueCodes != fields.size()) throw new ServiceException("表单字段编码重复");
         for (SaveFormTemplateRequest.FieldRequest field : fields) {
+            if ("".equals(field.getParentFieldCode())) field.setParentFieldCode(null);
             if (field.getOptions() == null) field.setOptions(List.of());
             if (OPTION_FIELD_TYPES.contains(field.getFieldType()) && field.getOptions().isEmpty()) {
                 throw new ServiceException("请配置表单字段选项");
@@ -177,6 +183,28 @@ public class FormTemplateApplicationServiceImpl implements FormTemplateApplicati
             if (Boolean.TRUE.equals(field.getDialEnabled()) &&
                 (businessType != FormBusinessType.CUSTOMER || field.getFieldType() != FormFieldType.INPUT)) {
                 throw new ServiceException("只有客户表单的输入框字段可以启用点击拨号");
+            }
+        }
+        var byCode = fields.stream().collect(Collectors.toMap(SaveFormTemplateRequest.FieldRequest::getFieldCode, field -> field));
+        for (var field : fields) {
+            if (field.getParentFieldCode() == null) continue;
+            var parent = byCode.get(field.getParentFieldCode());
+            if (field.getFieldType() != FormFieldType.SELECT || parent == null || parent == field
+                || parent.getFieldType() != FormFieldType.SELECT || parent.getParentFieldCode() != null
+                || (Boolean.FALSE.equals(parent.getEnabled()) && !Boolean.FALSE.equals(field.getEnabled()))) {
+                throw new ServiceException("请选择同一模板中已启用且未联动的单选下拉作为上级：" + field.getFieldName());
+            }
+            Set<String> parentValues = parent.getOptions().stream().map(SaveFormTemplateRequest.OptionRequest::getValue).collect(Collectors.toSet());
+            for (var option : field.getOptions()) {
+                var values = option.getParentOptionValues();
+                if (values == null || values.isEmpty() || !parentValues.containsAll(values)) {
+                    throw new ServiceException("请为选项关联有效的上级选项：" + field.getFieldName() + " / " + option.getLabel());
+                }
+            }
+            if (field.getDefaultValue() != null && !field.getDefaultValue().isBlank() && field.getOptions().stream().noneMatch(
+                option -> option.getValue().equals(field.getDefaultValue()) && parent.getDefaultValue() != null
+                    && option.getParentOptionValues().contains(parent.getDefaultValue()))) {
+                throw new ServiceException("联动字段的默认值必须与上级默认值匹配：" + field.getFieldName());
             }
         }
     }
@@ -254,6 +282,7 @@ public class FormTemplateApplicationServiceImpl implements FormTemplateApplicati
         response.setFieldCode(field.getFieldCode());
         response.setFieldName(field.getFieldName());
         response.setFieldType(field.getFieldType());
+        response.setParentFieldCode(field.getParentFieldCode());
         response.setRequired(field.getRequiredFlag());
         response.setSortOrder(field.getSortOrder());
         response.setLayoutSpan(field.getLayoutSpan() == null ? 12 : field.getLayoutSpan());
@@ -332,6 +361,9 @@ public class FormTemplateApplicationServiceImpl implements FormTemplateApplicati
         response.setId(option.getId());
         response.setLabel(option.getOptionLabel());
         response.setValue(option.getOptionValue());
+        if (option.getParentOptionValuesJson() != null) {
+            response.setParentOptionValues(JsonUtils.parseArray(option.getParentOptionValuesJson(), String.class));
+        }
         response.setSortOrder(option.getSortOrder());
         return response;
     }

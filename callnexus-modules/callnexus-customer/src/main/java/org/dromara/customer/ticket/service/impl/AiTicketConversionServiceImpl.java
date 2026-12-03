@@ -65,10 +65,12 @@ public class AiTicketConversionServiceImpl implements AiTicketConversionService 
         ticket.setSourceType(switch (command.conversionMode() == null ? "REVIEW" : command.conversionMode()) {
             case "AUTO" -> "AI_AUTO";
             case "INTENT" -> "AI_INTENT";
+            case "GUIDED_REVIEW" -> "AI_GUIDED";
             default -> "AI_REVIEW";
         });
         ticket.setSourceDraftId(command.draftId());
         ticket.setAiAgentId(command.aiAgentId());
+        ticket.setTicketKind(command.ticketKind());
         ticket.setFormData(command.formData());
         Long ticketId = ticketService.create(ticket);
         String action = command.afterCreateAction() == null ? "CREATE_ONLY" : command.afterCreateAction();

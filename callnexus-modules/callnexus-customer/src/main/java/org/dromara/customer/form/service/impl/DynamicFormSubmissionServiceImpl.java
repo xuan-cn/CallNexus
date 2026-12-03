@@ -70,7 +70,7 @@ public class DynamicFormSubmissionServiceImpl implements DynamicFormSubmissionSe
             .eq(FormField::getTemplateId, templateId).eq(FormField::getEnabled, true));
         Set<String> fieldCodes = fields.stream().map(FormField::getFieldCode).collect(Collectors.toSet());
         if (!fieldCodes.containsAll(values.keySet())) throw new ServiceException("表单提交包含未知字段");
-        for (FormField field : fields) validateField(field, values.get(field.getFieldCode()));
+        for (FormField field : fields) validateField(field, values);
 
     }
 
@@ -119,7 +119,8 @@ public class DynamicFormSubmissionServiceImpl implements DynamicFormSubmissionSe
             .last("LIMIT 1"));
     }
 
-    private void validateField(FormField field, Object value) {
+    private void validateField(FormField field, Map<String, Object> values) {
+        Object value = values.get(field.getFieldCode());
         if (Boolean.TRUE.equals(field.getRequiredFlag()) && isEmpty(value)) {
             throw new ServiceException("错误，请检查必填字段是否填写:" + field.getFieldName());
         }
@@ -127,14 +128,23 @@ public class DynamicFormSubmissionServiceImpl implements DynamicFormSubmissionSe
             validateFileValue(field, value);
         }
         if (isEmpty(value) || !OPTION_TYPES.contains(field.getFieldType())) return;
-        Set<String> allowedValues = optionMapper.selectList(new LambdaQueryWrapper<FormFieldOption>()
-                .eq(FormFieldOption::getFieldId, field.getId()).eq(FormFieldOption::getEnabled, true))
-            .stream().map(FormFieldOption::getOptionValue).collect(Collectors.toSet());
+        List<FormFieldOption> options = optionMapper.selectList(new LambdaQueryWrapper<FormFieldOption>()
+            .eq(FormFieldOption::getFieldId, field.getId()).eq(FormFieldOption::getEnabled, true));
+        Set<String> allowedValues = options.stream().map(FormFieldOption::getOptionValue).collect(Collectors.toSet());
         Collection<?> submittedValues = MULTI_VALUE_TYPES.contains(field.getFieldType())
             ? requireCollection(value, field.getFieldCode()) : List.of(value);
         if (submittedValues.stream().map(String::valueOf).anyMatch(item -> !allowedValues.contains(item))) {
             throw new ServiceException("表单字段选项值不合法：" + field.getFieldName());
         }
+        if (field.getParentFieldCode() != null && !matchesParentOption(options, value, values.get(field.getParentFieldCode()))) {
+            throw new ServiceException("表单字段与上级选项不匹配：" + field.getFieldName());
+        }
+    }
+
+    static boolean matchesParentOption(List<FormFieldOption> options, Object value, Object parentValue) {
+        return parentValue != null && options.stream().anyMatch(option ->
+            option.getOptionValue().equals(String.valueOf(value)) && option.getParentOptionValuesJson() != null
+                && JsonUtils.parseArray(option.getParentOptionValuesJson(), String.class).contains(String.valueOf(parentValue)));
     }
 
     private Collection<?> requireCollection(Object value, String fieldCode) {

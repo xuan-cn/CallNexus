@@ -6,6 +6,7 @@ import org.dromara.ai.service.AiTicketBusinessContextProvider;
 import org.dromara.ai.service.model.AiTicketTemplateContext;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
+import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.customer.customer.domain.Customer;
 import org.dromara.customer.customer.mapper.CustomerMapper;
 import org.dromara.customer.form.domain.FormField;
@@ -19,6 +20,7 @@ import org.dromara.customer.form.mapper.FormTemplateMapper;
 import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.service.TicketSampleIndexService;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -36,6 +38,17 @@ public class AiTicketBusinessContextProviderImpl implements AiTicketBusinessCont
     private final CustomerMapper customerMapper;
     private final TicketMapper ticketMapper;
     private final DynamicFormSubmissionService formSubmissionService;
+    private final TicketSampleIndexService sampleIndex;
+
+    @Override
+    public ClassificationFields classificationFields(Long templateId) {
+        return sampleIndex.classificationFields(templateId);
+    }
+
+    @Override
+    public ClassificationMatches classificationSamples(Long templateId, ClassificationFields fields, String text) {
+        return sampleIndex.classificationSamples(templateId, fields, text);
+    }
 
     @Override
     public AiTicketTemplateContext load(Long ticketTemplateId, String callerNumber) {
@@ -49,21 +62,32 @@ public class AiTicketBusinessContextProviderImpl implements AiTicketBusinessCont
             .eq(FormField::getAiFillEnabled, true)
             .orderByAsc(FormField::getSortOrder));
         List<Long> fieldIds = fields.stream().map(FormField::getId).toList();
-        Map<Long, List<String>> options = fieldIds.isEmpty() ? Map.of() : optionMapper.selectList(
+        Map<Long, List<FormFieldOption>> options = fieldIds.isEmpty() ? Map.of() : optionMapper.selectList(
                 new LambdaQueryWrapper<FormFieldOption>().in(FormFieldOption::getFieldId, fieldIds)
                     .eq(FormFieldOption::getEnabled, true).orderByAsc(FormFieldOption::getSortOrder)).stream()
-            .collect(Collectors.groupingBy(FormFieldOption::getFieldId,
-                Collectors.mapping(FormFieldOption::getOptionValue, Collectors.toList())));
+            .collect(Collectors.groupingBy(FormFieldOption::getFieldId));
         List<AiTicketTemplateContext.Field> definitions = fields.stream().map(field ->
-            new AiTicketTemplateContext.Field(field.getFieldCode(), field.getFieldName(), field.getFieldType().name(),
-                Boolean.TRUE.equals(field.getRequiredFlag()), field.getDefaultValue(),
-                options.getOrDefault(field.getId(), List.of()))).toList();
+            toDefinition(field, options.getOrDefault(field.getId(), List.of()))).toList();
         Customer customer = StringUtils.isBlank(callerNumber) ? null : customerMapper.selectOne(
             new LambdaQueryWrapper<Customer>().eq(Customer::getPrimaryPhone, callerNumber).last("LIMIT 1"));
         String profile = customer == null ? "未识别客户" : "客户姓名：" +
             StringUtils.blankToDefault(customer.getCustomerName(), "未命名") + "；联系电话：" + customer.getPrimaryPhone();
         return new AiTicketTemplateContext(customer == null ? null : customer.getId(), profile,
             template.getTemplateName(), definitions);
+    }
+
+    private AiTicketTemplateContext.Field toDefinition(FormField field, List<FormFieldOption> options) {
+        Map<String, String> labels = new LinkedHashMap<>();
+        Map<String, List<String>> parents = new LinkedHashMap<>();
+        for (var option : options) {
+            labels.put(option.getOptionValue(), option.getOptionLabel());
+            if (field.getParentFieldCode() != null && option.getParentOptionValuesJson() != null) {
+                parents.put(option.getOptionValue(), JsonUtils.parseArray(option.getParentOptionValuesJson(), String.class));
+            }
+        }
+        return new AiTicketTemplateContext.Field(field.getFieldCode(), field.getFieldName(), field.getFieldType().name(),
+            Boolean.TRUE.equals(field.getRequiredFlag()), field.getDefaultValue(), List.copyOf(labels.keySet()),
+            labels, field.getParentFieldCode(), parents);
     }
 
     @Override

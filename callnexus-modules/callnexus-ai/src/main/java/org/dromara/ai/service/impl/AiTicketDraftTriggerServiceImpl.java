@@ -137,7 +137,7 @@ public class AiTicketDraftTriggerServiceImpl implements AiTicketDraftTriggerServ
     }
 
     private AiTicketPolicy enabledPolicy(AiRealtimeCallSession session) {
-        if (session == null || session.getAiAgentId() == null) return null;
+        if (session == null || session.getAiAgentId() == null || Boolean.TRUE.equals(session.getGuidedReviewRequired())) return null;
         return policyMapper.selectOne(new LambdaQueryWrapper<AiTicketPolicy>()
             .eq(AiTicketPolicy::getAiAgentId, session.getAiAgentId())
             .eq(AiTicketPolicy::getEnabled, true).last("LIMIT 1"));

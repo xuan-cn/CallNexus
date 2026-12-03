@@ -24,6 +24,7 @@ public class AiTicketDraft extends TenantEntity {
     private BigDecimal confidence;
     private String title;
     private String summary;
+    private String ticketKind;
     /** AI 建议转办部门编码：仅存草稿表，坐席确认提交后才写入正式工单 assign_dept_* */
     private String suggestedDeptCode;
     /** AI 建议转办部门名称：与正式工单表分离，方便 AI 侧单独读写 */

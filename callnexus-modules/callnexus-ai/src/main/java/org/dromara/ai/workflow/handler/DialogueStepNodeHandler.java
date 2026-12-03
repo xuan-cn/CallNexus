@@ -37,6 +37,8 @@ public class DialogueStepNodeHandler implements AiWorkflowNodeHandler {
         Map<String, Object> updates = new LinkedHashMap<>();
         var fields = fieldTargets(context);
         String answerMode = AiWorkflowAnswerPolicy.mode(config, false);
+        int thresholdPercent = confidenceThresholdPercent(config);
+        double threshold = thresholdPercent / 100.0;
         var options = options(config);
         updates.put(key + ".aiCalled", false);
         updates.put(key + ".reason", "ASKING");
@@ -76,10 +78,14 @@ public class DialogueStepNodeHandler implements AiWorkflowNodeHandler {
         if (branch == null && !input.isBlank() && config.path("aiUnderstandingEnabled").asBoolean(false)) {
             try {
                 updates.put(key + ".aiCalled", true);
-                var decision = options.isEmpty() ? understanding.classify(context.aiAgentId(), config.path("goal").asText(),
-                    resolver.resolve(config.path("text").asText(), context.variables()), context.currentInput())
-                    : understanding.classify(context.aiAgentId(), config.path("goal").asText(),
-                        resolver.resolve(config.path("text").asText(), context.variables()), context.currentInput(), options);
+                updates.put(key + ".thresholdPercent", thresholdPercent);
+                String goal = config.path("goal").asText();
+                String question = resolver.resolve(config.path("text").asText(), context.variables());
+                if ("TEST".equals(context.channelType())) {
+                    updates.put(key + ".promptPreview", previewPrompt(goal, question, options));
+                }
+                var decision = options.isEmpty() ? understanding.classify(context.aiAgentId(), goal, question, context.currentInput())
+                    : understanding.classify(context.aiAgentId(), goal, question, context.currentInput(), options);
                 timings.put("understanding", (System.nanoTime() - stageStarted) / 1_000_000);
                 updates.put(key + ".decision", decision.kind());
                 updates.put(key + ".evidence", decision.evidence());
@@ -87,10 +93,10 @@ public class DialogueStepNodeHandler implements AiWorkflowNodeHandler {
                 updates.put(key + ".optionCode", decision.optionCode());
                 boolean eligible = "DECLINE".equals(decision.kind()) || (options.isEmpty() && "CONFIRM".equals(decision.kind()))
                     || ("SELECT".equals(decision.kind()) && options.stream().anyMatch(option -> option.code().equals(decision.optionCode())));
-                updates.put(key + ".reason", decision.confidence() < 0.9 ? "LOW_CONFIDENCE"
+                updates.put(key + ".reason", decision.confidence() < threshold ? "LOW_CONFIDENCE"
                     : eligible && !config.path("aiAutoAdvance").asBoolean(false) ? "AUTO_ADVANCE_DISABLED"
                     : "QUESTION".equals(decision.kind()) && "OFF".equals(answerMode) ? "KNOWLEDGE_DISABLED" : "NEEDS_CLARIFICATION");
-                if (!fields.isEmpty() && decision.confidence() >= 0.9 && Set.of("CONFIRM", "CORRECTION", "SELECT").contains(decision.kind())) {
+                if (!fields.isEmpty() && decision.confidence() >= threshold && Set.of("CONFIRM", "CORRECTION", "SELECT").contains(decision.kind())) {
                     stage = "EXTRACTION";
                     stageStarted = System.nanoTime();
                     Map<String, Object> values = extraction.extract(context.aiAgentId(), context.currentInput(), fields);
@@ -106,13 +112,13 @@ public class DialogueStepNodeHandler implements AiWorkflowNodeHandler {
                         }
                     }
                 }
-                if (decision.confidence() >= 0.9 && config.path("aiAutoAdvance").asBoolean(false)) {
+                if (decision.confidence() >= threshold && config.path("aiAutoAdvance").asBoolean(false)) {
                     if (options.isEmpty() && "CONFIRM".equals(decision.kind())) branch = "COMPLETE";
                     if ("DECLINE".equals(decision.kind())) branch = "DECLINED";
                     if ("SELECT".equals(decision.kind()) && options.stream().anyMatch(option -> option.code().equals(decision.optionCode()))) branch = "OPTION_" + decision.optionCode();
                     if (branch != null) updates.put(key + ".reason", "AI_MATCH");
                 }
-                if ("QUESTION".equals(decision.kind()) && decision.confidence() >= 0.9 && !"OFF".equals(answerMode)) {
+                if ("QUESTION".equals(decision.kind()) && decision.confidence() >= threshold && !"OFF".equals(answerMode)) {
                     int count = context.variables().get(key + ".questions") instanceof Number value ? value.intValue() : 0;
                     if (count >= 5) branch = "LIMIT";
                     else {
@@ -123,6 +129,17 @@ public class DialogueStepNodeHandler implements AiWorkflowNodeHandler {
                             ? agentService.chatOnceKnowledgeOnly(context.aiAgentId(), null, context.currentInput())
                             : agentService.chatOnce(context.aiAgentId(), null, context.currentInput());
                         timings.put("knowledge", (System.nanoTime() - stageStarted) / 1_000_000);
+                        if ("TEST".equals(context.channelType())) {
+                            Map<String, Object> summary = new LinkedHashMap<>();
+                            summary.put("sourceType", reply.sourceType());
+                            if (reply.retrieval() != null) {
+                                for (String field : List.of("hit", "hitCount", "fallback", "reason", "bestFaqScore", "faqThreshold", "bestDocumentScore", "documentThreshold")) {
+                                    Object value = reply.retrieval().get(field);
+                                    if (value instanceof Number || value instanceof Boolean || value instanceof String) summary.put(field, value);
+                                }
+                            }
+                            updates.put(key + ".knowledgeTrace", summary);
+                        }
                         if (AiWorkflowAnswerPolicy.accepts(answerMode, reply)) answer = reply.answer();
                         updates.put(key + ".questions", count + 1);
                         updates.put(key + ".reason", "KNOWLEDGE_RETRY");
@@ -161,6 +178,25 @@ public class DialogueStepNodeHandler implements AiWorkflowNodeHandler {
         return missing.isEmpty() ? speech(context, config.path("retryText").asText(), updates)
             : new AiWorkflowNodeResult("SPEAK_RETRY", null,
                 "还需要确认：" + String.join("、", missing) + "，请您补充一下。", "TTS", updates);
+    }
+
+    public static int confidenceThresholdPercent(com.fasterxml.jackson.databind.JsonNode config) {
+        var field = config.path("aiConfidenceThresholdPercent");
+        if (field.isMissingNode()) return 90;
+        if (!field.isIntegralNumber() || !field.canConvertToInt() || field.asInt() < 1 || field.asInt() > 100) {
+            throw new ServiceException("AI 置信度门槛须为 1 到 100 的整数");
+        }
+        return field.asInt();
+    }
+
+    private static String previewPrompt(String goal, String question, List<AiDialogueUnderstandingService.Option> options) {
+        return "本步骤目标：" + previewText(goal, 540) + "\n提问话术：" + previewText(question, 180)
+            + (options.isEmpty() ? "" : "\n业务选项：" + previewText(options.stream()
+                .map(option -> option.code() + " = " + option.label()).collect(Collectors.joining("；")), 220));
+    }
+
+    private static String previewText(String value, int max) {
+        return value.length() <= max ? value : value.substring(0, max) + "…";
     }
 
     public static List<AiDialogueUnderstandingService.Option> options(com.fasterxml.jackson.databind.JsonNode config) {

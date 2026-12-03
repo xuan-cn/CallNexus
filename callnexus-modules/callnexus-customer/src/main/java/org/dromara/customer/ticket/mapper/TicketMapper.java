@@ -3,12 +3,76 @@ package org.dromara.customer.ticket.mapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.dromara.common.mybatis.annotation.DataColumn;
 import org.dromara.common.mybatis.annotation.DataPermission;
 import org.dromara.common.mybatis.core.mapper.BaseMapperPlus;
 import org.dromara.customer.ticket.domain.Ticket;
 
+import java.util.List;
+
 public interface TicketMapper extends BaseMapperPlus<Ticket, Ticket> {
+
+    @Select("""
+        <script>
+        SELECT t.id AS ticketId, d.dept_name AS departmentName
+        FROM cc_ticket t
+        JOIN cc_ticket_routing_result r ON r.tenant_id = t.tenant_id AND r.ticket_id = t.id
+        JOIN cc_ticket_routing_department rd ON rd.tenant_id = r.tenant_id
+          AND rd.department_code = COALESCE(r.confirmed_code, r.recommended_code)
+        JOIN sys_dept d ON d.tenant_id = rd.tenant_id AND d.dept_id = rd.system_dept_id
+        WHERE t.deleted = 0 AND rd.enabled = 1 AND d.status = '0' AND d.del_flag = '0'
+          AND t.id IN
+          <foreach collection="ticketIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+        </script>
+        """)
+    List<RoutingSuggestion> selectRoutingSuggestions(@Param("ticketIds") List<Long> ticketIds);
+
+    record RoutingSuggestion(Long ticketId, String departmentName) { }
+
+    @Select("""
+        SELECT r.confirmed_code AS confirmedCode, d.dept_name AS departmentName,
+               CASE WHEN d.dept_id IS NOT NULL THEN rd.external_department_code ELSE NULL END AS externalCode
+        FROM cc_ticket_routing_result r
+        LEFT JOIN cc_ticket_routing_department rd ON rd.tenant_id = r.tenant_id
+          AND rd.department_code = COALESCE(r.confirmed_code, r.recommended_code) AND rd.enabled = 1
+        LEFT JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = rd.system_dept_id
+          AND d.status = '0' AND d.del_flag = '0'
+        WHERE r.tenant_id = #{tenantId} AND r.ticket_id = #{ticketId}
+          AND COALESCE(r.confirmed_code, r.recommended_code) IS NOT NULL
+        """)
+    DispatchDepartment selectDispatchDepartment(@Param("tenantId") String tenantId, @Param("ticketId") Long ticketId);
+
+    record DispatchDepartment(String confirmedCode, String departmentName, String externalCode) { }
+
+    @Select("""
+        SELECT category_field AS categoryField, topic_field AS topicField, region_field AS regionField
+        FROM cc_ticket_routing_policy WHERE template_id = #{templateId} AND tenant_id = #{tenantId}
+        """)
+    TicketBusinessFields selectTicketBusinessFields(@Param("tenantId") String tenantId, @Param("templateId") Long templateId);
+
+    record TicketBusinessFields(String categoryField, String topicField, String regionField) { }
+
+    @Select("""
+        <script>
+        SELECT t.id AS ticketId, f.field_code AS fieldCode, o.option_value AS optionValue,
+               o.option_label AS optionLabel, p.category_field AS categoryField, p.topic_field AS topicField
+        FROM cc_ticket t
+        LEFT JOIN cc_ticket_routing_policy p ON p.tenant_id = t.tenant_id AND p.template_id = t.template_id
+        JOIN cc_form_field f ON f.tenant_id = t.tenant_id AND f.template_id = t.template_id AND f.deleted = 0
+        JOIN cc_form_field_option o ON o.tenant_id = f.tenant_id AND o.field_id = f.id AND o.deleted = 0
+        WHERE t.deleted = 0 AND t.id IN
+          <foreach collection="ticketIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+          AND (o.option_value = t.biz_category OR o.option_value = t.biz_topic)
+          AND (f.field_code IN (p.category_field, p.topic_field, 'bizCategory', 'level1', '业务类别', '一级类型',
+              'bizTopic', 'level2', '业务主题', '二级主题'))
+        </script>
+        """)
+    List<TicketBusinessOption> selectTicketBusinessOptions(@Param("ticketIds") List<Long> ticketIds);
+
+    record TicketBusinessOption(Long ticketId, String fieldCode, String optionValue, String optionLabel,
+                                String categoryField, String topicField) { }
 
     @DataPermission({
         @DataColumn(key = "deptName", value = "create_dept"),

@@ -188,7 +188,6 @@ public final class WaterDtos {
         @NotBlank
         private String issueDescription;
         private String urgency;
-        @NotBlank
         private String suggestedDeptCode;
         private String suggestedDeptName;
         private String recordingUrl;

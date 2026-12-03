@@ -3,6 +3,8 @@ package org.dromara.ai.service;
 import org.dromara.ai.domain.request.AiAgentRequest;
 import org.dromara.ai.domain.request.AiChatRequest;
 import org.dromara.ai.domain.response.*;
+import org.dromara.ai.service.model.GuidedIntake;
+import org.dromara.ai.service.model.GuidedTurnDecision;
 import java.util.List;
 import java.util.function.BiConsumer;
 
@@ -24,4 +26,8 @@ public interface AiAgentApplicationService {
     AiChatTurnResult chatOnce(Long agentId, Long conversationId, String message);
     AiChatTurnResult chatOnceKnowledgeOnly(Long agentId, Long conversationId, String message);
     AiChatTurnResult chatOnceModel(Long agentId, Long conversationId, String message);
+    GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
+                                       boolean allowSemanticConfirmation);
+    void recordGuidedReply(Long agentId, Long conversationId, String reply);
+    void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply);
 }

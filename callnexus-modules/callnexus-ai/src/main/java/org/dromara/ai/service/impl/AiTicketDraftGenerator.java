@@ -1,6 +1,7 @@
 package org.dromara.ai.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -9,11 +10,13 @@ import org.dromara.ai.mapper.*;
 import org.dromara.ai.provider.*;
 import org.dromara.ai.service.AiTicketBusinessContextProvider;
 import org.dromara.ai.service.AiTicketPromptProtocol;
+import org.dromara.ai.service.AiTicketSampleClassificationService;
 import org.dromara.ai.service.AiAgentAssistStreamService;
 import org.dromara.ai.domain.response.AiTicketDraftResponse;
 import org.dromara.ai.service.model.AiTicketModelOutput;
 import org.dromara.ai.service.model.AiTicketTemplateContext;
 import org.dromara.ai.service.model.AiWorkflowTicketDraftEvent;
+import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
 import org.dromara.common.json.utils.JsonUtils;
@@ -49,9 +52,14 @@ public class AiTicketDraftGenerator {
     private final AiAgentAssistStreamService assistStreamService;
     private final AiTicketDraftAuditMapper auditMapper;
     private final ObjectProvider<AiTicketBusinessContextProvider> contextProviders;
+    private final AiTicketSampleClassificationService sampleClassification;
 
     @Transactional(rollbackFor = Exception.class)
     public void generate(AiTicketDraftTask task) {
+        if (AiTicketSampleClassificationService.TASK_TYPE.equals(task.getTriggerType())) {
+            classifyGuidedDraft(task);
+            return;
+        }
         AiTicketPolicy policy = require(policyMapper.selectById(task.getPolicyId()), "自动工单策略不存在");
         if (!Boolean.TRUE.equals(policy.getEnabled())) throw new SkipGenerationException("自动工单策略已停用");
         AiAgent agent = require(agentMapper.selectById(task.getAiAgentId()), "AI 助手不存在");
@@ -73,7 +81,11 @@ public class AiTicketDraftGenerator {
         AiTicketPromptVersion promptVersion = activePrompt(policy);
         String promptContent = promptVersion == null ? AiTicketPromptProtocol.DEFAULT_PROMPT : promptVersion.getPromptContent();
         String conversation = conversation(transcript);
-        IntentInfo intent = intent(task.getBusinessCallId());
+        AiRealtimeCallSession voiceSession = voiceSession(task.getBusinessCallId());
+        if (voiceSession != null && Boolean.TRUE.equals(voiceSession.getGuidedReviewRequired())) {
+            throw new SkipGenerationException("本次通话由对话办事保存待审核草稿");
+        }
+        IntentInfo intent = intent(voiceSession);
         if (!"MANUAL_TICKET".equals(task.getTriggerType())) {
             enforceIntentPolicy(policy, intent);
         }
@@ -92,7 +104,16 @@ public class AiTicketDraftGenerator {
             throw new SkipGenerationException("模型判断本次通话无需创建工单");
         }
         ValidatedOutput validated = validateOutput(output, template, defaults);
-        if (!validated.missingFields().isEmpty() && "REJECT_DRAFT".equals(policy.getMissingRequiredAction())
+        var classificationFields = "REALTIME_UPDATE".equals(task.getTriggerType()) ? null
+            : sampleClassification.fields(contextProvider, policy.getTicketTemplateId(), template);
+        var evidence = new ArrayList<>(output.evidence());
+        if (classificationFields != null) {
+            var outcome = sampleClassification.classify(contextProvider, policy.getTicketTemplateId(), template,
+                classificationFields, agent, output.summary(), callerNumber);
+            validated = sampleLabels(template, validated, outcome);
+            evidence.add(outcome.evidence());
+        }
+        if (classificationFields == null && !validated.missingFields().isEmpty() && "REJECT_DRAFT".equals(policy.getMissingRequiredAction())
             && !"AUTO_CREATE".equals(policy.getCreationMode())) {
             throw new SkipGenerationException("工单必填字段缺失：" + String.join(",", validated.missingFields()));
         }
@@ -112,7 +133,7 @@ public class AiTicketDraftGenerator {
         draft.setFormDataJson(JsonUtils.toJsonString(validated.formData()));
         applySuggestedDeptColumns(draft, validated.formData());
         draft.setMissingFieldsJson(JsonUtils.toJsonString(validated.missingFields()));
-        draft.setEvidenceJson(JsonUtils.toJsonString(output.evidence()));
+        draft.setEvidenceJson(JsonUtils.toJsonString(evidence));
         draft.setVersion(0);
         AiTicketDraft existing = draftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getPolicyId, policy.getId())
@@ -130,17 +151,65 @@ public class AiTicketDraftGenerator {
             AiTicketDraft saved = draftMapper.selectById(draft.getId());
             audit(saved.getId(), "REALTIME_UPDATE".equals(task.getTriggerType()) ? "REALTIME_UPDATE" : "REGENERATE_UPDATE",
                 existing, saved, "按当前通话内容更新工单草稿");
-            complete(policy, task, saved);
+            complete(policy, task, saved, template, classificationFields != null);
             return;
         }
         try {
             draftMapper.insert(draft);
             audit(draft.getId(), "REALTIME_UPDATE".equals(task.getTriggerType()) ? "REALTIME_CREATE" : "GENERATE",
                 null, draft, "根据通话内容生成工单草稿");
-            complete(policy, task, draft);
+            complete(policy, task, draft, template, classificationFields != null);
         } catch (DuplicateKeyException exception) {
             throw new SkipGenerationException("本次通话已经生成过工单草稿");
         }
+    }
+
+    private void classifyGuidedDraft(AiTicketDraftTask task) {
+        var draft = draftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
+            .eq(AiTicketDraft::getSourceCallId, task.getBusinessCallId())
+            .eq(AiTicketDraft::getPolicyId, GuidedIntake.DRAFT_POLICY_ID).last("LIMIT 1"));
+        var context = contextProviders.getIfAvailable();
+        if (draft == null || context == null || !"PENDING_REVIEW".equals(draft.getStatus())
+            || !Integer.valueOf(0).equals(draft.getVersion())) {
+            throw new SkipGenerationException("草稿已变更或进入审核，跳过后台分类");
+        }
+        var template = context.load(draft.getTicketTemplateId(), null);
+        var fields = sampleClassification.fields(context, draft.getTicketTemplateId(), template);
+        if (fields == null) throw new SkipGenerationException("当前模板未启用样本分类");
+        var agent = require(agentMapper.selectById(draft.getAiAgentId()), "AI 助手不存在");
+        String summary = draft.getSummary();
+        if (summary != null) {
+            int note = summary.lastIndexOf("\n\n客户");
+            if (note >= 0) summary = summary.substring(0, note);
+        }
+        var outcome = sampleClassification.classify(context, draft.getTicketTemplateId(), template, fields, agent,
+            summary, draft.getCallerNumber());
+        var labeled = sampleLabels(template, new ValidatedOutput(readMap(draft.getFormDataJson()),
+            readList(draft.getMissingFieldsJson()), draft.getConfidence()), outcome);
+        int saved = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
+            .eq(AiTicketDraft::getId, draft.getId()).eq(AiTicketDraft::getVersion, draft.getVersion())
+            .eq(AiTicketDraft::getStatus, "PENDING_REVIEW")
+            .set(AiTicketDraft::getFormDataJson, JsonUtils.toJsonString(labeled.formData()))
+            .set(AiTicketDraft::getMissingFieldsJson, JsonUtils.toJsonString(labeled.missingFields()))
+            .set(AiTicketDraft::getEvidenceJson, JsonUtils.toJsonString(List.of(outcome.evidence())))
+            .setSql("version = version + 1"));
+        if (saved != 1) throw new SkipGenerationException("草稿已被坐席修改，未覆盖人工结果");
+        var current = draftMapper.selectById(draft.getId());
+        audit(draft.getId(), "SAMPLE_CLASSIFICATION", draft, current, "向待审核草稿追加样本分类建议");
+        publishAfterCommit(task.getBusinessCallId(), response(current));
+    }
+
+    private static ValidatedOutput sampleLabels(AiTicketTemplateContext template, ValidatedOutput output,
+                                                AiTicketSampleClassificationService.Outcome classification) {
+        if (classification.values().isEmpty()) return output;
+        var values = new LinkedHashMap<>(output.formData());
+        values.putAll(classification.values());
+        incompatibleSelections(template, values).forEach(values::remove);
+        Set<String> missing = new LinkedHashSet<>(output.missingFields());
+        missing.removeIf(code -> !empty(values.get(code)));
+        template.fields().stream().filter(AiTicketTemplateContext.Field::required)
+            .filter(field -> empty(values.get(field.code()))).map(AiTicketTemplateContext.Field::code).forEach(missing::add);
+        return new ValidatedOutput(values, List.copyOf(missing), output.confidence());
     }
 
     private void preserveManualEdits(AiTicketDraft existing, AiTicketDraft generated,
@@ -156,12 +225,25 @@ public class AiTicketDraftGenerator {
             if (existingValues.containsKey(code)) generatedValues.put(code, existingValues.get(code));
             else generatedValues.remove(code);
         }
+        // Keep the reviewed parent when a fresh model output would invalidate a manually chosen child.
+        for (var field : template.fields()) {
+            String parent = field.parentFieldCode();
+            if (parent != null && overrides.fieldCodes().contains(field.code())
+                && !overrides.fieldCodes().contains(parent) && !empty(generatedValues.get(field.code()))
+                && !field.matchesParent(generatedValues.get(field.code()), generatedValues.get(parent))) {
+                if (existingValues.containsKey(parent)) generatedValues.put(parent, existingValues.get(parent));
+                else generatedValues.remove(parent);
+            }
+        }
+        List<String> incompatible = incompatibleSelections(template, generatedValues);
+        incompatible.stream().filter(code -> !overrides.fieldCodes().contains(code)).forEach(generatedValues::remove);
         Set<String> missing = new LinkedHashSet<>(readList(generated.getMissingFieldsJson()));
         missing.removeIf(code -> !empty(generatedValues.get(code)));
         template.fields().stream().filter(AiTicketTemplateContext.Field::required)
             .filter(field -> empty(generatedValues.get(field.code())))
             .map(AiTicketTemplateContext.Field::code)
             .forEach(missing::add);
+        incompatible.stream().filter(overrides.fieldCodes()::contains).forEach(missing::add);
         generated.setFormDataJson(JsonUtils.toJsonString(generatedValues));
         applySuggestedDeptColumns(generated, generatedValues);
         generated.setMissingFieldsJson(JsonUtils.toJsonString(missing));
@@ -223,8 +305,9 @@ public class AiTicketDraftGenerator {
         return value instanceof String json ? readMap(json) : new LinkedHashMap<>();
     }
 
-    private void complete(AiTicketPolicy policy, AiTicketDraftTask task, AiTicketDraft draft) {
-        if ("CALL_ENDED".equals(task.getTriggerType())) {
+    private void complete(AiTicketPolicy policy, AiTicketDraftTask task, AiTicketDraft draft, AiTicketTemplateContext template, boolean sampleReview) {
+        if (!sampleReview && "CALL_ENDED".equals(task.getTriggerType())
+            && incompatibleSelections(template, readMap(draft.getFormDataJson())).isEmpty()) {
             autoCreationService.attempt(policy, draft);
         }
         AiTicketDraft saved = draftMapper.selectById(draft.getId());
@@ -257,6 +340,11 @@ public class AiTicketDraftGenerator {
         response.setSummary(value.getSummary());
         response.setFormData(readMap(value.getFormDataJson()));
         response.setMissingFields(readList(value.getMissingFieldsJson()));
+        response.setGuidedDraft(Objects.equals(value.getPolicyId(), GuidedIntake.DRAFT_POLICY_ID));
+        if (StringUtils.isNotBlank(value.getEvidenceJson())) {
+            response.setEvidence(JsonUtils.parseArray(value.getEvidenceJson(), Map.class).stream()
+                .map(item -> (Map<String, Object>) item).toList());
+        }
         response.setFailureReason(value.getFailureReason());
         response.setFormalTicketId(value.getFormalTicketId());
         response.setVersion(value.getVersion());
@@ -315,8 +403,15 @@ public class AiTicketDraftGenerator {
                 ? JsonUtils.getObjectMapper().convertValue(root.path("formData"), LinkedHashMap.class) : new LinkedHashMap<>();
             List<String> missing = root.path("missingFields").isArray()
                 ? JsonUtils.getObjectMapper().convertValue(root.path("missingFields"), List.class) : new ArrayList<>();
-            List<Map<String, Object>> evidence = root.path("evidence").isArray()
-                ? JsonUtils.getObjectMapper().convertValue(root.path("evidence"), List.class) : new ArrayList<>();
+            List<Map<String, Object>> evidence = new ArrayList<>();
+            if (root.path("evidence").isArray()) {
+                for (var item : root.path("evidence")) {
+                    // Only the classification service can attach a verified sample reference.
+                    if (item.isObject() && !AiTicketSampleClassificationService.EVIDENCE_TYPE.equals(item.path("type").asText())) {
+                        evidence.add(JsonUtils.getObjectMapper().convertValue(item, LinkedHashMap.class));
+                    }
+                }
+            }
             BigDecimal confidence = root.has("confidence") && root.get("confidence").isNumber()
                 ? root.get("confidence").decimalValue() : BigDecimal.ZERO;
             return new AiTicketModelOutput(root.path("shouldCreate").asBoolean(false), root.path("title").asText(""),
@@ -334,13 +429,14 @@ public class AiTicketDraftGenerator {
         Map<String, Object> values = new LinkedHashMap<>();
         for (AiTicketTemplateContext.Field field : template.fields()) {
             Object defaultValue = policyDefaults.containsKey(field.code()) ? policyDefaults.get(field.code()) : field.defaultValue();
-            if (!empty(defaultValue)) values.put(field.code(), defaultValue);
+            if (validType(field, defaultValue)) values.put(field.code(), defaultValue);
         }
         output.formData().forEach((code, value) -> {
             AiTicketTemplateContext.Field field = allowed.get(code);
             if (field != null && validType(field, value)) values.put(code, value);
         });
         Set<String> missing = new LinkedHashSet<>();
+        incompatibleSelections(template, values).forEach(values::remove);
         output.missingFields().stream().filter(allowed::containsKey).forEach(missing::add);
         template.fields().stream().filter(AiTicketTemplateContext.Field::required)
             .filter(field -> empty(values.get(field.code()))).map(AiTicketTemplateContext.Field::code).forEach(missing::add);
@@ -348,6 +444,14 @@ public class AiTicketDraftGenerator {
         BigDecimal confidence = output.confidence() == null ? BigDecimal.ZERO
             : output.confidence().max(BigDecimal.ZERO).min(BigDecimal.ONE);
         return new ValidatedOutput(values, new ArrayList<>(missing), confidence);
+    }
+
+    static List<String> incompatibleSelections(AiTicketTemplateContext template, Map<String, Object> values) {
+        return template.fields().stream()
+            .filter(field -> field.parentFieldCode() != null && !empty(values.get(field.code())))
+            .filter(field -> !field.matchesParent(values.get(field.code()), values.get(field.parentFieldCode())))
+            .map(AiTicketTemplateContext.Field::code)
+            .toList();
     }
 
     private boolean validType(AiTicketTemplateContext.Field field, Object value) {
@@ -371,10 +475,13 @@ public class AiTicketDraftGenerator {
             .reduce((left, right) -> left + "\n" + right).orElse(transcript.getFullText());
     }
 
-    private IntentInfo intent(String businessCallId) {
-        AiRealtimeCallSession session = realtimeSessionMapper.selectOne(new LambdaQueryWrapper<AiRealtimeCallSession>()
+    private AiRealtimeCallSession voiceSession(String businessCallId) {
+        return realtimeSessionMapper.selectOne(new LambdaQueryWrapper<AiRealtimeCallSession>()
             .eq(AiRealtimeCallSession::getBusinessCallId, businessCallId)
             .orderByDesc(AiRealtimeCallSession::getCreateTime).last("LIMIT 1"));
+    }
+
+    private IntentInfo intent(AiRealtimeCallSession session) {
         if (session == null || session.getConversationId() == null) return new IntentInfo(null, "未识别");
         AiIntentRecognitionLog log = intentLogMapper.selectOne(new LambdaQueryWrapper<AiIntentRecognitionLog>()
             .eq(AiIntentRecognitionLog::getConversationId, session.getConversationId())
@@ -407,6 +514,11 @@ public class AiTicketDraftGenerator {
             Map<String, Object> value = new LinkedHashMap<>();
             value.put("code", field.code()); value.put("name", field.name()); value.put("type", field.type());
             value.put("required", field.required()); value.put("options", field.options());
+            if (!field.optionLabels().isEmpty()) value.put("optionLabels", field.optionLabels());
+            if (field.parentFieldCode() != null) {
+                value.put("parentFieldCode", field.parentFieldCode());
+                value.put("allowedParentValues", field.allowedParentValues());
+            }
             return value;
         }).toList();
         return JsonUtils.toJsonString(Map.of("templateName", template.templateName(), "fields", fields));
@@ -465,7 +577,7 @@ public class AiTicketDraftGenerator {
         }
     }
 
-    private boolean empty(Object value) {
+    private static boolean empty(Object value) {
         return value == null || value instanceof String text && StringUtils.isBlank(text)
             || value instanceof Collection<?> collection && collection.isEmpty();
     }

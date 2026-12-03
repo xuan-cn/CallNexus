@@ -28,6 +28,7 @@ public class FormTemplateResponse {
         private String fieldCode;
         private String fieldName;
         private FormFieldType fieldType;
+        private String parentFieldCode;
         private Boolean required;
         private Integer sortOrder;
         private Integer layoutSpan;
@@ -52,6 +53,7 @@ public class FormTemplateResponse {
         private Long id;
         private String label;
         private String value;
+        private List<String> parentOptionValues;
         private Integer sortOrder;
     }
 }

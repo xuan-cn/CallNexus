@@ -115,6 +115,9 @@ public class WaterIntegrationController {
 
     @PostMapping("/tickets/push")
     public R<WaterDtos.TicketPushResult> push(@Valid @RequestBody WaterDtos.TicketPushRequest request) {
+        if (request.getSuggestedDeptCode() == null || request.getSuggestedDeptCode().isBlank()) {
+            cn.dev33.satoken.stp.StpUtil.checkPermission("callcenter:ticket:create");
+        }
         return R.ok(waterIntegrationService.pushTicket(request));
     }
 

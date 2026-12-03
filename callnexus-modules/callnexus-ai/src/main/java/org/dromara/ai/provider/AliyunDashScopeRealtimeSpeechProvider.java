@@ -341,7 +341,7 @@ public class AliyunDashScopeRealtimeSpeechProvider
             switch (type) {
                 case "session.updated" -> ready.countDown();
                 case "conversation.item.input_audio_transcription.text" -> {
-                    if (Boolean.TRUE.equals(provider.getAsrEnableIntermediateResult())) {
+                    if (Boolean.TRUE.equals(provider.getAsrEnableIntermediateResult()) || isMrcpStreamingTurn()) {
                         String text = event.path("text").asText("") + event.path("stash").asText("");
                         if (StringUtils.isNotBlank(text)) {
                             listener.onResult(new AsrSegment(sequence.get() + 1, null, null, text, null, false));
@@ -385,9 +385,16 @@ public class AliyunDashScopeRealtimeSpeechProvider
         @Override
         public void finish() {
             if (!closed.get() && finishing.compareAndSet(false, true)) {
-                sendEvent(new LinkedHashMap<>(Map.of("type", "input_audio_buffer.commit")));
+                // Qwen server VAD commits automatically; session.finish flushes any remaining speech.
+                if (!isMrcpStreamingTurn()) {
+                    sendEvent(new LinkedHashMap<>(Map.of("type", "input_audio_buffer.commit")));
+                }
                 sendEvent(new LinkedHashMap<>(Map.of("type", "session.finish")));
             }
+        }
+
+        private boolean isMrcpStreamingTurn() {
+            return request.metadata() != null && Boolean.TRUE.equals(request.metadata().get("mrcpStreamingTurn"));
         }
 
         @Override

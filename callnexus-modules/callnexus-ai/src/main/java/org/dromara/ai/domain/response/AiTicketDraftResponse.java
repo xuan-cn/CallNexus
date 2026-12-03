@@ -17,10 +17,13 @@ public class AiTicketDraftResponse {
     private Long ticketTemplateId;
     private String status;
     private Boolean workflowDraft;
+    private Boolean guidedDraft;
     private BigDecimal confidence;
     private String title;
     private String summary;
+    private String ticketKind;
     private Map<String, Object> formData;
+    private Map<String, Object> initialFormData;
     private List<String> missingFields;
     private List<Map<String, Object>> evidence;
     private String conversation;

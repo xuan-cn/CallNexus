@@ -11,6 +11,12 @@ public interface AiTicketConversionService {
     record Command(Long draftId, Long customerId, String callerNumber, String sourceCallId,
                    Long ticketTemplateId, Long aiAgentId, Map<String, Object> formData,
                    String conversionMode, Long customerTemplateId, Long defaultSkillGroupId,
-                   String afterCreateAction) {
+                   String afterCreateAction, String ticketKind) {
+        public Command(Long draftId, Long customerId, String callerNumber, String sourceCallId,
+                       Long ticketTemplateId, Long aiAgentId, Map<String, Object> formData,
+                       String conversionMode, Long customerTemplateId, Long defaultSkillGroupId, String afterCreateAction) {
+            this(draftId, customerId, callerNumber, sourceCallId, ticketTemplateId, aiAgentId, formData,
+                conversionMode, customerTemplateId, defaultSkillGroupId, afterCreateAction, null);
+        }
     }
 }

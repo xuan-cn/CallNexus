@@ -1,0 +1,61 @@
+package org.dromara.ai.service.model;
+
+import java.util.regex.Pattern;
+
+/** Conservative hints for skipping work, never for deciding or committing a business action. */
+public final class GuidedTurnRouting {
+    private static final Pattern KNOWLEDGE_REQUEST = Pattern.compile(
+        "怎么|如何|怎么办理|带什么|需要什么|什么材料|在哪里|在哪儿|哪办理|哪交|哪缴|哪里交|哪里办|"
+            + "多少|几点|什么时候|何时|为什么|怎么办|能不能|可不可以|吗|么|[?？]");
+    private static final Pattern PROCEDURE = Pattern.compile(
+        "^(?:您好|你好|请问|我想问一下|我想问|想问一下|我想咨询|麻烦问一下|麻烦问下|请教一下|请教)*[，,、\\s]*"
+            + "(?:(?:水费|缴费)(?:怎么交|在哪里交|在哪交|如何缴纳)"
+            + "|(?:过户|报装|新装|接水|移表)(?:怎么办理|怎么申请|如何办理|需要什么材料|(?:需要|要)?带什么(?:材料)?|去哪里办))"
+            + "[。！？!?\\s]*$");
+    private static final Pattern LIVE_QUERY = Pattern.compile(
+        "(?:查(?:一下|一查|下)?|查询|看看|核查|核实).{0,12}(?:欠费|余额|账单|水费|停水|来水)"
+            + "|(?:什么时候|几点|何时)(?:来水|恢复供水|恢复)|(?:欠了|还欠|欠费|水费)(?:多少|多少钱)");
+    private static final Pattern CORRECTION = Pattern.compile(
+        "(?:说错|记错|改成|更正|不是|不对).{0,30}(?:号楼|栋|单元|小区|门牌|室|地址|电话|手机号)");
+    private static final Pattern FIELD_ANSWER = Pattern.compile(
+        "^(?:(?:嗯|呃|啊)[，,、\\s]*)*(?:(?:联系)?(?:地址|位置|地点|小区(?:名称)?|联系人|姓名|持续时间|发生时间)"
+            + "(?:是|在|叫|[：:])[\\p{IsHan}A-Za-z0-9 -]{1,48}"
+            + "|[\\p{IsHan}A-Za-z0-9]{2,20}(?:小区|花园|广场|超市|公园|路口)(?:附近|旁边|对面|门口)?"
+            + "|(?:第)?[0-9一二三四五六七八九十百零〇]+(?:号楼|栋|单元|号|室)"
+            + "(?:[0-9一二三四五六七八九十百零〇]+(?:单元|号|室))*"
+            + "|(?:已经|大概|有)?[0-9一二三四五六七八九十半]+(?:分钟|个?小时|天|个?月)(?:了)?)"
+            + "[。！!\\s]*$");
+    private static final Pattern ACKNOWLEDGEMENT = Pattern.compile(
+        "^(?:(?:嗯|啊|哦|好(?:的)?|对(?:的)?|是(?:的)?)[，,。！!\\s]*)+$");
+    private static final Pattern BUSINESS_SHIFT = Pattern.compile(
+        "投诉|举报|人工|转接|取消|不登记|不要登记|受伤|不舒服|身体不适|中毒|污染|触电|淹|塌陷|"
+            + "影响通行|井盖.{0,3}(?:没|丢|缺)|报修|漏水|没水|没来水|停水|欠费");
+    private static final Pattern STANDALONE_LANDMARK = Pattern.compile(
+        "^(?:在|就在)?[\\p{IsHan}A-Za-z0-9]{2,32}(?:附近|旁边|对面|门口)[。！!\\s]*$");
+
+    private GuidedTurnRouting() {
+    }
+
+    public enum Path { MODEL_NO_KNOWLEDGE, KNOWLEDGE_RETRIEVAL, PROCEDURE, LIVE_QUERY }
+
+    public static Path select(String speech, boolean collecting) {
+        if (speech == null) return Path.KNOWLEDGE_RETRIEVAL;
+        String text = speech.strip();
+        if (LIVE_QUERY.matcher(text).find()) return Path.LIVE_QUERY;
+        if (PROCEDURE.matcher(text).matches()) return Path.PROCEDURE;
+        if (collecting && !KNOWLEDGE_REQUEST.matcher(text).find() && !BUSINESS_SHIFT.matcher(text).find()
+            && (FIELD_ANSWER.matcher(text).matches() || CORRECTION.matcher(text).find()
+                || ACKNOWLEDGEMENT.matcher(text).matches())) {
+            return Path.MODEL_NO_KNOWLEDGE;
+        }
+        return Path.KNOWLEDGE_RETRIEVAL;
+    }
+
+    static boolean isOnlyLandmark(String speech) {
+        return speech != null && !KNOWLEDGE_REQUEST.matcher(speech).find()
+            && !BUSINESS_SHIFT.matcher(speech).find()
+            && !CORRECTION.matcher(speech).find()
+            && !speech.matches(".*(?:想去|要去|请去|能去|找不到|不知道|不在).*")
+            && STANDALONE_LANDMARK.matcher(speech.strip()).matches();
+    }
+}
