@@ -45,10 +45,35 @@ class TicketMappedBusinessFieldsTest {
         var ticket = new Ticket();
         ticket.setBizCategory("REPAIR");
         TicketApplicationServiceImpl.fillMappedBusinessFields(ticket,
-            Map.of("type", "COMPLAINT", "sub", "PIPE", "area", "EAST"),
-            new TicketBusinessFields("type", "sub", "area"));
+            Map.of("type", "COMPLAINT", "sub", "PIPE", "area", "EAST", "desc", "漏水", "acc", "A1", "phone", "139"),
+            new TicketBusinessFields("type", "sub", "area", "desc", "acc", "phone"));
         assertEquals("REPAIR", ticket.getBizCategory());
         assertEquals("PIPE", ticket.getBizTopic());
         assertEquals("EAST", ticket.getDistrict());
+        assertEquals("漏水", ticket.getCallReason());
+        assertEquals("A1", ticket.getAccountNo());
+        assertEquals("139", ticket.getCallerNumber());
+    }
+
+    @Test
+    void syncsBasicsFromConfiguredFieldCodesIntoTicketColumns() {
+        var ticket = new Ticket();
+        ticket.setTicketKind("simple");
+        TicketApplicationServiceImpl.fillMappedBusinessFields(ticket, Map.of(
+            "fld_cat", "repair",
+            "fld_topic", "pipelineFault",
+            "fld_desc", "马路冒水",
+            "fld_phone", "13900001111",
+            "accountNo", "A001"
+        ), new TicketBusinessFields(
+            "fld_cat", "fld_topic", "fld_region", "fld_desc", "accountNo", "fld_phone"));
+        TicketApplicationServiceImpl.ensureTicketKindByCategory(ticket);
+
+        assertEquals("repair", ticket.getBizCategory());
+        assertEquals("pipelineFault", ticket.getBizTopic());
+        assertEquals("马路冒水", ticket.getCallReason());
+        assertEquals("13900001111", ticket.getCallerNumber());
+        assertEquals("A001", ticket.getAccountNo());
+        assertEquals("formal", ticket.getTicketKind());
     }
 }

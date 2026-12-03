@@ -47,12 +47,15 @@ public interface TicketMapper extends BaseMapperPlus<Ticket, Ticket> {
     record DispatchDepartment(String confirmedCode, String departmentName, String externalCode) { }
 
     @Select("""
-        SELECT category_field AS categoryField, topic_field AS topicField, region_field AS regionField
+        SELECT category_field AS categoryField, topic_field AS topicField, region_field AS regionField,
+               reason_field AS reasonField, account_field AS accountField, phone_field AS phoneField
         FROM cc_ticket_routing_policy WHERE template_id = #{templateId} AND tenant_id = #{tenantId}
         """)
     TicketBusinessFields selectTicketBusinessFields(@Param("tenantId") String tenantId, @Param("templateId") Long templateId);
 
-    record TicketBusinessFields(String categoryField, String topicField, String regionField) { }
+    /** 模板表单 fieldCode → 工单基础信息列；未配置的字段留空字符串 */
+    record TicketBusinessFields(String categoryField, String topicField, String regionField,
+                                String reasonField, String accountField, String phoneField) { }
 
     @Select("""
         <script>

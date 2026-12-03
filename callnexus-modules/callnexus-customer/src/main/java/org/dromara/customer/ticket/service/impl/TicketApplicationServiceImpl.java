@@ -188,6 +188,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             fillMappedBusinessFields(ticket, request.getFormData(),
                 ticketMapper.selectTicketBusinessFields(tenant, request.getTemplateId()));
         }
+        ensureTicketKindByCategory(ticket);
         ticketUrgencyLevelService.applyToTicket(ticket, request.getUrgencyLevelId());
         FormTemplate template = requireTicketTemplate(request.getTemplateId());
         ticket.setWorkflowCode(normalizeWorkflowCode(template.getWorkflowCode()));
@@ -766,17 +767,45 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         wrapper.eq(Ticket::getTicketKind, kind);
     }
 
+    /**
+     * 按 {@code cc_ticket_routing_policy} 配置的 fieldCode，把表单值写入工单基础信息列。
+     * 未配置策略或字段编码为空时跳过对应列。
+     */
     static void fillMappedBusinessFields(Ticket ticket, Map<String, Object> data, TicketMapper.TicketBusinessFields mapping) {
         if (data == null || mapping == null) return;
         ticket.setBizCategory(mappedField(ticket.getBizCategory(), data, mapping.categoryField()));
         ticket.setBizTopic(mappedField(ticket.getBizTopic(), data, mapping.topicField()));
         ticket.setDistrict(mappedField(ticket.getDistrict(), data, mapping.regionField()));
+        ticket.setCallReason(mappedField(ticket.getCallReason(), data, mapping.reasonField()));
+        ticket.setAccountNo(mappedField(ticket.getAccountNo(), data, mapping.accountField()));
+        if (isBlank(ticket.getCallerNumber())) {
+            ticket.setCallerNumber(mappedField(null, data, mapping.phoneField()));
+        }
     }
 
     private static String mappedField(String original, Map<String, Object> data, String key) {
         if (original != null && !original.isBlank() || key == null || key.isBlank()) return original;
         Object value = data.get(key);
-        return value instanceof String text && !text.isBlank() ? text.strip() : original;
+        if (value == null) return original;
+        String text = String.valueOf(value).trim();
+        return text.isEmpty() || "null".equalsIgnoreCase(text) ? original : text;
+    }
+
+    static void ensureTicketKindByCategory(Ticket ticket) {
+        if (ticket == null) return;
+        String kind = ticket.getTicketKind();
+        String category = ticket.getBizCategory() == null ? "" : ticket.getBizCategory().trim();
+        boolean formalCategory = "repair".equalsIgnoreCase(category)
+            || "complaint".equalsIgnoreCase(category)
+            || "业务报修".equals(category)
+            || "业务投诉".equals(category);
+        if (formalCategory && (isBlank(kind) || "simple".equalsIgnoreCase(kind) || "feedback".equalsIgnoreCase(kind))) {
+            ticket.setTicketKind("formal");
+        }
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 
     /** 建单时把户号回写客户主表，避免只落工单、客户列表仍空 */
