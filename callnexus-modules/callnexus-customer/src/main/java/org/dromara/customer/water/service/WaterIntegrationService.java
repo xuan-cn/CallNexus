@@ -190,21 +190,25 @@ public class WaterIntegrationService {
                 ctx.setSummary(draft.getSummary());
             }
             Map<String, Object> form = parseDraftForm(draft.getFormDataJson());
-            ctx.setSuggestedBizCategory(textOf(form, "bizCategory", "level1", "业务类别", "一级类型"));
-            ctx.setSuggestedBizTopic(textOf(form, "bizTopic", "level2", "业务主题", "二级主题"));
+            TicketMapper.TicketBusinessFields mapping = draft.getTicketTemplateId() == null ? null
+                : ticketMapper.selectTicketBusinessFields(TenantHelper.getTenantId(), draft.getTicketTemplateId());
+            ctx.setSuggestedBizCategory(textOfMapped(form, mapping == null ? null : mapping.categoryField(),
+                "bizCategory", "level1"));
+            ctx.setSuggestedBizTopic(textOfMapped(form, mapping == null ? null : mapping.topicField(),
+                "bizTopic", "level2"));
             // 转办部门：优先草稿表独立字段（与正式工单 assign_dept 分离），再回退 formDataJson
             String draftDeptCode = StringUtils.hasText(draft.getSuggestedDeptCode())
                 ? draft.getSuggestedDeptCode()
-                : textOf(form, "suggestedDeptCode", "assignDeptCode", "转办部门编码");
+                : textOf(form, "suggestedDeptCode", "assignDeptCode");
             String draftDeptName = StringUtils.hasText(draft.getSuggestedDeptName())
                 ? draft.getSuggestedDeptName()
-                : textOf(form, "suggestedDeptName", "assignDeptName", "转办部门");
+                : textOf(form, "suggestedDeptName", "assignDeptName");
             ctx.setSuggestedDeptCode(draftDeptCode);
             ctx.setSuggestedDeptName(draftDeptName);
-            ctx.setSuggestedUrgency(textOf(form, "urgency", "urgencyName", "紧急程度"));
-            ctx.setSourceRefNo(textOf(form, "sourceRefNo", "来源单号", "12345单号"));
-            ctx.setAccountNo(textOf(form, "accountNo", "户号"));
-            String formSource = textOf(form, "callSource", "来电来源");
+            ctx.setSuggestedUrgency(textOf(form, "urgency", "urgencyName"));
+            ctx.setSourceRefNo(textOf(form, "sourceRefNo"));
+            ctx.setAccountNo(textOfMapped(form, mapping == null ? null : mapping.accountField(), "accountNo"));
+            String formSource = textOf(form, "callSource", "sourceChannel");
             if (StringUtils.hasText(formSource) && !Boolean.TRUE.equals(ctx.getForceHuman())) {
                 ctx.setCallSource(formSource);
                 ctx.setCallSourceLabel(callSourceLabel(formSource));
@@ -987,6 +991,9 @@ public class WaterIntegrationService {
             return null;
         }
         for (String key : keys) {
+            if (!StringUtils.hasText(key)) {
+                continue;
+            }
             Object value = form.get(key);
             if (value == null) {
                 continue;
@@ -997,6 +1004,17 @@ public class WaterIntegrationService {
             }
         }
         return null;
+    }
+
+    /** 优先读 routing_policy 配置的 fieldCode，再回退稳定英文键 */
+    private String textOfMapped(Map<String, Object> form, String mappedFieldCode, String... fallbackKeys) {
+        if (StringUtils.hasText(mappedFieldCode)) {
+            String mapped = textOf(form, mappedFieldCode.trim());
+            if (StringUtils.hasText(mapped)) {
+                return mapped;
+            }
+        }
+        return textOf(form, fallbackKeys);
     }
 
     private List<WaterDtos.EndpointConfig> mergeEndpoints(List<WaterDtos.EndpointConfig> incoming) {

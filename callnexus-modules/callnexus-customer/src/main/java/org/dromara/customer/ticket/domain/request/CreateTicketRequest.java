@@ -9,6 +9,8 @@ import java.util.Map;
 @Data
 public class CreateTicketRequest {
     private Long customerId;
+    @Size(max = 256)
+    private String title;
     @Size(max = 32)
     private String callerNumber;
     @Size(max = 64)

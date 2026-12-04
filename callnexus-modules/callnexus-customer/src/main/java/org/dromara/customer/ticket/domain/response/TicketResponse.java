@@ -10,6 +10,7 @@ import java.util.Map;
 public class TicketResponse {
     private Long id;
     private String ticketNo;
+    private String title;
     private TicketStatus ticketStatus;
     private Long urgencyLevelId;
     private String urgencyCode;
@@ -65,4 +66,20 @@ public class TicketResponse {
     private Long remainingSeconds;
     private LocalDateTime createTime;
     private Map<String, Object> formData;
+    /**
+     * 模板 fieldCode → 系统投影列（来自转派策略），详情兜底与下游读取用，禁止用中文名猜字段。
+     */
+    private FieldMapping fieldMapping;
+
+    @lombok.Data
+    @lombok.AllArgsConstructor
+    @lombok.NoArgsConstructor
+    public static class FieldMapping {
+        private String categoryField;
+        private String topicField;
+        private String regionField;
+        private String reasonField;
+        private String accountField;
+        private String phoneField;
+    }
 }

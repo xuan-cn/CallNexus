@@ -112,7 +112,7 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
         Long ticketId = conversion.convert(new AiTicketConversionService.Command(draft.getId(), draft.getCustomerId(),
             draft.getCallerNumber(), draft.getSourceCallId(), draft.getTicketTemplateId(), draft.getAiAgentId(),
             map(draft.getFormDataJson()), Objects.equals(draft.getPolicyId(), GuidedIntake.DRAFT_POLICY_ID)
-                ? "GUIDED_REVIEW" : "REVIEW", null, null, "CREATE_ONLY", draft.getTicketKind()));
+                ? "GUIDED_REVIEW" : "REVIEW", null, null, "CREATE_ONLY", draft.getTicketKind(), draft.getTitle()));
         int updated = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getId, id).eq(AiTicketDraft::getVersion, request.getVersion())
             .in(AiTicketDraft::getStatus, REVIEWABLE)

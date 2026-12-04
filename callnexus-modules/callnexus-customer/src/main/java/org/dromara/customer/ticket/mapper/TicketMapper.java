@@ -68,8 +68,8 @@ public interface TicketMapper extends BaseMapperPlus<Ticket, Ticket> {
         WHERE t.deleted = 0 AND t.id IN
           <foreach collection="ticketIds" item="id" open="(" separator="," close=")">#{id}</foreach>
           AND (o.option_value = t.biz_category OR o.option_value = t.biz_topic)
-          AND (f.field_code IN (p.category_field, p.topic_field, 'bizCategory', 'level1', '业务类别', '一级类型',
-              'bizTopic', 'level2', '业务主题', '二级主题'))
+          AND (f.field_code = p.category_field OR f.field_code = p.topic_field
+              OR f.field_code IN ('bizCategory', 'level1', 'bizTopic', 'level2'))
         </script>
         """)
     List<TicketBusinessOption> selectTicketBusinessOptions(@Param("ticketIds") List<Long> ticketIds);

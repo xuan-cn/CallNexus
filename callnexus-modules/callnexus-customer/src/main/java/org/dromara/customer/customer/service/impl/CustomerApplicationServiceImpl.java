@@ -91,9 +91,10 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         if (!unassignedOnly && assignmentCustomerIds != null && assignmentCustomerIds.isEmpty()) {
             return new TableDataInfo<>(List.of(), 0L);
         }
+        String accountNo = safeQuery.getAccountNo() == null ? null : safeQuery.getAccountNo().trim();
         LambdaQueryWrapper<Customer> wrapper = new LambdaQueryWrapper<Customer>()
             .like(safeQuery.getCustomerName() != null && !safeQuery.getCustomerName().isBlank(), Customer::getCustomerName, safeQuery.getCustomerName())
-            .like(safeQuery.getAccountNo() != null && !safeQuery.getAccountNo().isBlank(), Customer::getAccountNo, safeQuery.getAccountNo().trim())
+            .like(accountNo != null && !accountNo.isBlank(), Customer::getAccountNo, accountNo)
             .eq(safeQuery.getTemplateId() != null, Customer::getTemplateId, safeQuery.getTemplateId())
             .orderByDesc(Customer::getCreateTime);
         DynamicFormQueryService.QueryCondition dynamicCondition = formQueryService.build(

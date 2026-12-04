@@ -134,10 +134,12 @@ public class TicketRoutingService {
 
     public List<Policy> policies() {
         return jdbc.query("""
-            SELECT template_id, enabled, topic_field, region_field, category_field, category_values_json
+            SELECT template_id, enabled, topic_field, region_field, category_field, category_values_json,
+                   reason_field, account_field, phone_field
             FROM cc_ticket_routing_policy WHERE tenant_id = ? ORDER BY template_id
             """, (rs, row) -> new Policy(rs.getString(1), rs.getBoolean(2), rs.getString(3), rs.getString(4),
-                rs.getString(5), JsonUtils.parseArray(rs.getString(6), String.class)), tenant());
+                rs.getString(5), JsonUtils.parseArray(rs.getString(6), String.class),
+                rs.getString(7), rs.getString(8), rs.getString(9)), tenant());
     }
 
     public void savePolicy(Long id, Policy request) {
@@ -150,6 +152,9 @@ public class TicketRoutingService {
         String region = bounded(request.regionField(), 64);
         if (!region.isEmpty()) identifier(region, "片区字段编码");
         String category = bounded(request.categoryField(), 64);
+        String reason = optionalIdentifier(request.reasonField(), "问题描述字段编码");
+        String account = optionalIdentifier(request.accountField(), "户号字段编码");
+        String phone = optionalIdentifier(request.phoneField(), "联系电话字段编码");
         List<String> values = request.categoryValues() == null ? List.of() : request.categoryValues().stream().distinct().toList();
         if (!category.isEmpty()) {
             identifier(category, "工单类别字段编码");
@@ -165,12 +170,14 @@ public class TicketRoutingService {
         }
         jdbc.update("""
             INSERT INTO cc_ticket_routing_policy
-                (tenant_id, template_id, enabled, topic_field, region_field, category_field, category_values_json, enabled_since)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(3))
+                (tenant_id, template_id, enabled, topic_field, region_field, category_field, category_values_json,
+                 reason_field, account_field, phone_field, enabled_since)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(3))
             ON DUPLICATE KEY UPDATE enabled_since = IF(enabled = 0 AND VALUES(enabled) = 1, CURRENT_TIMESTAMP(3), enabled_since),
                 enabled = VALUES(enabled), topic_field = VALUES(topic_field), region_field = VALUES(region_field),
-                category_field = VALUES(category_field), category_values_json = VALUES(category_values_json)
-            """, tenant, id, request.enabled(), topic, region, category, JsonUtils.toJsonString(values));
+                category_field = VALUES(category_field), category_values_json = VALUES(category_values_json),
+                reason_field = VALUES(reason_field), account_field = VALUES(account_field), phone_field = VALUES(phone_field)
+            """, tenant, id, request.enabled(), topic, region, category, JsonUtils.toJsonString(values), reason, account, phone);
     }
 
     public ResultView result(Long id) {
@@ -396,16 +403,17 @@ public class TicketRoutingService {
     }
 
     private String searchText(Pending item, Map<String, Object> data) {
-        var keys = jdbc.queryForList("""
-            SELECT field_code FROM cc_form_field
-            WHERE tenant_id = ? AND template_id = ? AND enabled = 1 AND deleted = 0
-              AND field_type IN ('INPUT', 'TEXTAREA')
-              AND (field_name IN ('工单内容', '问题描述', '故障描述', '诉求描述', '来电原因')
-                   OR field_code IN ('ticket_content','ticketContent','issueDescription','callReason'))
-            ORDER BY CASE WHEN field_name = '工单内容' THEN 0 ELSE 1 END, id
-            """, String.class, item.tenant(), item.templateId());
-        String content = keys.stream().map(key -> field(data, key)).filter(value -> !value.isBlank()).findFirst()
-            .orElse(item.callReason() == null ? "" : item.callReason());
+        String reasonField = jdbc.query("""
+            SELECT reason_field FROM cc_ticket_routing_policy
+            WHERE tenant_id = ? AND template_id = ? LIMIT 1
+            """, (rs, row) -> rs.getString(1), item.tenant(), item.templateId()).stream().findFirst().orElse("");
+        String content = "";
+        if (reasonField != null && !reasonField.isBlank()) {
+            content = field(data, reasonField.trim());
+        }
+        if (content.isBlank()) {
+            content = item.callReason() == null ? "" : item.callReason();
+        }
         return productionSearchText(content, item.callerNumber(), item.accountNo());
     }
 
@@ -583,6 +591,12 @@ public class TicketRoutingService {
         return value;
     }
 
+    private static String optionalIdentifier(String raw, String label) {
+        String value = bounded(raw, 64);
+        if (value.isEmpty()) return "";
+        return identifier(value, label);
+    }
+
     private static String bounded(String raw, int max) {
         String value = raw == null ? "" : raw.trim();
         if (value.length() > max) throw new ServiceException("配置内容超出允许长度");
@@ -600,7 +614,13 @@ public class TicketRoutingService {
     public record SystemDepartment(String id, String parentId, String name) { }
     private record DepartmentBinding(Long id, String name) { }
     public record Policy(String templateId, boolean enabled, String topicField, String regionField,
-                         String categoryField, List<String> categoryValues) { }
+                         String categoryField, List<String> categoryValues,
+                         String reasonField, String accountField, String phoneField) {
+        public Policy(String templateId, boolean enabled, String topicField, String regionField,
+                      String categoryField, List<String> categoryValues) {
+            this(templateId, enabled, topicField, regionField, categoryField, categoryValues, "", "", "");
+        }
+    }
     public record Candidate(String code, String name, int score, String reason, Double sampleSimilarity, String sampleSourceKey,
                             Integer sampleVersion) {
         public Candidate(String code, String name, int score, String reason) {

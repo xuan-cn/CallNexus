@@ -31,6 +31,11 @@ public class Ticket extends TenantEntity {
     private String ticketNo;
 
     /**
+     * 工单标题（可来自 AI 草稿标题）
+     */
+    private String title;
+
+    /**
      * 工单状态：OPEN/PROCESSING/RESOLVED/CLOSED 等
      */
     private TicketStatus ticketStatus;
