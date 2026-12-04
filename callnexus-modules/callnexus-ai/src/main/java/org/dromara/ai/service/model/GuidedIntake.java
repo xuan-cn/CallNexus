@@ -15,11 +15,17 @@ public final class GuidedIntake {
     private static final Pattern FILLER_ONLY = Pattern.compile("[嗯呃啊哦唔，、,.。！!\\s]+");
     private static final Set<String> CALLBACK_NAMES = Set.of("联系电话", "联系号码", "联系人电话", "联系人手机号", "联系手机",
         "联系方式", "手机号码", "手机", "手机号", "电话号码", "回电电话", "回电号码", "回访电话", "回访号码", "回拨号码", "报修电话");
-    private static final Set<String> CALLBACK_CODES = Set.of("contactphone", "contactnumber", "callbackphone",
-        "callbacknumber", "mobile", "phone");
+    private static final Set<String> CALLBACK_CODES = Set.of("contactphone", "contactnumber", "contacttel", "contactmobile",
+        "callbackphone", "callbacktel", "callbacknumber", "mobile", "phone");
+    private static final Set<String> PREFERRED_CALLBACK_CODES = Set.of("callbackphone", "callbacktel", "callbacknumber");
     private static final Pattern USE_CALLER = Pattern.compile(
-        "(?:嗯|啊|呃|就|用|是|打|回拨|可以|好的|对)*(?:当前来电号码|来电号码|本机号码|这个(?:拨打的|打进来的)?(?:电话|号码|手机号)"
-        + "|我(?:打过来|打进来)的(?:电话|号码))(?:就[行好]|可以|吧|了|对)?");
+        "(?:嗯|啊|呃|就|用|是|打|打回|回拨|可以|好的|对)*(?:当前来电号码|来电号码|本机号码|这个(?:拨打的|打进来的)?(?:电话|号码|手机号|号)"
+        + "|我(?:打过来|打进来)的(?:电话|号码))(?:就[行好](?:了)?|(?:就)?可以(?:了)?|吧|了|对)?");
+    private static final Pattern CHANGE_CALLBACK = Pattern.compile(
+        "(?:别|不要|不用|不能)(?:再)?(?:打|回拨|用)(?:当前来电(?:号码)?|这个(?:电话|号码|号)|本机号码)"
+        + "|(?:这个|当前来电)(?:电话|号码|号)(?:打不通|不能回拨|不方便接)"
+        + "|(?:回拨|回电|联系)(?:电话|号码)(?:要)?(?:换|改)(?:成|为|一个)?"
+        + "|(?:换|改)个(?:电话|号码)(?:回拨|回电|联系)");
     private static final Pattern PHONE_NUMBER = Pattern.compile("\\+?[0-9]{7,15}");
     private static final Pattern SPOKEN_NUMBER = Pattern.compile(
         "(?:嗯|呃|啊)*\\s*(?:(?:联系电话|回电号码|回拨号码|电话号码|手机号|电话)(?:是|为)?[：:\\s]*)?(\\+?[0-9][0-9 \\t-]{0,24})[。！.!\\s]*");
@@ -35,12 +41,16 @@ public final class GuidedIntake {
     private final AiTicketTemplateContext template;
     private final Set<String> inferredFields;
     private final String callbackField;
+    private final String defaultCallback;
     private final String locationField;
     private String landmarkHint;
     private final LinkedHashMap<String, Object> values = new LinkedHashMap<>();
     private boolean active;
     private boolean awaitingConfirmation;
     private boolean saved;
+    private boolean defaultCallbackApplied;
+    private boolean callbackDefaultRejected;
+    private int callbackQuestions;
     private String title;
     private String summary;
     private String ticketKind;
@@ -52,13 +62,20 @@ public final class GuidedIntake {
     }
 
     public GuidedIntake(AiTicketTemplateContext template, Set<String> inferredFields) {
+        this(template, inferredFields, null);
+    }
+
+    public GuidedIntake(AiTicketTemplateContext template, Set<String> inferredFields, String inboundCallerNumber) {
         this.template = template;
         this.inferredFields = Set.copyOf(inferredFields);
         var fields = template.fields().stream().filter(field -> "INPUT".equals(field.type()))
             .filter(field -> !this.inferredFields.contains(field.code()))
             .filter(field -> CALLBACK_NAMES.contains(field.name().strip())
                 || CALLBACK_CODES.contains(field.code().replace("_", "").toLowerCase(java.util.Locale.ROOT))).toList();
-        this.callbackField = fields.size() == 1 ? fields.get(0).code() : null;
+        var preferred = fields.stream().filter(field -> PREFERRED_CALLBACK_CODES.contains(
+            field.code().replace("_", "").toLowerCase(java.util.Locale.ROOT))).toList();
+        this.callbackField = fields.size() == 1 ? fields.get(0).code() : preferred.size() == 1 ? preferred.get(0).code() : null;
+        this.defaultCallback = callbackField == null ? null : normalizePhone(inboundCallerNumber);
         var locations = template.fields().stream().filter(field -> Set.of("INPUT", "TEXTAREA").contains(field.type()))
             .filter(field -> !this.inferredFields.contains(field.code()) && LOCATION_NAMES.contains(field.name().strip())).toList();
         var clue = locations.stream().filter(field -> Set.of("位置线索", "附近地标", "周边地标", "地标").contains(field.name().strip())).toList();
@@ -120,11 +137,14 @@ public final class GuidedIntake {
             summary = null;
             ticketKind = null;
             active = false;
+            defaultCallbackApplied = false;
+            callbackQuestions = 0;
             awaitingConfirmation = false;
         }
     }
 
     public String callbackField() { return callbackField; }
+    public synchronized boolean canDefaultCallback() { return defaultCallback != null && !callbackDefaultRejected; }
     public synchronized boolean hasCallback() { return callbackField != null && values.containsKey(callbackField); }
     public synchronized boolean hasLandmarkClue() { return landmarkHint != null; }
 
@@ -164,7 +184,7 @@ public final class GuidedIntake {
             return confirmationSpeech();
         }
         if (missing.isEmpty()) return "我已记下这个地标。方便说一下具体出现了什么问题吗？";
-        if (missing.get(0).equals(callbackField)) return "我已记下这个地标。方便用当前来电号码回拨吗？";
+        if (missing.get(0).equals(callbackField)) return "我已记下这个地标。请报一个方便回拨的号码。";
         return "我已记下这个地标。还需要补充" + template.fieldMap().get(missing.get(0)).name() + "，方便说一下吗？";
     }
 
@@ -182,7 +202,7 @@ public final class GuidedIntake {
         boolean location = asksLocation(previousReply);
         if (callback == location) return null;
         if (callback && !hasCallback() && missing().contains(callbackField) && shortReprompts.add("callback")) {
-            return "您可以用当前来电号码回拨，也可以报一个方便联系的号码。您想用哪个？";
+            return "请报一个方便联系的号码。";
         }
         if (location && !hasLandmarkClue()
             && missing().stream().map(template.fieldMap()::get).anyMatch(GuidedIntake::isLocationField)
@@ -210,23 +230,31 @@ public final class GuidedIntake {
         if (acceptsCaller) {
             String number = normalizePhone(callerNumber);
             if (number == null) return CallbackCapture.CALLER_UNAVAILABLE;
-            values.put(callbackField, number);
+            callbackDefaultRejected = false;
+            setExplicitCallback(number);
             return CallbackCapture.CAPTURED;
         }
         var match = SPOKEN_NUMBER.matcher(speech.strip());
         if (!match.matches() || !asked && !speech.matches(".*(?:电话|手机号|回[拨电]号码).*")) return CallbackCapture.NONE;
         String number = normalizePhone(match.group(1));
         if (number == null) return CallbackCapture.INVALID;
-        values.put(callbackField, number);
+        setExplicitCallback(number);
         return CallbackCapture.CAPTURED;
     }
 
     public boolean asksCallback(String reply) {
         if (callbackField == null || reply == null || reply.contains("这些信息正确吗")) return false;
         for (String sentence : reply.split("[。！？!?；;\\n]")) {
-            if (sentence.matches(".*(?:电话|手机号|回电号码|回拨号码|联系方式|来电号码).*")
-                && sentence.matches(".*(?:请问|多少|方便|提供|留下|回拨吗|报一下|号码吗|换一个).*")) return true;
+            if (sentence.matches(".*(?:电话|手机号|回[拨电]的?号码|联系的号码|联系方式|来电号码).*")
+                && sentence.matches(".*(?:请问|请报|请您报|直接报|多少|方便|提供|留下|回拨吗|报一下|号码吗|换一个).*")) return true;
         }
+        return false;
+    }
+
+    public synchronized boolean callbackQuestionLimitReached(String reply) {
+        if (!active || saved || hasCallback() || !asksCallback(reply)) return false;
+        if (callbackQuestions >= 2) return true;
+        callbackQuestions++;
         return false;
     }
 
@@ -240,6 +268,21 @@ public final class GuidedIntake {
     }
 
     public enum CallbackCapture { NONE, CAPTURED, INVALID, CALLER_UNAVAILABLE }
+
+    public synchronized void noteCallbackPreference(String speech) {
+        if (saved || callbackField == null || speech == null || speech.contains("?") || speech.contains("？")
+            || !CHANGE_CALLBACK.matcher(SPEECH_SEPARATORS.matcher(speech).replaceAll("")).find()) return;
+        callbackDefaultRejected = true;
+        defaultCallbackApplied = false;
+        values.remove(callbackField);
+        awaitingConfirmation = false;
+    }
+
+    private void setExplicitCallback(String number) {
+        values.put(callbackField, number);
+        defaultCallbackApplied = false;
+        callbackQuestions = 0;
+    }
 
     private static String normalizePhone(String text) {
         if (text == null) return null;
@@ -257,6 +300,7 @@ public final class GuidedIntake {
 
     public synchronized void collect(Map<String, Object> updates, boolean requestConfirmation, String title, String summary, String speech) {
         if (saved) return;
+        noteCallbackPreference(speech);
         var previous = Map.copyOf(values);
         active = true;
         if (updates != null) {
@@ -273,13 +317,17 @@ public final class GuidedIntake {
                 }
                 if (code.equals(callbackField)) {
                     String phone = value instanceof String text ? normalizePhone(text) : null;
-                    if (phone != null && (speech == null || Pattern.compile("(?<![0-9+])" + Pattern.quote(phone) + "(?![0-9])")
-                        .matcher(speech.replaceAll("[ \\t-]", "")).find())) values.put(code, phone);
+                    if (phone != null && (speech == null
+                        || modelCallbackEvidence(speech, phone, defaultCallback != null || callbackDefaultRejected))) setExplicitCallback(phone);
                     return;
                 }
                 if (value == null) values.remove(code);
                 else if (valid(field, value)) values.put(code, value instanceof Collection<?> items ? List.copyOf(items) : value);
             });
+        }
+        if (canDefaultCallback() && !hasCallback()) {
+            values.put(callbackField, defaultCallback);
+            defaultCallbackApplied = true;
         }
         template.fields().stream().filter(field -> field.parentFieldCode() != null)
             .filter(field -> !field.matchesParent(values.get(field.code()), values.get(field.parentFieldCode())))
@@ -288,6 +336,14 @@ public final class GuidedIntake {
         if (changed || nonBlank(title)) this.title = nonBlank(title) ? limit(title.strip().replaceAll("\\s+", " "), 80) : null;
         if (changed || nonBlank(summary)) this.summary = nonBlank(summary) ? limit(summary.strip(), 3600) : null;
         awaitingConfirmation = requestConfirmation && hasDraftContent() && missing().isEmpty();
+    }
+
+    private static boolean modelCallbackEvidence(String speech, String phone, boolean requirePhoneContext) {
+        String context = requirePhoneContext
+            ? "(?:回[拨电访](?:电话|号码)|联系(?:电话|方式|号码)|电话号码|手机号|电话)(?:是|为|改为|换成|改成|用|打)?[：:，,]*"
+            : "(?<![0-9+])";
+        return Pattern.compile(context + Pattern.quote(phone) + "(?![0-9])")
+            .matcher(speech.replaceAll("[ \\t-]", "")).find();
     }
 
     public synchronized String draftTitle() {
@@ -310,7 +366,7 @@ public final class GuidedIntake {
     public synchronized String ticketKind() { return ticketKind; }
 
     public synchronized boolean hasDraftContent() {
-        return !values.isEmpty() || landmarkHint != null || nonBlank(summary);
+        return values.size() > (defaultCallbackApplied ? 1 : 0) || landmarkHint != null || nonBlank(summary);
     }
 
     private static boolean nonBlank(String value) { return value != null && !value.isBlank(); }
@@ -330,7 +386,7 @@ public final class GuidedIntake {
     }
 
     public synchronized List<String> reviewMissing() {
-        return template.fields().stream().filter(AiTicketTemplateContext.Field::required)
+        return template.fields().stream().filter(field -> field.required() || callbackDefaultRejected && field.code().equals(callbackField))
             .filter(field -> !values.containsKey(field.code())).map(AiTicketTemplateContext.Field::code).toList();
     }
 

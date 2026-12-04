@@ -2,6 +2,7 @@ package org.dromara.ivr.compiler;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import org.dromara.ai.service.AiRealtimeDialplanService;
+import org.dromara.common.core.exception.ServiceException;
 import org.dromara.ivr.domain.IvrFlow;
 import org.dromara.ivr.graph.IvrNodeDefinition;
 import org.dromara.ivr.support.IvrDialplanRenderSupport;
@@ -14,6 +15,25 @@ import static org.mockito.Mockito.*;
 @Tag("dev")
 @Tag("prod")
 class AiAgentLicenseAdmissionTest {
+    @Test
+    void unavailableAiOnlyDisablesItsOwnBranch() {
+        var service = mock(AiRealtimeDialplanService.class);
+        var flow = new IvrFlow();
+        flow.setId(1L);
+        var node = new IvrNodeDefinition("ai", "AI_AGENT", "AI", JsonNodeFactory.instance.objectNode().put("aiAgentId", 21));
+        var xml = new StringBuilder("<!-- human branch -->\n");
+        when(service.allowVoiceAdmission(21L)).thenReturn(true);
+        when(service.isUniMrcpTransport()).thenReturn(true);
+        doThrow(new ServiceException("ASR unavailable")).when(service).validate(21L);
+
+        new AiAgentNodeCompiler(service).compile(new IvrNodeContext("000000", flow, 2L, null, null, null, node, xml,
+            new IvrDialplanRenderSupport(), null));
+
+        assertTrue(xml.toString().startsWith("<!-- human branch -->"));
+        assertTrue(xml.toString().contains("NORMAL_TEMPORARY_FAILURE"));
+        assertFalse(xml.toString().contains("callnexus_ai_active"));
+    }
+
     @Test
     void uniMrcpNodeParksWithoutPreplayingOpening() {
         var service = mock(AiRealtimeDialplanService.class);

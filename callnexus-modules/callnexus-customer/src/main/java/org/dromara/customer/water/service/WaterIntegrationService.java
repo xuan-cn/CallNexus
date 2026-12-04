@@ -36,6 +36,10 @@ import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
 import org.dromara.customer.water.support.WaterDefaults;
 import org.dromara.customer.water.support.WaterVisitSupport;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.event.EventListener;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.redisson.api.RedissonClient;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
@@ -73,6 +77,10 @@ public class WaterIntegrationService {
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final WaterVisitLexicon waterVisitLexicon;
     private final TicketRoutingService ticketRoutingService;
+    private final JdbcTemplate jdbc;
+    private final RedissonClient redis;
+    @Value("${callnexus.ticket.auto.dispatch.enabled:false}")
+    private boolean autoDispatchEnabled;
 
     public WaterDtos.ConfigView getConfig() {
         return toView(requireConfig());
@@ -351,10 +359,26 @@ public class WaterIntegrationService {
     }
 
     public WaterDtos.TicketPushResult pushTicket(WaterDtos.TicketPushRequest request) {
+        var lock = redis.getLock(dispatchLockKey(TenantHelper.getTenantId(), request.getTicketNo()));
+        if (!lock.tryLock()) throw new ServiceException("工单正在推送，请稍后核对结果");
+        try {
+            return pushTicketLocked(request);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private WaterDtos.TicketPushResult pushTicketLocked(WaterDtos.TicketPushRequest request) {
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "ticketPush");
         Ticket ticket = findTicketByNo(request.getTicketNo());
         boolean useTicketDepartment = !StringUtils.hasText(request.getSuggestedDeptCode());
+        if (ticket != null && !jdbc.queryForList("""
+            SELECT ticket_id FROM cc_ticket_routing_result WHERE tenant_id = ? AND ticket_id = ?
+                AND auto_dispatch_state IN ('SENDING', 'VERIFY_REQUIRED', 'SENT')
+            """, Long.class, ticket.getTenantId(), ticket.getId()).isEmpty()) {
+            throw new ServiceException("已有自动派单记录，请核对第三方状态，不要重复推送");
+        }
         if (useTicketDepartment) {
             if (ticket == null || ticketMapper.selectDataScopeById(ticket.getId()) == null) {
                 throw new ServiceException("工单不存在或无权操作");
@@ -388,6 +412,83 @@ public class WaterIntegrationService {
             }
         }
         return result;
+    }
+
+    private static String dispatchLockKey(String tenant, String ticketNo) {
+        return "cnx:water:push:" + tenant + ":" + ticketNo;
+    }
+
+    @EventListener
+    public void autoDispatch(TicketRoutingService.AutoDispatchRequested event) {
+        if (!autoDispatchEnabled || !event.tenant().equals(TenantHelper.getTenantId())) return;
+        var config = configMapper.selectOne(new LambdaQueryWrapper<WaterIntegrationConfig>().last("LIMIT 1"));
+        if (!autoPushConfigured(config)) return;
+        Ticket ticket = ticketMapper.selectById(event.ticketId());
+        if (ticket == null || !event.tenant().equals(ticket.getTenantId()) || !StringUtils.hasText(ticket.getCallReason())) return;
+        var lock = redis.getLock(dispatchLockKey(event.tenant(), ticket.getTicketNo()));
+        if (!lock.tryLock()) return;
+        try {
+            var departments = jdbc.query("""
+                SELECT r.external_department_code, d.dept_name FROM cc_ticket_routing_department r
+                JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = r.system_dept_id
+                WHERE r.tenant_id = ? AND r.department_code = ? AND r.enabled = 1 AND d.status = '0' AND d.del_flag = '0'
+                """, (rs, row) -> new String[]{rs.getString(1), rs.getString(2)}, event.tenant(), event.departmentCode());
+            if (departments.size() != 1 || !StringUtils.hasText(departments.get(0)[0])) return;
+            String[] department = departments.get(0);
+            String externalCode = department[0].strip();
+            if (externalCode.startsWith("SYS_DEPT_")) return;
+            int claimed = jdbc.update("""
+                UPDATE cc_ticket_routing_result r
+                JOIN cc_ticket t ON t.tenant_id = r.tenant_id AND t.id = r.ticket_id
+                JOIN cc_ticket_routing_policy p ON p.tenant_id = t.tenant_id AND p.template_id = t.template_id
+                SET r.auto_dispatch_state = 'SENDING', r.auto_dispatch_department = ?, r.auto_dispatch_time = CURRENT_TIMESTAMP(3)
+                WHERE r.tenant_id = ? AND r.ticket_id = ? AND r.recommended_code = ?
+                  AND r.candidates_json = CAST(? AS JSON)
+                  AND r.auto_dispatch_state IS NULL AND r.confirmed_code IS NULL
+                  AND t.deleted = 0 AND t.ticket_status = 'OPEN' AND t.ticket_kind = 'formal'
+                  AND COALESCE(t.external_ticket_no, '') = '' AND COALESCE(t.assign_dept_code, '') = ''
+                  AND p.enabled = 1 AND p.auto_dispatch_enabled = 1
+                  AND t.create_time > p.auto_dispatch_since AND p.category_field <> ''
+                  AND EXISTS (SELECT 1 FROM cc_form_submission s
+                    WHERE s.tenant_id = t.tenant_id AND s.template_id = t.template_id AND s.business_id = t.id
+                      AND s.business_type = 'TICKET' AND s.deleted = 0
+                      AND JSON_CONTAINS(p.category_values_json, JSON_EXTRACT(s.form_data, CONCAT('$.', p.category_field))) = 1)
+                """, externalCode, event.tenant(), event.ticketId(), event.departmentCode(), event.candidatesJson());
+            if (claimed != 1) return;
+            String state = "VERIFY_REQUIRED";
+            try {
+                var request = new WaterDtos.TicketPushRequest();
+                request.setTicketNo(ticket.getTicketNo());
+                request.setSuggestedDeptCode(externalCode);
+                request.setSuggestedDeptName(department[1]);
+                fillPushRequestFromTicket(request, ticket);
+                request.setUrgency(first(request.getUrgency(), "普通"));
+                request.setPushedAt(LocalDateTime.now().format(TS));
+                var result = httpClient.ticketPush(config, request);
+                if (Boolean.TRUE.equals(result.getAccepted()) && StringUtils.hasText(result.getExternalTicketNo())) {
+                    upsertDispatchAfterPush(ticket, request, result);
+                    state = "SENT";
+                    ticketRoutingService.captureDispatchedSample(ticket, externalCode, department[1]);
+                } else if (Boolean.FALSE.equals(result.getAccepted())) {
+                    state = "REJECTED";
+                }
+            } catch (RuntimeException exception) {
+                log.warn("自动派单或样本回流异常: ticketId={}, state={}, type={}", event.ticketId(), state, exception.getClass().getSimpleName());
+            } finally {
+                jdbc.update("""
+                    UPDATE cc_ticket_routing_result SET auto_dispatch_state = ?
+                    WHERE tenant_id = ? AND ticket_id = ? AND auto_dispatch_state = 'SENDING'
+                    """, state, event.tenant(), event.ticketId());
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean autoPushConfigured(WaterIntegrationConfig config) {
+        return config != null && "REAL".equalsIgnoreCase(config.getMode())
+            && StringUtils.hasText(config.getBaseUrl()) && !config.getBaseUrl().contains("example.com")
+            && httpClient.endpointEnabled(config, "ticketPush");
     }
 
     static void fillPushDepartment(WaterDtos.TicketPushRequest request, Ticket ticket, TicketMapper.DispatchDepartment routing) {

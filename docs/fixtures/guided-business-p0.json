@@ -1,0 +1,54 @@
+{
+  "fixtureOnly": true,
+  "timeZone": "Asia/Shanghai",
+  "anchorDate": "2026-12-04",
+  "cases": [
+    {
+      "id": "OUTAGE_NEEDS_DISTRICT",
+      "capability": "query_public_outage",
+      "input": {"locationText": "云河苑", "queryDate": "2026-12-04"},
+      "expected": {"status": "NEEDS_INPUT", "missingFields": ["district"], "candidates": ["东区", "西区"], "resumeAt": "resolve_location"}
+    },
+    {
+      "id": "OUTAGE_RESUME_FOUND",
+      "resumesCase": "OUTAGE_NEEDS_DISTRICT",
+      "capability": "query_public_outage",
+      "input": {"district": "东区"},
+      "expected": {
+        "status": "SUCCESS",
+        "output": {
+          "noticeRef": "MOCK-OUTAGE-001",
+          "areaLabel": "东区云河苑",
+          "startAt": "2026-12-04T14:00:00+08:00",
+          "expectedEndAt": null,
+          "publicReason": "模拟检修"
+        }
+      }
+    },
+    {
+      "id": "OUTAGE_NOT_FOUND",
+      "capability": "query_public_outage",
+      "input": {"locationText": "青松苑", "queryDate": "2026-12-04"},
+      "expected": {"status": "NOT_FOUND", "reason": "NO_MATCHING_PUBLIC_NOTICE"}
+    },
+    {
+      "id": "OUTAGE_TIMEOUT",
+      "capability": "query_public_outage",
+      "input": {"locationText": "石桥街", "queryDate": "2026-12-04"},
+      "expected": {"status": "TEMP_FAILURE", "reason": "UPSTREAM_TIMEOUT"}
+    },
+    {
+      "id": "BILLING_UNVERIFIED",
+      "capability": "query_account_billing",
+      "input": {"accountNo": "00012345"},
+      "expected": {"status": "UNVERIFIED"}
+    },
+    {
+      "id": "BILLING_VERIFIED_SAMPLE",
+      "capability": "query_account_billing",
+      "input": {"accountNo": "00012345"},
+      "testSetup": {"serverVerification": "VALID_FIXTURE_ONLY"},
+      "expected": {"status": "SUCCESS", "output": {"currency": "CNY", "amountDue": "0.00", "billingPeriod": "2026-11"}}
+    }
+  ]
+}

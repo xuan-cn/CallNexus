@@ -21,6 +21,9 @@ public class AiAgentRequest {
     @Size(max = 2000) private String guidedHandoffGuidance;
     @Size(max = 4000) private String guidedBusinessPrompt;
     @Size(max = 1000) private String guidedConfirmationPhrases;
+    private String guidedTicketCreationMode;
+    private Boolean guidedConsultationAutoCreate;
+    private Long guidedConsultationTemplateId;
     private Boolean bargeInEnabled;
     private Boolean openingBargeInEnabled;
     @Pattern(regexp = "SENSITIVE|STANDARD|NOISY") private String bargeInMode;

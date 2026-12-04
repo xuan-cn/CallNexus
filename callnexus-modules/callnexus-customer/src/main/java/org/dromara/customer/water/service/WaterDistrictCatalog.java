@@ -77,8 +77,20 @@ public class WaterDistrictCatalog {
         Map.entry("城西新区", "城西区"),
         Map.entry("城东", "城东区"),
         Map.entry("城西", "城西区"),
-        Map.entry("城北", "城北区")
+        Map.entry("城北", "城北区"),
+        Map.entry("eastDistrict", "城东区"),
+        Map.entry("westDistrict", "城西区"),
+        Map.entry("northDistrict", "城北区")
     );
+
+    public static String exactRoutingRegion(String value) {
+        if (!StringUtils.hasText(value)) return "";
+        String text = value.strip();
+        for (DistrictDef district : FALLBACK) {
+            if (!"other".equals(district.prop()) && text.equalsIgnoreCase(district.prop())) return district.label();
+        }
+        return ALIASES.getOrDefault(text, text);
+    }
 
     public String normalize(String district) {
         if (!StringUtils.hasText(district)) {

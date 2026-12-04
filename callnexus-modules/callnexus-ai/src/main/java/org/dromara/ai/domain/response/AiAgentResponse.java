@@ -22,6 +22,9 @@ public class AiAgentResponse {
     private String guidedHandoffGuidance;
     private String guidedBusinessPrompt;
     private String guidedConfirmationPhrases;
+    private String guidedTicketCreationMode;
+    private Boolean guidedConsultationAutoCreate;
+    private Long guidedConsultationTemplateId;
     private String guidedSystemInstructions;
     private String guidedDefaultBusinessPrompt;
     private Boolean bargeInEnabled;

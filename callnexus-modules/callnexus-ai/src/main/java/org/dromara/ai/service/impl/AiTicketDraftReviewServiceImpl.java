@@ -253,7 +253,8 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
         if (detail) {
             AiTicketDraftAudit initial = auditMapper.selectOne(new LambdaQueryWrapper<AiTicketDraftAudit>()
                 .eq(AiTicketDraftAudit::getDraftId, value.getId())
-                .in(AiTicketDraftAudit::getActionType, "GENERATE", "REALTIME_CREATE", "WORKFLOW_RETAIN", "GUIDED_RETAIN")
+                .in(AiTicketDraftAudit::getActionType, "GENERATE", "REALTIME_CREATE", "WORKFLOW_RETAIN", "GUIDED_RETAIN",
+                    "GUIDED_CONFIRMED_RETAIN", AiTicketAutoCreationService.CONSULTATION_RETAIN)
                 .orderByAsc(AiTicketDraftAudit::getId).last("LIMIT 1"));
             if (initial != null && map(initial.getAfterDataJson()).get("formDataJson") instanceof String data) {
                 response.setInitialFormData(map(data));

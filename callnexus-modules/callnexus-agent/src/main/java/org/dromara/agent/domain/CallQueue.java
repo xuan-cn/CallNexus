@@ -22,6 +22,7 @@ public class CallQueue extends TenantEntity {
     private Boolean busyTransferMobile;
     private String busyTransferNumber;
     private Integer forceWaitSeconds;
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private Long forceWaitMediaId;
     private String answerAction;
     private Long answerMediaId;

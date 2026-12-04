@@ -15,6 +15,8 @@ import org.dromara.customer.ticket.domain.request.CreateTicketRequest;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketRoutingService;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -31,6 +33,7 @@ public class AiTicketConversionServiceImpl implements AiTicketConversionService 
     private final CurrentAgentSessionService currentAgentSessionService;
     private final SkillGroupMemberMapper skillGroupMemberMapper;
     private final TicketMapper ticketMapper;
+    private final ApplicationEventPublisher events;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -65,7 +68,7 @@ public class AiTicketConversionServiceImpl implements AiTicketConversionService 
         ticket.setSourceType(switch (command.conversionMode() == null ? "REVIEW" : command.conversionMode()) {
             case "AUTO" -> "AI_AUTO";
             case "INTENT" -> "AI_INTENT";
-            case "GUIDED_REVIEW" -> "AI_GUIDED";
+            case "GUIDED_REVIEW", "GUIDED_AUTO" -> "AI_GUIDED";
             default -> "AI_REVIEW";
         });
         ticket.setSourceDraftId(command.draftId());
@@ -78,6 +81,9 @@ public class AiTicketConversionServiceImpl implements AiTicketConversionService 
             ticketService.submit(ticketId);
         } else if ("RESOLVE".equals(action)) {
             ticketService.resolveDirectly(ticketId);
+        }
+        if (command.draftId() != null && !"INTENT".equals(command.conversionMode())) {
+            events.publishEvent(new TicketRoutingService.AiDraftTicketCreated(ticketId));
         }
         return ticketId;
     }
@@ -105,7 +111,7 @@ public class AiTicketConversionServiceImpl implements AiTicketConversionService 
 
     private void assignCustomer(Long customerId, Command command) {
         if (customerId == null) return;
-        if ("AUTO".equals(command.conversionMode())) {
+        if ("AUTO".equals(command.conversionMode()) || "GUIDED_AUTO".equals(command.conversionMode())) {
             if (command.defaultSkillGroupId() == null) return;
             CustomerAssignmentRequest assignment = new CustomerAssignmentRequest();
             assignment.setCustomerIds(List.of(customerId));

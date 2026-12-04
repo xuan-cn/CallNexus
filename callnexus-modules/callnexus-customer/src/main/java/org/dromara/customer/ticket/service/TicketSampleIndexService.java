@@ -38,7 +38,7 @@ import java.util.concurrent.TimeUnit;
 @RequiredArgsConstructor
 public class TicketSampleIndexService {
     private static final String ELIGIBLE = "classification_approved = 1 AND withdrawn = 0"
-        + " AND category_value IS NOT NULL AND topic_value IS NOT NULL";
+        + " AND category_value IS NOT NULL AND topic_value IS NOT NULL AND LEFT(source_key, 12) <> 'TEST_TICKET:'";
     private static final String SCOPED = " WHERE tenant_id = ? AND template_id = ?";
     private static final int INDEX_BATCH = 24;
     private static final int SEARCH_LIMIT = 40;

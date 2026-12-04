@@ -84,6 +84,12 @@ public class IvrDialplanQueryServiceImpl implements IvrDialplanQueryService {
 
     @Override
     public String renderPublishedFlow(String tenantId, Long flowId, Long nodeId, String number, String context, String sipDomain, String callerNumber) {
+        return renderPublishedFlow(tenantId, flowId, nodeId, number, context, sipDomain, callerNumber, callerNumber);
+    }
+
+    @Override
+    public String renderPublishedFlow(String tenantId, Long flowId, Long nodeId, String number, String context, String sipDomain,
+                                      String callerNumber, String originalInboundCallerNumber) {
         return TenantHelper.dynamic(tenantId, () -> {
             try {
                 Long targetNodeId = nodeId == null ? resolveNodeId(sipDomain) : nodeId;
@@ -92,7 +98,7 @@ public class IvrDialplanQueryServiceImpl implements IvrDialplanQueryService {
                 }
                 IvrFlow flow = flowService.requirePublished(flowId);
                 IvrFlowVersion version = flowService.latestVersion(flow);
-                return compile(tenantId, flow, version, targetNodeId, number, context, sipDomain, callerNumber);
+                return compile(tenantId, flow, version, targetNodeId, number, context, sipDomain, callerNumber, originalInboundCallerNumber);
             } catch (Exception exception) {
                 log.warn("生成IVR动态拨号计划失败，flowId={}，nodeId={}，number={}，error={}",
                     flowId, nodeId, number, exception.getMessage());
@@ -114,7 +120,8 @@ public class IvrDialplanQueryServiceImpl implements IvrDialplanQueryService {
         return node == null ? null : node.getId();
     }
 
-    private String compile(String tenantId, IvrFlow flow, IvrFlowVersion version, Long nodeId, String number, String context, String sipDomain, String callerNumber) {
+    private String compile(String tenantId, IvrFlow flow, IvrFlowVersion version, Long nodeId, String number, String context,
+                           String sipDomain, String callerNumber, String originalInboundCallerNumber) {
         IvrGraphDefinition graph = graphParser.parse(version.getGraphJson());
         IvrNodeDefinition start = graph.nodes().stream()
             .filter(node -> "START".equals(node.type()))
@@ -127,7 +134,8 @@ public class IvrDialplanQueryServiceImpl implements IvrDialplanQueryService {
         }
         for (IvrNodeDefinition node : graph.nodes()) {
             compilerRegistry.require(node.type()).compile(
-                new IvrNodeContext(tenantId, flow, nodeId, sipDomain, callerNumber, graph, node, xml, renderSupport, mediaPathResolver)
+                new IvrNodeContext(tenantId, flow, nodeId, sipDomain, callerNumber, originalInboundCallerNumber,
+                    graph, node, xml, renderSupport, mediaPathResolver)
             );
         }
         renderSupport.appendDocumentEnd(xml);

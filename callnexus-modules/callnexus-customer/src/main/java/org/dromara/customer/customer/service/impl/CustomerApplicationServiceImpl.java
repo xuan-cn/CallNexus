@@ -93,9 +93,12 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
         }
         LambdaQueryWrapper<Customer> wrapper = new LambdaQueryWrapper<Customer>()
             .like(safeQuery.getCustomerName() != null && !safeQuery.getCustomerName().isBlank(), Customer::getCustomerName, safeQuery.getCustomerName())
-            .like(safeQuery.getAccountNo() != null && !safeQuery.getAccountNo().isBlank(), Customer::getAccountNo, safeQuery.getAccountNo().trim())
             .eq(safeQuery.getTemplateId() != null, Customer::getTemplateId, safeQuery.getTemplateId())
             .orderByDesc(Customer::getCreateTime);
+        String accountNo = safeQuery.getAccountNo();
+        if (hasText(accountNo)) {
+            wrapper.like(Customer::getAccountNo, accountNo.trim());
+        }
         DynamicFormQueryService.QueryCondition dynamicCondition = formQueryService.build(
             FormBusinessType.CUSTOMER, safeQuery.getTemplateId(), safeQuery.getDynamicFilters(), "cc_customer");
         if (!dynamicCondition.isEmpty()) {

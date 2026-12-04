@@ -355,12 +355,23 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         if (intake == null) instruction += "\n没有登记能力时只能用 CHAT 或 TRANSFER。";
         if (retrieval.directAnswer() != null) instruction += "\n已有参考答复：" + retrieval.directAnswer();
         instruction += "\n办事与采集口径：" + StringUtils.defaultIfBlank(agent.getGuidedBusinessPrompt(), GUIDED_DEFAULT_BUSINESS_PROMPT);
+        if (Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())) {
+            instruction += """
+                普通咨询自动留痕已开启。仅当客户本轮只问具体业务问题，而且本轮会直接答复（包括如实说明目前不能核实）时，
+                返回 CHAT、ticketKind 为 simple，提供 ticketTitle、ticketSummary 和可确定的模板字段 updates。
+                摘要写明本次已回答的咨询事项与实际答复，不编造查询结果。不要为了留痕向客户补问工单字段或要求确认。
+                寒暄、诉求不清需要澄清、客户提出报修投诉或请求人工时，不得作为咨询留痕；此时 CHAT 的 ticketKind 填 null。
+                """;
+        }
         if (intake != null && intake.hasInferredFields()) {
             instruction += "\n工单类别和子主题是后台分类字段，不要要求来电人选择或确认类别、子主题；只核实实际诉求和事实。";
         }
         if (intake != null && intake.callbackField() != null) {
             instruction += "\n回电号码字段是 " + intake.callbackField()
-                + "。字段已填时不要再次询问；未填时可以询问是否用当前来电号码回拨。不要代替系统填写占位词或没有说出的号码。";
+                + "。字段已填时不要再次询问；客户明确要求更换时，只采集客户明确说出的新号码。不要填写占位词或猜测号码。"
+                + (intake.canDefaultCallback()
+                    ? "本次呼入有有效来电号码，系统开始登记时会自动补入该字段，不要询问电话号码或是否可用本机。"
+                    : "未填且办理确需号码时，只询问一个方便回拨的号码，不要反复询问是否可用本机。");
         }
         if (intake != null && intake.hasLandmarkClue()) {
             instruction += "\n本单已记录有名称的地标，可作为待核实的位置线索。不要追问小区、门牌、片区或重复地标；"
@@ -743,12 +754,27 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             throw new ServiceException("WS 端点地址必须以 ws:// 或 wss:// 开头");
         }
         item.setVoiceTransportWsUrl(StringUtils.isBlank(wsUrl) ? null : wsUrl);
+        if (request.getGuidedConsultationAutoCreate() != null) {
+            item.setGuidedConsultationAutoCreate(request.getGuidedConsultationAutoCreate());
+        }
+        if (request.getGuidedConsultationTemplateId() != null) {
+            long id = request.getGuidedConsultationTemplateId();
+            if (id < 0) throw new ServiceException("简易工单模板无效");
+            item.setGuidedConsultationTemplateId(id);
+        }
         if (request.getGuidedServiceEnabled() != null) {
             String queue = StringUtils.trimToEmpty(request.getGuidedHandoffQueueCode());
             if (Boolean.TRUE.equals(request.getGuidedServiceEnabled()) && !availableHandoffQueue(queue)) {
                 throw new ServiceException("开启对话办事后，请选择当前租户已启用的人工队列");
             }
             item.setGuidedServiceEnabled(request.getGuidedServiceEnabled());
+            if (request.getGuidedTicketCreationMode() != null || item.getGuidedTicketCreationMode() == null) {
+                String mode = defaultValue(request.getGuidedTicketCreationMode(), "DRAFT_REVIEW");
+                if (!Set.of("DRAFT_REVIEW", "AUTO_SIMPLE", "AUTO_FORMAL_SIMPLE").contains(mode)) {
+                    throw new ServiceException("未知的对话办事确认后建单方式");
+                }
+                item.setGuidedTicketCreationMode(mode);
+            }
             item.setGuidedHandoffQueueCode(queue);
             item.setGuidedHandoffPhrases(StringUtils.trimToEmpty(request.getGuidedHandoffPhrases()));
             item.setGuidedHandoffGuidance(StringUtils.trimToEmpty(request.getGuidedHandoffGuidance()));
@@ -842,6 +868,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         value.setGuidedHandoffGuidance(item.getGuidedHandoffGuidance());
         value.setGuidedBusinessPrompt(item.getGuidedBusinessPrompt());
         value.setGuidedConfirmationPhrases(item.getGuidedConfirmationPhrases());
+        value.setGuidedTicketCreationMode(defaultValue(item.getGuidedTicketCreationMode(), "DRAFT_REVIEW"));
+        value.setGuidedConsultationAutoCreate(Boolean.TRUE.equals(item.getGuidedConsultationAutoCreate()));
+        value.setGuidedConsultationTemplateId(item.getGuidedConsultationTemplateId());
         value.setGuidedSystemInstructions(GUIDED_SYSTEM_INSTRUCTIONS);
         value.setGuidedDefaultBusinessPrompt(GUIDED_DEFAULT_BUSINESS_PROMPT);
         value.setBargeInEnabled(Boolean.TRUE.equals(item.getBargeInEnabled()));

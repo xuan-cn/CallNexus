@@ -96,11 +96,61 @@ class GuidedCallbackIntakeTest {
     }
 
     private static GuidedIntake active() {
+        var intake = intake(null);
+        intake.collect(Map.of("detail", "公共区域漏水"), false);
+        return intake;
+    }
+
+    @Test
+    void inboundNumberIsDefaultedOnlyDuringIntakeAndDoesNotCreateContent() {
+        var intake = intake(CALLER);
+        assertFalse(intake.active());
+        assertFalse(intake.hasCallback());
+        intake.collect(Map.of(), true);
+        assertEquals(CALLER, intake.values().get("callback"));
+        assertFalse(intake.hasDraftContent());
+        assertEquals(List.of("detail"), intake.missing());
+        intake.collect(Map.of("detail", "漏水"), true);
+        assertTrue(intake.confirmationSpeech().contains("尾号"));
+        assertFalse(intake("anonymous").canDefaultCallback());
+    }
+
+    @Test
+    void explicitReplacementWinsAndTheRejectedDefaultDoesNotComeBack() {
+        var intake = intake(CALLER);
+        intake.collect(Map.of("detail", "漏水", "callback", ALTERNATE), true, null, null, "我家漏水，户号是" + ALTERNATE);
+        assertEquals(CALLER, intake.values().get("callback"));
+        intake.noteCallbackPreference("不要打这个号，回拨号码换一个。");
+        intake.collect(Map.of(), true, null, null, "漏水。");
+        assertEquals(List.of("callback"), intake.missing());
+        assertFalse(intake.hasCallback());
+        assertEquals(CAPTURED, intake.captureCallback(ALTERNATE, CALLER, ASK));
+        intake.collect(Map.of(), true);
+        assertEquals(ALTERNATE, intake.values().get("callback"));
+    }
+
+    @Test
+    void acceptsShortNaturalWordingForThisNumber() {
+        var intake = active();
+        assertEquals(CAPTURED, intake.captureCallback("打这个号就行。", CALLER, ASK));
+        assertEquals(CAPTURED, intake.captureCallback("打这个电话就可以了。", CALLER, ASK));
+    }
+
+    @Test
+    void missingNumberDoesNotRepromptIndefinitely() {
+        var intake = active();
+        String ask = "请您报一个方便回拨的号码。";
+        assertFalse(intake.callbackQuestionLimitReached(ask));
+        assertFalse(intake.callbackQuestionLimitReached(ask));
+        assertTrue(intake.callbackQuestionLimitReached(ask));
+        assertEquals(CAPTURED, intake.captureCallback(ALTERNATE, CALLER, ASK));
+        assertFalse(intake.callbackQuestionLimitReached(ask));
+    }
+
+    private static GuidedIntake intake(String callerNumber) {
         var template = new AiTicketTemplateContext(null, null, "报修", List.of(
             new AiTicketTemplateContext.Field("detail", "情况", "TEXTAREA", true, null, List.of()),
             new AiTicketTemplateContext.Field("callback", "联系电话", "INPUT", true, null, List.of())));
-        var intake = new GuidedIntake(template);
-        intake.collect(Map.of("detail", "公共区域漏水"), false);
-        return intake;
+        return new GuidedIntake(template, java.util.Set.of(), callerNumber);
     }
 }

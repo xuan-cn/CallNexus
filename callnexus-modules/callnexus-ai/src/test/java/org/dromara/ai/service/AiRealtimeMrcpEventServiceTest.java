@@ -2,6 +2,7 @@ package org.dromara.ai.service;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
+import org.dromara.ai.service.model.GuidedTurnDecision;
 
 import java.time.LocalDateTime;
 import java.util.ArrayDeque;
@@ -15,6 +16,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
+    @Test
+    void inboundConsultationDoesNotClassifyOutboundAsInbound() {
+        assertTrue(AiRealtimeMrcpEventService.isInboundCall(Map.of("Call-Direction", "inbound")));
+        assertFalse(AiRealtimeMrcpEventService.isInboundCall(Map.of("Call-Direction", "inbound", "variable_callnexus_direction", "OUTBOUND")));
+        assertFalse(AiRealtimeMrcpEventService.isInboundCall(Map.of("Call-Direction", "inbound", "variable_callnexus_auto_outbound", "true")));
+        assertFalse(AiRealtimeMrcpEventService.isInboundCall(Map.of()));
+    }
+
+    @Test
+    void onlyCompletedConsultationDecisionsQualifyAsConsultationReplies() {
+        var chat = GuidedTurnDecision.Action.CHAT;
+        assertTrue(AiRealtimeMrcpEventService.isConsultationReply(
+            new GuidedTurnDecision(chat, "暂不能核实", Map.of(), "停水公告查询", "查询停水公告，暂无可核实结果", null, "simple")));
+        assertFalse(AiRealtimeMrcpEventService.isConsultationReply(
+            new GuidedTurnDecision(chat, "您是查停水还是需要报修", Map.of(), null, null, null, null)));
+        assertFalse(AiRealtimeMrcpEventService.isConsultationReply(
+            new GuidedTurnDecision(GuidedTurnDecision.Action.COLLECT, "请问位置", Map.of(), "漏水", "需要报修", null, "formal")));
+        assertTrue(AiRealtimeMrcpEventService.isConsultationClosing("好的，谢谢您！"));
+        assertFalse(AiRealtimeMrcpEventService.isConsultationClosing("谢谢，我还想投诉"));
+    }
+
     @Test
     void delegatedOpeningWaitsForParkButLegacyPreplayedOpeningStillStarts() {
         assertFalse(AiRealtimeMrcpEventService.canStartBeforePark(false, false));

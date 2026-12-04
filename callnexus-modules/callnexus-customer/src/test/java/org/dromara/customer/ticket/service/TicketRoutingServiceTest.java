@@ -7,6 +7,8 @@ import org.dromara.customer.form.domain.FormBusinessType;
 import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
+import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.common.core.exception.ServiceException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 
@@ -21,6 +23,72 @@ import static org.mockito.Mockito.*;
 
 @Tag("dev")
 class TicketRoutingServiceTest {
+    @Test
+    void otherRegionKeepsVerifiedCandidatesForReviewWithoutPermittingAutoDispatch() {
+        var north = new TicketRoutingService.Department("NORTH", "管网管理部", true, "", "北区", "", "101", true);
+        var east = new TicketRoutingService.Department("EAST", "维修部", true, "", "东区", "", "102", true);
+        var search = new TicketSampleIndexService.Search("命中", List.of(
+            evidence("1", "101", "北区", 0.95), evidence("2", "102", "东区", 0.75)));
+        var unknownRegion = TicketRoutingService.rankProduction(List.of(north, east), "漏水", "other", search);
+        assertEquals("NORTH", unknownRegion.code());
+        assertTrue(unknownRegion.reason().contains("片区待核实"));
+        assertFalse(TicketRoutingService.automaticRegionAllowed("district", "其他"));
+        assertFalse(TicketRoutingService.automaticRegionAllowed("district", ""));
+        assertTrue(TicketRoutingService.automaticRegionAllowed("district", "东区"));
+        assertTrue(TicketRoutingService.automaticRegionAllowed("", ""));
+        assertEquals("EAST", TicketRoutingService.rankProduction(List.of(north, east), "漏水", "东区", search).code());
+    }
+    @Test
+    void regionAliasesObeySameFiltersInSampleAndRulesRanking() {
+        var east = new TicketRoutingService.Department("EAST", "东区维修", true, "漏水", "east", "", "101", true);
+        var other = new TicketRoutingService.Department("OTHER", "其他", true, "漏水", "旧城区", "", "102", true);
+        var search = new TicketSampleIndexService.Search("命中", List.of(
+            evidence("1", "101", "东区", 0.80), evidence("2", "102", "临港区", 0.95)));
+        assertEquals("EAST", TicketRoutingService.rank(List.of(east, other), "漏水", "城东区").code());
+        assertEquals("EAST", TicketRoutingService.rankProduction(List.of(east, other), "漏水", "城东区", search).code());
+        assertNull(TicketRoutingService.rankProduction(List.of(east, other), "漏水", "自定义区", search).code());
+        var west = new TicketRoutingService.Department("WEST", "西区维修", true, "漏水", "西区", "", "103", true);
+        var westSearch = new TicketSampleIndexService.Search("命中", List.of(evidence("3", "103", "westDistrict", 0.80)));
+        assertEquals("WEST", TicketRoutingService.rankProduction(List.of(west), "漏水", "城西区", westSearch).code());
+        assertNull(TicketRoutingService.rankProduction(List.of(west), "漏水", "eastDistrict", westSearch).code());
+    }
+    @Test
+    void manualRefreshDoesNotReplaceSavedResultAfterSearchFailure() {
+        var failed = new TicketRoutingService.Recommendation(null, List.of(), "样本检索暂不可用，已回退到规则");
+        var noMatch = new TicketRoutingService.Recommendation(null, List.of(), "未命中相似样本");
+        assertThrows(ServiceException.class, () -> TicketRoutingService.validateManualRefresh(true, failed));
+        assertDoesNotThrow(() -> TicketRoutingService.validateManualRefresh(true, noMatch));
+        assertDoesNotThrow(() -> TicketRoutingService.validateManualRefresh(false, failed));
+    }
+    @Test
+    void automaticDispatchRequiresHighSimilarityAndClearLead() {
+        var best = new TicketRoutingService.Candidate("A", "A", 90, "", 0.92, "XLSX:1", 1);
+        var close = new TicketRoutingService.Candidate("B", "B", 88, "", 0.89, "XLSX:2", 1);
+        var clear = new TicketRoutingService.Candidate("B", "B", 82, "", 0.87, "XLSX:3", 1);
+        assertTrue(TicketRoutingService.automaticEvidence(new TicketRoutingService.Recommendation("A", List.of(best, clear), "")));
+        assertFalse(TicketRoutingService.automaticEvidence(new TicketRoutingService.Recommendation("A", List.of(best, close), "")));
+        assertFalse(TicketRoutingService.automaticEvidence(new TicketRoutingService.Recommendation("B", List.of(close), "")));
+        assertFalse(TicketRoutingService.automaticEvidence(new TicketRoutingService.Recommendation(null, List.of(), "")));
+    }
+
+    @Test
+    void guidanceOnlyUsesExplicitConfiguredPhrases() {
+        assertEquals("路边冒水", TicketRoutingService.matchedGuidance("只处理公区\n关键词：主管道、路边冒水", "小区门口路边冒水"));
+        assertNull(TicketRoutingService.matchedGuidance("缩写说明：主管道", "主管道漏水"));
+        assertNull(TicketRoutingService.matchedGuidance("关键词:水", "水压偏低"));
+    }
+
+    @Test
+    void guidanceCanReorderCloseCandidatesWithoutQualifyingForAutomaticDispatch() {
+        var a = new TicketRoutingService.Department("A", "A", true, "", "", "", "101", true);
+        var b = new TicketRoutingService.Department("B", "B", true, "", "", "关键词：路边冒水", "102", true);
+        var search = new TicketSampleIndexService.Search("命中", List.of(
+            evidence("1", "101", "", 0.94), evidence("2", "102", "", 0.93)));
+        var result = TicketRoutingService.rankProduction(List.of(a, b), "漏水", "", search, false, "现场路边冒水");
+        assertEquals("B", result.code());
+        assertTrue(result.reason().contains("部门处理说明命中：路边冒水"));
+        assertFalse(TicketRoutingService.automaticEvidence(result));
+    }
     @Test
     void resultDistinguishesSearchFailureFromNoMatchAndMissingConfiguration() {
         assertEquals(TicketRoutingService.RoutingState.SEARCH_FAILED,
@@ -37,7 +105,10 @@ class TicketRoutingServiceTest {
     void dispatchCaptureUsesRealExternalDepartmentAndPreservesExistingReview() throws Exception {
         var jdbc = mock(JdbcTemplate.class);
         var forms = mock(DynamicFormSubmissionService.class);
-        var service = new TicketRoutingService(jdbc, forms, null, null, null, null);
+        var tickets = mock(TicketMapper.class);
+        var service = new TicketRoutingService(jdbc, forms, null, tickets, null, null, null);
+        assertThrows(ServiceException.class, () -> service.testSample(1L, "LOCAL"));
+        verifyNoInteractions(tickets, jdbc, forms);
         var ticket = new Ticket();
         ticket.setId(1L);
         ticket.setTenantId("000000");
@@ -66,8 +137,23 @@ class TicketRoutingServiceTest {
         verify(jdbc).update(argThat(sql -> sql.contains("ON DUPLICATE KEY UPDATE id = cc_ticket_sample.id")
                 && !sql.contains("classification_approved") && !sql.contains("department_approved")),
             eq("000000"), eq("TICKET:1"), eq(2L), eq("category"), eq("topic"), eq("repair"), eq("pipelineFault"),
-            eq("管网管理部"), eq("东区"), org.mockito.ArgumentMatchers.<String>argThat(text -> text.contains("路边漏水") && !text.contains("123456")),
+            eq("管网管理部"), eq("城东区"), org.mockito.ArgumentMatchers.<String>argThat(text -> text.contains("路边漏水") && !text.contains("123456")),
             eq("repair"), eq("pipelineFault"), eq(42L));
+
+        var enabled = TicketRoutingService.class.getDeclaredField("sampleTestEnabled");
+        enabled.setAccessible(true);
+        enabled.setBoolean(service, true);
+        when(tickets.selectDataScopeById(1L)).thenReturn(ticket);
+        when(jdbc.queryForList(contains("p.enabled = 1"), eq(Long.class), eq("000000"), eq(1L))).thenReturn(List.of(1L));
+        when(jdbc.query(contains("LEFT JOIN sys_dept"), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), eq("000000")))
+            .thenReturn(List.of(new TicketRoutingService.Department("LOCAL", "本地部门", true, "", "", "", "43", true)));
+        try (var tenant = mockStatic(TenantHelper.class)) {
+            tenant.when(TenantHelper::getTenantId).thenReturn("000000");
+            assertEquals("TEST_TICKET:1", service.testSample(1L, "LOCAL"));
+        }
+        verify(jdbc).update(contains("INSERT INTO cc_ticket_sample"),
+            eq("000000"), eq("TEST_TICKET:1"), eq(2L), eq("category"), eq("topic"), eq("repair"), eq("pipelineFault"),
+            eq("本地部门"), eq("城东区"), anyString(), eq("repair"), eq("pipelineFault"), eq(43L));
     }
     @Test
     void samplePreviewMasksPersonalDataAndRejectsChangedVersionOrDepartment() {

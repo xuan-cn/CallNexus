@@ -12,11 +12,16 @@ import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.water.service.WaterDistrictCatalog;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.util.Arrays;
 import java.util.Comparator;
@@ -35,6 +40,9 @@ public class TicketRoutingService {
     private final TicketMapper tickets;
     private final TicketApplicationService ticketService;
     private final TicketSampleIndexService sampleIndex;
+    private final ApplicationEventPublisher events;
+    @Value("${callnexus.ticket.sample.test.enabled:false}")
+    private boolean sampleTestEnabled;
 
     public List<Department> departments() {
         return departments(tenant());
@@ -134,10 +142,10 @@ public class TicketRoutingService {
 
     public List<Policy> policies() {
         return jdbc.query("""
-            SELECT template_id, enabled, topic_field, region_field, category_field, category_values_json
+            SELECT template_id, enabled, topic_field, region_field, category_field, category_values_json, auto_dispatch_enabled
             FROM cc_ticket_routing_policy WHERE tenant_id = ? ORDER BY template_id
             """, (rs, row) -> new Policy(rs.getString(1), rs.getBoolean(2), rs.getString(3), rs.getString(4),
-                rs.getString(5), JsonUtils.parseArray(rs.getString(6), String.class)), tenant());
+                rs.getString(5), JsonUtils.parseArray(rs.getString(6), String.class), rs.getBoolean(7)), tenant());
     }
 
     public void savePolicy(Long id, Policy request) {
@@ -163,29 +171,41 @@ public class TicketRoutingService {
         } else if (!values.isEmpty()) {
             throw new ServiceException("请先选择工单类别字段");
         }
+        boolean autoDispatch = request.enabled() && Boolean.TRUE.equals(request.autoDispatchEnabled());
+        if (autoDispatch && category.isEmpty()) throw new ServiceException("自动派单须明确选择允许推荐的工单类别");
         jdbc.update("""
             INSERT INTO cc_ticket_routing_policy
-                (tenant_id, template_id, enabled, topic_field, region_field, category_field, category_values_json, enabled_since)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(3))
+                (tenant_id, template_id, enabled, topic_field, region_field, category_field, category_values_json, enabled_since,
+                 auto_dispatch_enabled, auto_dispatch_since)
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(3), ?, IF(?, CURRENT_TIMESTAMP(3), NULL))
             ON DUPLICATE KEY UPDATE enabled_since = IF(enabled = 0 AND VALUES(enabled) = 1, CURRENT_TIMESTAMP(3), enabled_since),
+                auto_dispatch_since = IF(VALUES(auto_dispatch_enabled) = 0, NULL,
+                    IF(auto_dispatch_enabled = 0, VALUES(auto_dispatch_since), auto_dispatch_since)),
+                auto_dispatch_enabled = VALUES(auto_dispatch_enabled),
                 enabled = VALUES(enabled), topic_field = VALUES(topic_field), region_field = VALUES(region_field),
                 category_field = VALUES(category_field), category_values_json = VALUES(category_values_json)
-            """, tenant, id, request.enabled(), topic, region, category, JsonUtils.toJsonString(values));
+            """, tenant, id, request.enabled(), topic, region, category, JsonUtils.toJsonString(values), autoDispatch, autoDispatch);
     }
 
     public ResultView result(Long id) {
         var ticket = ticketService.get(id);
         String tenant = tenant();
         var rows = jdbc.query("""
-            SELECT recommended_code, candidates_json, reason, confirmed_code, confirmed_name
+            SELECT recommended_code, candidates_json, reason, confirmed_code, confirmed_name, auto_dispatch_state
             FROM cc_ticket_routing_result WHERE tenant_id = ? AND ticket_id = ?
-            """, (rs, row) -> new ResultView(rs.getString(1), JsonUtils.parseArray(rs.getString(2), Candidate.class),
-                rs.getString(3), rs.getString(4), rs.getString(5)), tenant, id);
+            """, (rs, row) -> {
+                var view = new ResultView(rs.getString(1), JsonUtils.parseArray(rs.getString(2), Candidate.class),
+                    rs.getString(3), rs.getString(4), rs.getString(5));
+                view.setAutoDispatchState(rs.getString(6));
+                return view;
+            }, tenant, id);
         boolean configured = configured(tenant, id);
         ResultView result = rows.isEmpty() ? new ResultView(null, List.of(), null, null, null) : rows.get(0);
-        result.setCanConfirm(configured && ticket.getTicketStatus() == TicketStatus.OPEN);
-        result.setCanRefresh(configured && ticket.getTicketStatus() == TicketStatus.OPEN
+        boolean autoPending = "SENDING".equals(result.autoDispatchState) || "VERIFY_REQUIRED".equals(result.autoDispatchState);
+        result.setCanConfirm(configured && ticket.getTicketStatus() == TicketStatus.OPEN && !autoPending);
+        result.setCanRefresh(configured && ticket.getTicketStatus() == TicketStatus.OPEN && !autoPending
             && formal(ticket.getTicketKind()) && blank(ticket.getExternalTicketNo()));
+        result.setCanTestSample(sampleTestEnabled && result.canRefresh);
         if (!configured || !formal(ticket.getTicketKind())) {
             result.state = RoutingState.NOT_ELIGIBLE;
             result.recommendedCode = null;
@@ -294,6 +314,10 @@ public class TicketRoutingService {
             SELECT ticket_status FROM cc_ticket WHERE tenant_id = ? AND id = ? AND deleted = 0 FOR UPDATE
             """, String.class, tenant, ticketId);
         if (!statuses.equals(List.of("OPEN"))) throw new ServiceException("当前工单已不处于待处理状态");
+        if (!jdbc.queryForList("""
+            SELECT ticket_id FROM cc_ticket_routing_result WHERE tenant_id = ? AND ticket_id = ?
+                AND auto_dispatch_state IN ('SENDING', 'VERIFY_REQUIRED') FOR UPDATE
+            """, Long.class, tenant, ticketId).isEmpty()) throw new ServiceException("自动派单结果未确认，请先核对第三方状态");
         jdbc.update("""
             INSERT INTO cc_ticket_routing_result
                 (tenant_id, ticket_id, candidates_json, reason, confirmed_code, confirmed_name, confirmed_by, confirmed_at)
@@ -309,6 +333,29 @@ public class TicketRoutingService {
               ON p.tenant_id = t.tenant_id AND p.template_id = t.template_id
             WHERE t.tenant_id = ? AND t.id = ? AND t.deleted = 0 AND p.enabled = 1 AND %s
             """.formatted(CATEGORY_ELIGIBLE), Long.class, tenant, ticketId).isEmpty();
+    }
+
+    public record AiDraftTicketCreated(Long ticketId) { }
+
+    @TransactionalEventListener
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public void recommendNewDraftTicket(AiDraftTicketCreated event) {
+        try {
+            var items = jdbc.query("""
+                SELECT t.tenant_id, t.id, p.topic_field, p.region_field, t.template_id, p.category_field,
+                    t.call_reason, t.caller_number, t.account_no
+                FROM cc_ticket t JOIN cc_ticket_routing_policy p
+                  ON p.tenant_id = t.tenant_id AND p.template_id = t.template_id
+                WHERE t.tenant_id = ? AND t.id = ? AND t.deleted = 0 AND t.ticket_status = 'OPEN'
+                    AND t.ticket_kind = 'formal' AND COALESCE(t.external_ticket_no, '') = ''
+                    AND p.enabled = 1 AND t.create_time >= p.enabled_since AND p.auto_dispatch_enabled = 0
+                    AND NOT EXISTS (SELECT 1 FROM cc_ticket_routing_result r WHERE r.tenant_id = t.tenant_id AND r.ticket_id = t.id)
+                    AND %s
+                """.formatted(CATEGORY_ELIGIBLE), (rs, row) -> pending(rs), tenant(), event.ticketId());
+            if (!items.isEmpty()) recommend(items.get(0), false, true);
+        } catch (RuntimeException exception) {
+            log.warn("草稿转工单即时推荐未完成，ticketId={}，error={}", event.ticketId(), exception.getClass().getSimpleName());
+        }
     }
 
     @Scheduled(fixedDelay = 10000, initialDelay = 15000)
@@ -353,8 +400,10 @@ public class TicketRoutingService {
             WHERE t.tenant_id = ? AND t.id = ? AND p.enabled = 1 AND t.deleted = 0 AND %s
             """.formatted(CATEGORY_ELIGIBLE), (rs, row) -> pending(rs), tenant(), ticketId);
         if (pending.isEmpty()) throw new ServiceException("该工单不在已启用的推荐范围内");
-        recommend(pending.get(0), true);
-        return result(ticketId);
+        SearchInputs inputs = recommend(pending.get(0), true, false);
+        ResultView view = result(ticketId);
+        view.setSearchInputs(inputs);
+        return view;
     }
 
     private static boolean formal(String kind) {
@@ -371,12 +420,19 @@ public class TicketRoutingService {
     }
 
     private void recommend(Pending item, boolean refresh) {
+        recommend(item, refresh, false);
+    }
+
+    private SearchInputs recommend(Pending item, boolean refresh, boolean immediate) {
         Map<String, Object> data = forms.getFormData(FormBusinessType.TICKET, item.ticketId());
         String topic = field(data, item.topicField());
-        String region = field(data, item.regionField());
+        String regionValue = field(data, item.regionField());
+        String region = routingRegion(item.tenant(), item.templateId(), item.regionField(), regionValue);
         String text = searchText(item, data);
-        Recommendation recommendation = analyzeSamples(departments(item.tenant()), item.templateId(), text,
-            field(data, item.categoryField()), topic, region, item.topicField()).recommendation();
+        String category = field(data, item.categoryField());
+        var analysis = analyzeSamples(departments(item.tenant()), item.templateId(), text, category, topic, region, item.topicField());
+        Recommendation recommendation = analysis.recommendation();
+        validateManualRefresh(refresh || immediate, recommendation);
         jdbc.update("""
             INSERT INTO cc_ticket_routing_result (tenant_id, ticket_id, recommended_code, candidates_json, reason)
             SELECT t.tenant_id, t.id, ?, ?, ?
@@ -386,14 +442,52 @@ public class TicketRoutingService {
                 AND p.topic_field = ? AND p.region_field = ? AND p.category_field = ?
                 AND (t.external_ticket_no IS NULL OR t.external_ticket_no = '')
                 AND (? OR t.create_time >= p.enabled_since)
+                AND (NOT ? OR p.auto_dispatch_enabled = 0)
                 AND %s
             ON DUPLICATE KEY UPDATE
                 recommended_code = IF(?, VALUES(recommended_code), cc_ticket_routing_result.recommended_code),
                 candidates_json = IF(?, VALUES(candidates_json), cc_ticket_routing_result.candidates_json),
                 reason = IF(?, VALUES(reason), cc_ticket_routing_result.reason)
             """.formatted(CATEGORY_ELIGIBLE), recommendation.code(), JsonUtils.toJsonString(recommendation.candidates()), recommendation.reason(),
-            item.tenant(), item.ticketId(), item.topicField(), item.regionField(), item.categoryField(), refresh, refresh, refresh, refresh);
+            item.tenant(), item.ticketId(), item.topicField(), item.regionField(), item.categoryField(), refresh, immediate, refresh, refresh, refresh);
+        if (!refresh && !immediate && !category.isBlank() && !topic.isBlank() && !analysis.broader()
+            && automaticRegionAllowed(item.regionField(), region) && automaticEvidence(recommendation)) {
+            events.publishEvent(new AutoDispatchRequested(item.tenant(), item.ticketId(), recommendation.code(),
+                JsonUtils.toJsonString(recommendation.candidates())));
+        }
+        return new SearchInputs(String.valueOf(item.templateId()), category, topic, region, regionValue);
     }
+
+    public record SearchInputs(String templateId, String category, String topic, String region, String regionValue) { }
+
+    private String routingRegion(String tenant, Long templateId, String field, String value) {
+        if (blank(field) || blank(value)) return WaterDistrictCatalog.exactRoutingRegion(value);
+        if (otherRegion(value)) return "其他";
+        var labels = jdbc.queryForList("""
+            SELECT DISTINCT o.option_label FROM cc_form_field f
+            JOIN cc_form_field_option o ON o.tenant_id = f.tenant_id AND o.field_id = f.id
+            WHERE f.tenant_id = ? AND f.template_id = ? AND f.field_code = ? AND f.enabled = 1 AND f.deleted = 0
+                AND o.enabled = 1 AND o.deleted = 0 AND o.option_value = ?
+            """, String.class, tenant, templateId, field, value);
+        return WaterDistrictCatalog.exactRoutingRegion(labels.size() == 1 ? labels.get(0) : value);
+    }
+
+    static void validateManualRefresh(boolean refresh, Recommendation recommendation) {
+        if (refresh && completedState(recommendation.code(), recommendation.reason()) == RoutingState.SEARCH_FAILED) {
+            throw new ServiceException("样本检索失败，本次未更新原推荐，请稍后重试");
+        }
+    }
+
+    static boolean automaticEvidence(Recommendation recommendation) {
+        if (recommendation.code() == null || recommendation.candidates().isEmpty()) return false;
+        var best = recommendation.candidates().get(0);
+        if (!recommendation.code().equals(best.code()) || best.sampleSimilarity() == null
+            || !Double.isFinite(best.sampleSimilarity()) || best.sampleSimilarity() < 0.90) return false;
+        return recommendation.candidates().stream().skip(1).allMatch(c -> c.sampleSimilarity() != null
+            && best.sampleSimilarity() - c.sampleSimilarity() >= 0.05 - 1e-9);
+    }
+
+    public record AutoDispatchRequested(String tenant, Long ticketId, String departmentCode, String candidatesJson) { }
 
     private String searchText(Pending item, Map<String, Object> data) {
         var keys = jdbc.queryForList("""
@@ -412,6 +506,36 @@ public class TicketRoutingService {
     public void captureDispatchedSample(Ticket ticket, String externalDepartmentCode, String departmentName) {
         if (ticket == null || ticket.getTemplateId() == null || ticket.getTicketStatus() != TicketStatus.OPEN
             || !formal(ticket.getTicketKind()) || blank(externalDepartmentCode) || !tenant().equals(ticket.getTenantId())) return;
+        var deptIds = jdbc.queryForList("""
+            SELECT DISTINCT d.dept_id FROM cc_ticket_routing_department r
+            JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = r.system_dept_id
+            WHERE r.tenant_id = ? AND r.external_department_code = ? AND d.del_flag = '0' AND d.status = '0'
+            LIMIT 2
+            """, Long.class, ticket.getTenantId(), externalDepartmentCode);
+        captureSample(ticket, "TICKET:" + ticket.getId(), blank(departmentName) ? externalDepartmentCode : departmentName,
+            deptIds.size() == 1 ? deptIds.get(0) : null);
+    }
+
+    public String testSample(Long ticketId, String rawCode) {
+        if (!sampleTestEnabled) throw new ServiceException("未启用测试样本回流");
+        String tenant = tenant();
+        var ticket = tickets.selectDataScopeById(ticketId);
+        if (ticket == null || !tenant.equals(ticket.getTenantId()) || ticket.getTicketStatus() != TicketStatus.OPEN
+            || !formal(ticket.getTicketKind()) || !blank(ticket.getExternalTicketNo()) || !configured(tenant, ticketId)) {
+            throw new ServiceException("仅符合转派策略的未推送待处理正式工单可测试");
+        }
+        String code = identifier(rawCode, "部门编码");
+        var department = departments(tenant).stream()
+            .filter(item -> item.available() && code.equals(item.code())).findFirst()
+            .orElseThrow(() -> new ServiceException("请选择已启用且关联了系统部门的转派部门"));
+        String sourceKey = "TEST_TICKET:" + ticketId;
+        if (!captureSample(ticket, sourceKey, department.name(), Long.valueOf(department.systemDeptId()))) {
+            throw new ServiceException("请先为模板配置类别和主题字段，并填写工单内容");
+        }
+        return sourceKey;
+    }
+
+    private boolean captureSample(Ticket ticket, String sourceKey, String departmentName, Long departmentId) {
         var rows = jdbc.query("""
             SELECT t.tenant_id, t.id, p.topic_field, p.region_field, t.template_id, p.category_field,
                 t.call_reason, t.caller_number, t.account_no
@@ -420,19 +544,13 @@ public class TicketRoutingService {
             WHERE t.tenant_id = ? AND t.id = ? AND t.deleted = 0 AND p.enabled = 1
                 AND p.category_field <> '' AND p.topic_field <> ''
             """, (rs, row) -> pending(rs), ticket.getTenantId(), ticket.getId());
-        if (rows.isEmpty()) return;
+        if (rows.isEmpty()) return false;
         Pending item = rows.get(0);
         Map<String, Object> data = forms.getFormData(FormBusinessType.TICKET, item.ticketId());
         String content = searchText(item, data);
-        if (content.isBlank()) return;
+        if (content.isBlank()) return false;
         String category = bounded(field(data, item.categoryField()), 64);
         String topic = bounded(field(data, item.topicField()), 64);
-        var deptIds = jdbc.queryForList("""
-            SELECT DISTINCT d.dept_id FROM cc_ticket_routing_department r
-            JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = r.system_dept_id
-            WHERE r.tenant_id = ? AND r.external_department_code = ? AND d.del_flag = '0' AND d.status = '0'
-            LIMIT 2
-            """, Long.class, item.tenant(), externalDepartmentCode);
         // Dispatch identifies the department, but does not review labels or approve text for embedding.
         jdbc.update("""
             INSERT INTO cc_ticket_sample (tenant_id, source_key, template_id, category_field, topic_field,
@@ -440,10 +558,12 @@ public class TicketRoutingService {
                 category_value, topic_value, department_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE id = cc_ticket_sample.id
-            """, item.tenant(), "TICKET:" + item.ticketId(), item.templateId(), item.categoryField(), item.topicField(),
-            category, topic, bounded(blank(departmentName) ? externalDepartmentCode : departmentName, 128),
-            bounded(field(data, item.regionField()), 128), content, category.isBlank() ? null : category,
-            topic.isBlank() ? null : topic, deptIds.size() == 1 ? deptIds.get(0) : null);
+            """, item.tenant(), sourceKey, item.templateId(), item.categoryField(), item.topicField(),
+            category, topic, bounded(departmentName, 128),
+            bounded(routingRegion(item.tenant(), item.templateId(), item.regionField(), field(data, item.regionField())), 128),
+            content, category.isBlank() ? null : category,
+            topic.isBlank() ? null : topic, departmentId);
+        return true;
     }
 
     static String productionSearchText(String content, String callerNumber, String accountNo) {
@@ -455,11 +575,11 @@ public class TicketRoutingService {
 
     static Recommendation rankProduction(List<Department> departments, String topic, String region,
                                          TicketSampleIndexService.Search search) {
-        return rankProduction(departments, topic, region, search, topic.isBlank());
+        return rankProduction(departments, topic, region, search, topic.isBlank(), "");
     }
 
-    private static Recommendation rankProduction(List<Department> departments, String topic, String region,
-                                                 TicketSampleIndexService.Search search, boolean allowRelatedTopics) {
+    static Recommendation rankProduction(List<Department> departments, String topic, String region,
+                                                 TicketSampleIndexService.Search search, boolean allowRelatedTopics, String text) {
         var bestByDepartment = new HashMap<String, TicketSampleIndexService.Evidence>();
         for (var sample : search.evidence()) {
             if (sample.departmentId() == null || !Double.isFinite(sample.similarity()) || sample.similarity() <= 0
@@ -467,26 +587,35 @@ public class TicketRoutingService {
             bestByDepartment.merge(sample.departmentId(), sample, (a, b) -> a.similarity() >= b.similarity() ? a : b);
         }
         var bestByCode = new HashMap<String, Candidate>();
+        var guidanceMatches = new HashSet<String>();
         for (var department : departments) {
             if (!department.available() || !compatibleRegion(region, department.region())) continue;
             var sample = bestByDepartment.get(department.systemDeptId());
             if (sample == null) continue;
             boolean topicMatch = Arrays.stream(department.topics().split("\\R")).map(String::trim).anyMatch(topic::equals);
-            boolean regionMatch = !region.isBlank() && region.equals(department.region());
+            boolean regionMatch = sameRegion(region, department.region());
+            String guidance = matchedGuidance(department.guidance(), text);
+            if (guidance != null) guidanceMatches.add(department.code());
             int score = (int) Math.round(Math.min(sample.similarity(), 1.0) * 90) + (regionMatch ? 6 : 0) + (topicMatch ? 4 : 0);
             String reason = "已审核样本命中" + (regionMatch ? "；片区规则匹配" : "") + (topicMatch ? "；子主题规则匹配" : "")
+                + (otherRegion(region) ? "；工单片区待核实，未按片区筛选，仅供人工参考" : "")
                 + (topic.isBlank() ? "；未填写子主题，按工单内容匹配" : !topic.equals(sample.topic()) ? "；按内容跨子主题匹配" : "")
-                + (sample.similarity() < 0.75 ? "；样本相似度偏低，建议人工核对" : "");
+                + (sample.similarity() < 0.75 ? "；样本相似度偏低，建议人工核对" : "")
+                + (guidance == null ? "" : "；部门处理说明命中：" + guidance);
             var candidate = new Candidate(department.code(), department.name(), score, reason,
                 sample.similarity(), sample.sourceKey(), sample.sampleVersion());
             bestByCode.merge(department.systemDeptId(), candidate,
                 (a, b) -> a.score() > b.score() || a.score() == b.score() && a.code().compareTo(b.code()) < 0 ? a : b);
         }
-        var candidates = bestByCode.values().stream().sorted(Comparator.comparingDouble(Candidate::sampleSimilarity).reversed()
+        var candidates = bestByCode.values().stream().sorted(Comparator
+            .comparingDouble((Candidate c) -> c.sampleSimilarity() + (guidanceMatches.contains(c.code()) ? 0.02 : 0)).reversed()
+            .thenComparing(Comparator.comparingDouble(Candidate::sampleSimilarity).reversed())
             .thenComparing(Comparator.comparingInt(Candidate::score).reversed())
             .thenComparing(Candidate::code)).limit(5).toList();
         if (candidates.isEmpty()) {
-            String reason = search.evidence().isEmpty() ? search.message() : "未找到满足相似度及片区条件的部门样本";
+            String reason = search.evidence().isEmpty() ? search.message() : otherRegion(region)
+                ? "未找到已确认且关联有效转派部门的样本"
+                : "未找到满足相似度及片区条件的部门样本";
             var idsByCode = new HashMap<String, String>();
             departments.forEach(department -> idsByCode.put(department.code(), department.systemDeptId()));
             var seen = new HashSet<String>();
@@ -498,27 +627,49 @@ public class TicketRoutingService {
         return new Recommendation(first.code(), candidates, first.reason());
     }
 
+    static String matchedGuidance(String guidance, String text) {
+        if (blank(guidance) || blank(text)) return null;
+        return guidance.lines().map(String::strip)
+            .filter(line -> line.startsWith("关键词：") || line.startsWith("关键词:"))
+            .flatMap(line -> Arrays.stream(line.substring(4).split("[,，、]")))
+            .map(String::strip).filter(term -> term.length() >= 2 && term.length() <= 24 && text.contains(term))
+            .findFirst().orElse(null);
+    }
+
     private static boolean compatibleRegion(String ticketRegion, String candidateRegion) {
-        return ticketRegion.isBlank() || candidateRegion == null || candidateRegion.isBlank() || ticketRegion.equals(candidateRegion);
+        return blank(ticketRegion) || otherRegion(ticketRegion) || blank(candidateRegion) || sameRegion(ticketRegion, candidateRegion);
+    }
+
+    static boolean automaticRegionAllowed(String regionField, String region) {
+        return blank(regionField) || !blank(region) && !otherRegion(region);
+    }
+
+    private static boolean otherRegion(String region) {
+        return !blank(region) && ("other".equalsIgnoreCase(region.strip()) || "其他".equals(region.strip()));
+    }
+
+    private static boolean sameRegion(String left, String right) {
+        return !blank(left) && !blank(right) && !otherRegion(left) && !otherRegion(right)
+            && WaterDistrictCatalog.exactRoutingRegion(left).equals(WaterDistrictCatalog.exactRoutingRegion(right));
     }
 
     private SampleRanking analyzeSamples(List<Department> departments, Long templateId, String text, String category,
                                          String topic, String region, String topicField) {
         var search = text.isBlank() ? new TicketSampleIndexService.Search("缺少工单内容", List.of())
             : sampleIndex.find(templateId, text, category, topic, topicField);
-        var recommendation = rankProduction(departments, topic, region, search);
+        var recommendation = rankProduction(departments, topic, region, search, topic.isBlank(), text);
         if (recommendation.code() == null && !topic.isBlank() && !category.isBlank()
             && (!search.evidence().isEmpty() || search.message().startsWith("未命中"))) {
             var broader = sampleIndex.find(templateId, text, category, "", topicField);
-            var fallback = rankProduction(departments, topic, region, broader, true);
+            var fallback = rankProduction(departments, topic, region, broader, true, text);
             if (fallback.code() != null || completedState(null, fallback.reason()) == RoutingState.SEARCH_FAILED) {
-                return new SampleRanking(fallback, broader);
+                return new SampleRanking(fallback, broader, true);
             }
         }
-        return new SampleRanking(recommendation, search);
+        return new SampleRanking(recommendation, search, false);
     }
 
-    private record SampleRanking(Recommendation recommendation, TicketSampleIndexService.Search search) { }
+    private record SampleRanking(Recommendation recommendation, TicketSampleIndexService.Search search, boolean broader) { }
 
     static Recommendation rank(List<Department> departments, String topic, String region) {
         List<Candidate> candidates = ruleCandidates(departments, topic, region).stream().limit(5).toList();
@@ -533,7 +684,7 @@ public class TicketRoutingService {
     private static List<Candidate> ruleCandidates(List<Department> departments, String topic, String region) {
         return departments.stream().filter(Department::available)
             .filter(department -> !topic.isBlank() && Arrays.stream(department.topics().split("\\R")).map(String::trim).anyMatch(topic::equals))
-            .filter(department -> department.region().isBlank() || department.region().equals(region))
+            .filter(department -> blank(department.region()) || sameRegion(region, department.region()))
             .map(department -> department.region().isBlank()
                 ? new Candidate(department.code(), department.name(), 80, "匹配已配置的子主题")
                 : new Candidate(department.code(), department.name(), 100, "匹配已配置的子主题及片区"))
@@ -547,12 +698,13 @@ public class TicketRoutingService {
             || !Boolean.TRUE.equals(template.getEnabled())) throw new ServiceException("请选择已启用的工单模板");
         String topic = bounded(request.topic(), 64);
         String category = bounded(request.category(), 64);
-        String region = bounded(request.region(), 128);
-        String text = bounded(request.text(), 1500);
+        String regionInput = bounded(request.region(), 128);
+        String text = productionSearchText(bounded(request.text(), 1500), null, null);
         if (topic.isBlank() || text.isBlank()) throw new ServiceException("请选择子主题并填写脱敏工单内容");
         if (!request.dataReviewed()) throw new ServiceException("请先确认试算内容已脱敏");
         Policy policy = policies().stream().filter(item -> item.templateId().equals(request.templateId().toString())).findFirst()
             .orElseThrow(() -> new ServiceException("请先保存该模板的推荐范围"));
+        String region = routingRegion(tenant(), request.templateId(), policy.regionField(), regionInput);
         if (policy.categoryValues() != null && !policy.categoryValues().isEmpty() && !policy.categoryValues().contains(category)) {
             throw new ServiceException("请选择该模板允许推荐部门的工单类别");
         }
@@ -561,7 +713,7 @@ public class TicketRoutingService {
         var analysis = analyzeSamples(departmentRows, request.templateId(), text, category, topic, region, policy.topicField());
         var search = analysis.search();
         var matches = search.evidence().stream()
-            .filter(row -> region.isBlank() || row.region().isBlank() || region.equals(row.region()))
+            .filter(row -> compatibleRegion(region, row.region()))
             .sorted(Comparator.comparingDouble(TicketSampleIndexService.Evidence::similarity).reversed()).toList();
         return new TrialResult(baseline, analysis.recommendation(),
             search.message(), matches.stream().limit(5).toList());
@@ -600,7 +752,7 @@ public class TicketRoutingService {
     public record SystemDepartment(String id, String parentId, String name) { }
     private record DepartmentBinding(Long id, String name) { }
     public record Policy(String templateId, boolean enabled, String topicField, String regionField,
-                         String categoryField, List<String> categoryValues) { }
+                         String categoryField, List<String> categoryValues, Boolean autoDispatchEnabled) { }
     public record Candidate(String code, String name, int score, String reason, Double sampleSimilarity, String sampleSourceKey,
                             Integer sampleVersion) {
         public Candidate(String code, String name, int score, String reason) {
@@ -629,12 +781,15 @@ public class TicketRoutingService {
         private final String confirmedName;
         private boolean canConfirm;
         private boolean canRefresh;
+        private boolean canTestSample;
+        private String autoDispatchState;
         private RoutingState state;
         private List<DepartmentChoice> departments;
         private Map<String, SamplePreview> samplePreviews;
+        private SearchInputs searchInputs;
 
         public ResultView(String recommendedCode, List<Candidate> candidates, String reason, String confirmedCode, String confirmedName) {
-            this(recommendedCode, candidates, reason, confirmedCode, confirmedName, false, false, null, List.of(), Map.of());
+            this(recommendedCode, candidates, reason, confirmedCode, confirmedName, false, false, false, null, null, List.of(), Map.of(), null);
         }
     }
 }

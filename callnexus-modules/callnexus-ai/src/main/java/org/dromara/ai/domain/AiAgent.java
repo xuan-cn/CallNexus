@@ -26,6 +26,9 @@ public class AiAgent extends TenantEntity {
     private String guidedHandoffGuidance;
     private String guidedBusinessPrompt;
     private String guidedConfirmationPhrases;
+    private String guidedTicketCreationMode;
+    private Boolean guidedConsultationAutoCreate;
+    private Long guidedConsultationTemplateId;
     private Boolean bargeInEnabled;
     private Boolean openingBargeInEnabled;
     private String bargeInMode;

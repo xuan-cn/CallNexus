@@ -12,10 +12,16 @@ public record IvrNodeContext(
     Long freeSwitchNodeId,
     String sipDomain,
     String callerNumber,
+    String originalInboundCallerNumber,
     IvrGraphDefinition graph,
     IvrNodeDefinition node,
     StringBuilder xml,
     IvrDialplanRenderSupport renderSupport,
     IvrMediaPathResolver mediaPathResolver
 ) {
+    public IvrNodeContext(String tenantId, IvrFlow flow, Long freeSwitchNodeId, String sipDomain, String callerNumber,
+                          IvrGraphDefinition graph, IvrNodeDefinition node, StringBuilder xml,
+                          IvrDialplanRenderSupport renderSupport, IvrMediaPathResolver mediaPathResolver) {
+        this(tenantId, flow, freeSwitchNodeId, sipDomain, callerNumber, callerNumber, graph, node, xml, renderSupport, mediaPathResolver);
+    }
 }

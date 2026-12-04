@@ -87,7 +87,7 @@ public interface SystemConstants {
      */
     String[] EXCLUDE_PROPERTIES = {
         "password", "oldPassword", "newPassword", "confirmPassword",
-        "authToken", "apiKey", "accessKeyId", "accessKeySecret", "secretKey", "clientSecret",
+        "authToken", "apiKey", "accessKeyId", "accessKeySecret", "secretKey", "clientSecret", "inboundHandoffNumbers", "callerNumbers",
         "credentialJson", "credentials", "token", "authorization"
     };
 

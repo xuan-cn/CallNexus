@@ -1,6 +1,7 @@
 package org.dromara.ai.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dromara.ai.domain.AiTicketDraft;
@@ -9,6 +10,7 @@ import org.dromara.ai.domain.AiTicketPolicy;
 import org.dromara.ai.mapper.AiTicketDraftAuditMapper;
 import org.dromara.ai.mapper.AiTicketDraftMapper;
 import org.dromara.ai.service.AiTicketConversionService;
+import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.springframework.beans.factory.ObjectProvider;
@@ -63,10 +65,61 @@ public class AiTicketAutoCreationService {
             return;
         }
 
+        complete(conversion, policy, draft, "AUTO", normalizeAfterCreateAction(policy.getAfterCreateAction()), null);
+    }
+
+    public static final String CONSULTATION_RETAIN = "GUIDED_CONSULTATION_RETAIN";
+
+    @Transactional(rollbackFor = Exception.class)
+    public Long attemptConsultation(AiTicketPolicy policy, Long draftId) {
+        return attemptGuided(policy, draftId, "AUTO_SIMPLE", CONSULTATION_RETAIN);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Long attemptGuided(AiTicketPolicy policy, Long draftId, String mode) {
+        return attemptGuided(policy, draftId, mode, "GUIDED_CONFIRMED_RETAIN");
+    }
+
+    private Long attemptGuided(AiTicketPolicy policy, Long draftId, String mode, String auditAction) {
+        if (!"AUTO_SIMPLE".equals(mode) && !"AUTO_FORMAL_SIMPLE".equals(mode)) return null;
+        var draft = draftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
+            .eq(AiTicketDraft::getId, draftId).last("FOR UPDATE"));
+        if (draft == null || !Long.valueOf(GuidedIntake.DRAFT_POLICY_ID).equals(draft.getPolicyId())
+            || !"PENDING_REVIEW".equals(draft.getStatus())
+            || !policy.getAiAgentId().equals(draft.getAiAgentId())
+            || !policy.getTicketTemplateId().equals(draft.getTicketTemplateId())) return null;
+        if (!auditMapper.exists(new LambdaQueryWrapper<AiTicketDraftAudit>()
+            .eq(AiTicketDraftAudit::getDraftId, draftId).eq(AiTicketDraftAudit::getActionType, auditAction))) return null;
+        var kind = draft.getTicketKind();
+        if ("formal".equals(kind) && "AUTO_SIMPLE".equals(mode)) return null;
+        var reasons = new ArrayList<String>();
+        if (!allowsGuidedKind(mode, kind)) reasons.add("未确认是正式工单还是简易工单");
+        if (!list(draft.getMissingFieldsJson()).isEmpty()) reasons.add("必填字段尚未齐全");
+        if (draft.getCustomerId() == null && !validCallerNumber(draft.getCallerNumber())) reasons.add("缺少有效客户号码");
+        var conversion = conversionServices.getIfAvailable();
+        if (conversion == null) reasons.add("工单转换服务不可用");
+        if (reasons.isEmpty() && !CONSULTATION_RETAIN.equals(auditAction)) {
+            Long duplicate = conversion.findDuplicateTicket(draft.getCustomerId(), draft.getCallerNumber(),
+                draft.getTicketTemplateId(), policy.getDuplicateWindowHours());
+            if (duplicate != null) reasons.add(duplicateReason("MERGE_PENDING", duplicate));
+        }
+        if (!reasons.isEmpty()) {
+            downgrade(draft, reasons);
+            return null;
+        }
+        return complete(conversion, policy, draft, "GUIDED_AUTO", "CREATE_ONLY", kind);
+    }
+
+    static boolean allowsGuidedKind(String mode, String kind) {
+        return "AUTO_SIMPLE".equals(mode) && "simple".equals(kind)
+            || "AUTO_FORMAL_SIMPLE".equals(mode) && ("formal".equals(kind) || "simple".equals(kind));
+    }
+
+    private Long complete(AiTicketConversionService conversion, AiTicketPolicy policy, AiTicketDraft draft,
+                          String mode, String action, String kind) {
         Long ticketId = conversion.convert(new AiTicketConversionService.Command(draft.getId(), draft.getCustomerId(),
             draft.getCallerNumber(), draft.getSourceCallId(), draft.getTicketTemplateId(), draft.getAiAgentId(),
-            map(draft.getFormDataJson()), "AUTO", policy.getCustomerTemplateId(), policy.getDefaultSkillGroupId(),
-            normalizeAfterCreateAction(policy.getAfterCreateAction())));
+            map(draft.getFormDataJson()), mode, policy.getCustomerTemplateId(), policy.getDefaultSkillGroupId(), action, kind));
         int updated = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getId, draft.getId())
             .in(AiTicketDraft::getStatus, List.of("PENDING_REVIEW", "LOW_CONFIDENCE"))
@@ -77,9 +130,10 @@ public class AiTicketAutoCreationService {
             .setSql("version = version + 1"));
         if (updated != 1) throw new ServiceException("AI 工单草稿状态已变化，自动建单已取消");
         audit(draft.getId(), "AUTO_CREATE", draft, draftMapper.selectById(draft.getId()),
-            "满足自动建单安全闸门，正式工单ID=" + ticketId);
+            "自动创建本地工单，工单ID=" + ticketId);
         log.info("AI 工单自动创建成功，draftId={}，ticketId={}，callId={}，afterCreateAction={}",
-            draft.getId(), ticketId, draft.getSourceCallId(), normalizeAfterCreateAction(policy.getAfterCreateAction()));
+            draft.getId(), ticketId, draft.getSourceCallId(), action);
+        return ticketId;
     }
 
     private void downgrade(AiTicketDraft draft, List<String> reasons) {

@@ -2,6 +2,7 @@ package org.dromara.customer.ticket.controller;
 
 import cn.dev33.satoken.annotation.SaCheckLogin;
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
 import org.dromara.customer.ticket.service.TicketRoutingService;
@@ -85,6 +86,12 @@ public class TicketRoutingController {
     @SaCheckPermission("callcenter:ticket:create")
     public R<TicketRoutingService.ResultView> refresh(@PathVariable Long id) {
         return R.ok(service.refresh(id));
+    }
+
+    @PostMapping("/tickets/{id}/sample-test")
+    @SaCheckPermission(value = {"callcenter:ticket:create", "callcenter:ticket-sample:manage"}, mode = SaMode.AND)
+    public R<String> testSample(@PathVariable Long id, @RequestBody Confirmation request) {
+        return R.ok("测试样本已处理", service.testSample(id, request.departmentCode()));
     }
 
     @PutMapping("/tickets/{id}/confirmation")

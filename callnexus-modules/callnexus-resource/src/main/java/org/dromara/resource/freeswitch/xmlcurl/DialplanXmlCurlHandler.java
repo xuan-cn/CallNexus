@@ -114,7 +114,7 @@ public class DialplanXmlCurlHandler implements FreeSwitchXmlCurlHandler {
                 return FreeSwitchXmlRenderer.notFound();
             }
             return ivrDialplanQueryService.renderPublishedFlow(request.tenantId(), queueTransferIvrFlowId, nodeId(request),
-                destinationNumber, context, domain, callerNumber(request));
+                destinationNumber, context, domain, callerNumber(request), originalInboundCallerNumber(request));
         }
         Long queueTransferVoiceMailBoxId = queueTransferId(destinationNumber, "callnexus_queue_voicemail_");
         if (queueTransferVoiceMailBoxId != null) {
@@ -141,7 +141,7 @@ public class DialplanXmlCurlHandler implements FreeSwitchXmlCurlHandler {
                 return FreeSwitchXmlRenderer.notFound();
             }
             return ivrDialplanQueryService.renderPublishedFlow(request.tenantId(), internalIvrFlowId, null,
-                destinationNumber, context, domain, callerNumber(request));
+                destinationNumber, context, domain, callerNumber(request), originalInboundCallerNumber(request));
         }
         Long directAiAgentId = directAiAgentId(destinationNumber);
         if (directAiAgentId != null) {
@@ -296,6 +296,13 @@ public class DialplanXmlCurlHandler implements FreeSwitchXmlCurlHandler {
             "variable_effective_caller_id_number", "effective_caller_id_number",
             "Hunt-Orig-Caller-ID-Number", "Caller-Orig-Caller-ID-Number");
         return value == null || value.isBlank() ? callerNumber(request) : value;
+    }
+
+    private String originalInboundCallerNumber(FreeSwitchXmlCurlRequest request) {
+        String direction = firstValue(request, "variable_callnexus_direction", "callnexus_direction", "Call-Direction");
+        String autoOutbound = firstValue(request, "variable_callnexus_auto_outbound", "callnexus_auto_outbound");
+        if ("outbound".equalsIgnoreCase(direction) || "true".equalsIgnoreCase(autoOutbound)) return null;
+        return originalCallerNumber(request);
     }
 
     private Long nodeId(FreeSwitchXmlCurlRequest request) {
