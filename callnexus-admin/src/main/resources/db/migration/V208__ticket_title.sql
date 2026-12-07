@@ -1,4 +1,6 @@
 -- Add AI draft titles to the ticket list and detail views. Safe to run again.
+-- 工单标题：承接 AI 草稿「草稿标题」，列表/详情展示
+-- 可重复执行
 
 SET @sql = IF(
     EXISTS (
