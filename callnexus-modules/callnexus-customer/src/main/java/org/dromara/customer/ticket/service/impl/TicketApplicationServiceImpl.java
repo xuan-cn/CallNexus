@@ -85,6 +85,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         LambdaQueryWrapper<Ticket> wrapper = new LambdaQueryWrapper<Ticket>()
             .like(safeQuery.getTicketNo() != null && !safeQuery.getTicketNo().isBlank(), Ticket::getTicketNo, safeQuery.getTicketNo())
             .like(safeQuery.getCallerNumber() != null && !safeQuery.getCallerNumber().isBlank(), Ticket::getCallerNumber, safeQuery.getCallerNumber())
+            .eq(safeQuery.getSourceCallId() != null && !safeQuery.getSourceCallId().isBlank(), Ticket::getSourceCallId, safeQuery.getSourceCallId())
             .eq(safeQuery.getTicketStatus() != null, Ticket::getTicketStatus, safeQuery.getTicketStatus())
             .eq(safeQuery.getDeadlineStatus() != null, Ticket::getDeadlineStatus, safeQuery.getDeadlineStatus())
             .eq(safeQuery.getUrgencyCode() != null && !safeQuery.getUrgencyCode().isBlank(), Ticket::getUrgencyCode, safeQuery.getUrgencyCode())

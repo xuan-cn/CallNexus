@@ -13,6 +13,8 @@ public class TicketPageQuery {
     private Integer pageSize = 10;
     private String ticketNo;
     private String callerNumber;
+    /** 来源业务通话号；一通通话可对应多张工单 */
+    private String sourceCallId;
     private TicketStatus ticketStatus;
     private TicketDeadlineStatus deadlineStatus;
     private String urgencyCode;
