@@ -44,6 +44,26 @@ class AiWorkflowApplicationServiceTest {
         mock(org.dromara.license.LicenseResourceQuota.class));
 
     @Test
+    void subflowReturnRequiresSubflowSceneAndDeclaredMissingField() {
+        var workflow = new AiWorkflow();
+        var draft = new AiWorkflowVersion();
+        draft.setDefinitionJson("""
+            {"schemaVersion":"1.0","variables":[{"key":"workflow.custom_field","type":"STRING"}],
+             "nodes":[{"id":"start","type":"START","config":{}},
+             {"id":"return","type":"SUBFLOW_RETURN","config":{"returnStatus":"NEEDS_INPUT","missingField":"workflow.custom_field"}}],
+             "edges":[{"source":"start","target":"return"}]}
+            """);
+        when(workflowMapper.selectById(1L)).thenReturn(workflow);
+        when(versionMapper.selectOne(any())).thenReturn(draft);
+        workflow.setSceneType("BUSINESS_SUBFLOW");
+        assertThat(service.validateDraft(1L).isValid()).isTrue();
+        draft.setDefinitionJson(draft.getDefinitionJson().replace("\"missingField\":\"workflow.custom_field\"", "\"missingField\":\"unknown\""));
+        assertThat(service.validateDraft(1L).isValid()).isFalse();
+        workflow.setSceneType("VOICE_INBOUND");
+        assertThat(service.validateDraft(1L).isValid()).isFalse();
+    }
+
+    @Test
     void rejectsRestoringOverAChangedDraft() {
         when(workflowMapper.selectOne(any())).thenReturn(new AiWorkflow());
         AiWorkflowVersion draft = new AiWorkflowVersion();

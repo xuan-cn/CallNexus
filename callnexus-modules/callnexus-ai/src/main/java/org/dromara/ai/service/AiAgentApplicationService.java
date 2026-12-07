@@ -1,6 +1,7 @@
 package org.dromara.ai.service;
 
 import org.dromara.ai.domain.request.AiAgentRequest;
+import org.dromara.ai.domain.request.AiBusinessSubflowPreviewRequest.HistoryTurn;
 import org.dromara.ai.domain.request.AiChatRequest;
 import org.dromara.ai.domain.response.*;
 import org.dromara.ai.service.model.GuidedIntake;
@@ -9,6 +10,8 @@ import java.util.List;
 import java.util.function.BiConsumer;
 
 public interface AiAgentApplicationService {
+    enum PreviewMode { CHAT, GREETING, CHANGED_INTENT }
+
     List<AiAgentResponse> agents();
     AiAgentResponse agent(Long id);
     Long createAgent(AiAgentRequest request);
@@ -26,6 +29,7 @@ public interface AiAgentApplicationService {
     AiChatTurnResult chatOnce(Long agentId, Long conversationId, String message);
     AiChatTurnResult chatOnceKnowledgeOnly(Long agentId, Long conversationId, String message);
     AiChatTurnResult chatOnceModel(Long agentId, Long conversationId, String message);
+    AiChatTurnResult previewMainDialogue(Long agentId, String message, List<HistoryTurn> history, PreviewMode mode);
     GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                        boolean allowSemanticConfirmation);
     void recordGuidedReply(Long agentId, Long conversationId, String reply);

@@ -132,7 +132,27 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         response.setDispatchStatus(loadDispatchStatusMap(List.of(id)).get(id));
         response.setSuggestedDeptName(loadSuggestedDeptMap(List.of(id)).get(id));
         applyBusinessLabels(response, loadBusinessOptions(List.of(id)).getOrDefault(id, List.of()));
+        applyFieldMapping(response, ticket.getTemplateId());
         return response;
+    }
+
+    private void applyFieldMapping(TicketResponse response, Long templateId) {
+        if (response == null || templateId == null) return;
+        String tenant = org.dromara.common.tenant.helper.TenantHelper.getTenantId();
+        if (tenant == null || tenant.isBlank()) return;
+        TicketMapper.TicketBusinessFields mapping = ticketMapper.selectTicketBusinessFields(tenant, templateId);
+        if (mapping == null) return;
+        response.setFieldMapping(new TicketResponse.FieldMapping(
+            blankToNull(mapping.categoryField()),
+            blankToNull(mapping.topicField()),
+            blankToNull(mapping.regionField()),
+            blankToNull(mapping.reasonField()),
+            blankToNull(mapping.accountField()),
+            blankToNull(mapping.phoneField())));
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     private Map<Long, List<TicketMapper.TicketBusinessOption>> loadBusinessOptions(List<Long> readableTicketIds) {
@@ -176,6 +196,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setTicketNo(createTicketNo());
         ticket.setTicketStatus(TicketStatus.OPEN);
         ticket.setCustomerId(request.getCustomerId());
+        if (request.getTitle() != null && !request.getTitle().isBlank()) {
+            ticket.setTitle(request.getTitle().trim());
+        }
         ticket.setCallerNumber(request.getCallerNumber());
         ticket.setSourceCallId(request.getSourceCallId());
         ticket.setSourceType(request.getSourceType());
@@ -655,6 +678,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         TicketResponse response = new TicketResponse();
         response.setId(ticket.getId());
         response.setTicketNo(ticket.getTicketNo());
+        response.setTitle(ticket.getTitle());
         response.setTicketStatus(ticket.getTicketStatus());
         response.setUrgencyLevelId(ticket.getUrgencyLevelId());
         response.setUrgencyCode(ticket.getUrgencyCode());
@@ -822,33 +846,36 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .set(Customer::getAccountNo, normalized));
     }
 
+    /**
+     * 写入明确请求入参与稳定英文表单键；类别/主题/区域/描述/户号/电话等业务投影
+     * 一律交给 {@link #fillMappedBusinessFields}（routing_policy.fieldCode），禁止中文名猜测。
+     */
     private void applyWaterFields(Ticket ticket, CreateTicketRequest request) {
         Map<String, Object> formData = request.getFormData() == null ? Map.of() : request.getFormData();
-        ticket.setTicketKind(firstText(request.getTicketKind(), formText(formData, "ticketKind", "kind", "工单类型")));
-        ticket.setBizCategory(firstText(request.getBizCategory(), formText(formData, "bizCategory", "level1", "业务类别", "一级类型", "工单类别")));
-        ticket.setBizTopic(firstText(request.getBizTopic(), formText(formData, "bizTopic", "level2", "业务主题", "二级主题", "工单主题")));
-        ticket.setDistrict(firstText(request.getDistrict(), formText(formData, "district", "region", "片区", "所属区域")));
-        ticket.setAccountNo(firstText(request.getAccountNo(), formText(formData, "accountNo", "户号", "缴费档案号")));
-        ticket.setAssignDeptCode(firstText(request.getAssignDeptCode(), formText(formData, "assignDeptCode", "suggestedDeptCode", "转办部门编码")));
-        ticket.setAssignDeptName(firstText(request.getAssignDeptName(), formText(formData, "assignDeptName", "suggestedDeptName", "转办部门")));
-        // 来电号优先用请求入参；为空时从模板自定义字段回填，不覆盖已有值
-        if (ticket.getCallerNumber() == null || ticket.getCallerNumber().isBlank()) {
-            ticket.setCallerNumber(formText(formData, "callerNumber", "contactPhone", "phone", "联系电话"));
+        ticket.setTicketKind(firstText(request.getTicketKind(), formText(formData, "ticketKind", "kind")));
+        ticket.setBizCategory(firstText(request.getBizCategory(), formText(formData, "bizCategory", "level1")));
+        ticket.setBizTopic(firstText(request.getBizTopic(), formText(formData, "bizTopic", "level2")));
+        ticket.setDistrict(firstText(request.getDistrict(), formText(formData, "district", "region")));
+        ticket.setAccountNo(firstText(request.getAccountNo(), formText(formData, "accountNo")));
+        ticket.setAssignDeptCode(firstText(request.getAssignDeptCode(), formText(formData, "assignDeptCode", "suggestedDeptCode")));
+        ticket.setAssignDeptName(firstText(request.getAssignDeptName(), formText(formData, "assignDeptName", "suggestedDeptName")));
+        if (isBlank(ticket.getCallerNumber())) {
+            ticket.setCallerNumber(formText(formData, "callerNumber", "contactPhone", "phone"));
         }
         Boolean outageHit = request.getOutageHit();
         if (outageHit == null) {
-            Object raw = firstValue(formData, "outageHit", "hasOutage", "命中停水");
+            Object raw = firstValue(formData, "outageHit", "hasOutage");
             if (raw instanceof Boolean bool) {
                 outageHit = bool;
             } else if (raw != null) {
                 String text = String.valueOf(raw).trim();
-                outageHit = "1".equals(text) || "true".equalsIgnoreCase(text) || "是".equals(text);
+                outageHit = "1".equals(text) || "true".equalsIgnoreCase(text);
             }
         }
         ticket.setOutageHit(outageHit);
-        ticket.setCallSource(firstText(request.getCallSource(), formText(formData, "callSource", "来电来源", "sourceChannel", "工单来源")));
-        ticket.setSourceRefNo(firstText(request.getSourceRefNo(), formText(formData, "sourceRefNo", "来源单号", "12345单号")));
-        ticket.setCallReason(firstText(request.getCallReason(), formText(formData, "callReason", "来电原因", "issueDescription", "问题描述")));
+        ticket.setCallSource(firstText(request.getCallSource(), formText(formData, "callSource", "sourceChannel")));
+        ticket.setSourceRefNo(firstText(request.getSourceRefNo(), formText(formData, "sourceRefNo")));
+        ticket.setCallReason(firstText(request.getCallReason(), formText(formData, "callReason", "issueDescription")));
         if (ticket.getTicketKind() == null || ticket.getTicketKind().isBlank()) {
             ticket.setTicketKind("simple");
         }
@@ -867,15 +894,11 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             ticket.setAuditStatus("NONE");
             ticket.setReturnStatus("NONE");
         }
-        String visitMode = firstText(request.getVisitMode(), formText(formData, "visitMode", "回访方式"));
+        String visitMode = firstText(request.getVisitMode(), formText(formData, "visitMode"));
         if (visitMode != null && !visitMode.isBlank()) {
             String normalized = visitMode.trim().toUpperCase();
             if ("AI".equals(normalized) || "MANUAL".equals(normalized) || "NONE".equals(normalized)) {
                 ticket.setVisitMode(normalized);
-            } else if ("智能回访".equals(visitMode.trim()) || "是".equals(visitMode.trim())) {
-                ticket.setVisitMode("AI");
-            } else if ("人工回访".equals(visitMode.trim())) {
-                ticket.setVisitMode("MANUAL");
             } else {
                 ticket.setVisitMode("NONE");
             }

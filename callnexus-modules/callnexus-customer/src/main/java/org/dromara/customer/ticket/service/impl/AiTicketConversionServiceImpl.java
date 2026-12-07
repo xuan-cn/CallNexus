@@ -74,6 +74,7 @@ public class AiTicketConversionServiceImpl implements AiTicketConversionService 
         ticket.setSourceDraftId(command.draftId());
         ticket.setAiAgentId(command.aiAgentId());
         ticket.setTicketKind(command.ticketKind());
+        ticket.setTitle(command.title());
         ticket.setFormData(command.formData());
         Long ticketId = ticketService.create(ticket);
         String action = command.afterCreateAction() == null ? "CREATE_ONLY" : command.afterCreateAction();

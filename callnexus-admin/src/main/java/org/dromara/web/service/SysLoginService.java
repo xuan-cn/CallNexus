@@ -1,6 +1,7 @@
 package org.dromara.web.service;
 
 import cn.dev33.satoken.exception.NotLoginException;
+import cn.dev33.satoken.exception.SaTokenException;
 import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.collection.CollUtil;
@@ -119,10 +120,14 @@ public class SysLoginService {
             }
             recordLogininfor(loginUser.getTenantId(), loginUser.getUsername(), Constants.LOGOUT, MessageUtils.message("user.logout.success"));
         } catch (NotLoginException ignored) {
+            // token 已失效时直接结束本地登出
+        } catch (SaTokenException ignored) {
+            // Token-Session 已不存在（例如服务端踢下线）时仍允许前端清本地态
         } finally {
             try {
                 StpUtil.logout();
             } catch (NotLoginException ignored) {
+            } catch (SaTokenException ignored) {
             }
         }
     }

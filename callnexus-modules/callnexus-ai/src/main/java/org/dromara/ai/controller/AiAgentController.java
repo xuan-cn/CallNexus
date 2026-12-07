@@ -1,13 +1,19 @@
 package org.dromara.ai.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.request.AiAgentRequest;
+import org.dromara.ai.domain.request.AiAgentBusinessCapabilityRequest;
+import org.dromara.ai.domain.request.AiBusinessSubflowPreviewRequest;
+import org.dromara.ai.domain.request.AiBoundSubflowPreviewRequest;
 import org.dromara.ai.domain.request.AiChatRequest;
 import org.dromara.ai.domain.response.*;
 import org.dromara.ai.service.AiAgentApplicationService;
+import org.dromara.ai.service.impl.AiBusinessSubflowPreviewService;
+import org.dromara.ai.service.impl.AiAgentBusinessCapabilityService;
 import org.dromara.common.core.domain.R;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.satoken.utils.LoginHelper;
@@ -26,6 +32,8 @@ import java.util.List;
 public class AiAgentController {
 
     private final AiAgentApplicationService service;
+    private final AiBusinessSubflowPreviewService subflowPreview;
+    private final AiAgentBusinessCapabilityService businessCapabilities;
 
     @GetMapping("/agents")
     @SaCheckPermission("callcenter:ai-agent:list")
@@ -115,6 +123,47 @@ public class AiAgentController {
                 throw new StreamClosedException(exception);
             }
         }));
+    }
+
+    @PostMapping("/agents/{id}/business-subflow-preview")
+    @SaCheckPermission(value = {"callcenter:ai-workflow:test", "callcenter:ai-conversation:chat"}, mode = SaMode.AND)
+    public R<AiBusinessSubflowPreviewService.Turn> previewSubflow(@PathVariable Long id,
+                                                                 @Valid @RequestBody AiBusinessSubflowPreviewRequest request) {
+        return R.ok(subflowPreview.turn(id, LoginHelper.getUserId(), request));
+    }
+
+    @GetMapping("/agents/{id}/business-capabilities")
+    @SaCheckPermission("callcenter:ai-agent:query")
+    public R<List<AiAgentBusinessCapabilityService.Config>> businessCapabilities(@PathVariable Long id) {
+        return R.ok(businessCapabilities.list(id));
+    }
+
+    @PostMapping("/agents/{id}/business-capabilities")
+    @SaCheckPermission("callcenter:ai-agent:update")
+    public R<AiAgentBusinessCapabilityService.Config> createBusinessCapability(@PathVariable Long id,
+        @Valid @RequestBody AiAgentBusinessCapabilityRequest request) {
+        return R.ok(businessCapabilities.save(id, null, request));
+    }
+
+    @PutMapping("/agents/{id}/business-capabilities/{bindingId}")
+    @SaCheckPermission("callcenter:ai-agent:update")
+    public R<AiAgentBusinessCapabilityService.Config> saveBusinessCapability(@PathVariable Long id, @PathVariable Long bindingId,
+        @Valid @RequestBody AiAgentBusinessCapabilityRequest request) {
+        return R.ok(businessCapabilities.save(id, bindingId, request));
+    }
+
+    @DeleteMapping("/agents/{id}/business-capabilities/{bindingId}")
+    @SaCheckPermission("callcenter:ai-agent:update")
+    public R<Void> deleteBusinessCapability(@PathVariable Long id, @PathVariable Long bindingId) {
+        businessCapabilities.delete(id, bindingId);
+        return R.ok();
+    }
+
+    @PostMapping("/agents/{id}/business-capability/preview")
+    @SaCheckPermission(value = {"callcenter:ai-workflow:test", "callcenter:ai-conversation:chat"}, mode = SaMode.AND)
+    public R<AiBusinessSubflowPreviewService.Turn> previewBoundSubflow(@PathVariable Long id,
+        @Valid @RequestBody AiBoundSubflowPreviewRequest request) {
+        return R.ok(subflowPreview.boundTurn(id, LoginHelper.getUserId(), request));
     }
 
     private static final class StreamClosedException extends RuntimeException {

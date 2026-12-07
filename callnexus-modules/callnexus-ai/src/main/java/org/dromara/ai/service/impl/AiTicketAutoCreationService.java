@@ -119,7 +119,8 @@ public class AiTicketAutoCreationService {
                           String mode, String action, String kind) {
         Long ticketId = conversion.convert(new AiTicketConversionService.Command(draft.getId(), draft.getCustomerId(),
             draft.getCallerNumber(), draft.getSourceCallId(), draft.getTicketTemplateId(), draft.getAiAgentId(),
-            map(draft.getFormDataJson()), mode, policy.getCustomerTemplateId(), policy.getDefaultSkillGroupId(), action, kind));
+            map(draft.getFormDataJson()), mode, policy.getCustomerTemplateId(), policy.getDefaultSkillGroupId(),
+            action, kind, draft.getTitle()));
         int updated = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getId, draft.getId())
             .in(AiTicketDraft::getStatus, List.of("PENDING_REVIEW", "LOW_CONFIDENCE"))

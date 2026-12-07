@@ -1,8 +1,10 @@
 package org.dromara.ai.service.impl;
 
 import org.dromara.ai.workflow.handler.DtmfCaptureNodeHandler;
+import org.dromara.ai.workflow.handler.SubflowReturnNodeHandler;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Data;
@@ -19,6 +21,7 @@ import org.dromara.ai.domain.request.AiWorkflowTestStartRequest;
 import org.dromara.ai.domain.response.AiWorkflowNodeTraceResponse;
 import org.dromara.ai.domain.response.AiWorkflowTicketPreview;
 import org.dromara.ai.service.model.AiWorkflowTicketDraftEvent;
+import org.dromara.ai.service.model.AiBusinessCapabilitySnapshot;
 import org.dromara.ai.domain.response.AiWorkflowTestExecutionResponse;
 import org.dromara.ai.domain.response.AiWorkflowVoiceExecutionResponse;
 import org.dromara.ai.domain.response.AiChatTurnResult;
@@ -28,6 +31,7 @@ import org.dromara.ai.mapper.AiWorkflowMapper;
 import org.dromara.ai.mapper.AiWorkflowNodeLogMapper;
 import org.dromara.ai.mapper.AiWorkflowVersionMapper;
 import org.dromara.ai.mapper.AiWorkflowWaitMapper;
+import org.dromara.ai.knowledge.KnowledgeTextUtils;
 import org.dromara.ai.service.AiWorkflowRuntimeService;
 import org.dromara.ai.workflow.AiWorkflowNodeContext;
 import org.dromara.ai.workflow.AiWorkflowNodeHandlerRegistry;
@@ -74,6 +78,17 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
     @Override
     @Transactional(rollbackFor = Exception.class)
     public AiWorkflowTestExecutionResponse startTest(Long workflowId, AiWorkflowTestStartRequest request) {
+        return startTest(workflowId, request, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse startSubflowPreview(Long workflowId, String definitionHash, AiWorkflowTestStartRequest request) {
+        if (definitionHash == null || definitionHash.isBlank()) throw new ServiceException("缺少子流程草稿版本校验");
+        return startTest(workflowId, request, definitionHash);
+    }
+
+    private AiWorkflowTestExecutionResponse startTest(Long workflowId, AiWorkflowTestStartRequest request, String definitionHash) {
         AiWorkflow workflow = workflowMapper.selectById(workflowId);
         if (workflow == null) throw new ServiceException("AI 编排不存在");
         AiWorkflowVersion version = versionMapper.selectOne(new LambdaQueryWrapper<AiWorkflowVersion>()
@@ -81,17 +96,54 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
             .eq(AiWorkflowVersion::getStatus, "DRAFT")
             .orderByDesc(AiWorkflowVersion::getVersionNo).last("limit 1"));
         if (version == null) throw new ServiceException("AI 编排没有可测试的草稿版本");
+        if (definitionHash != null && (!SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType())
+            || !definitionHash.equals(KnowledgeTextUtils.sha256(version.getDefinitionJson())))) {
+            throw new ServiceException("业务子流程草稿已变更，请重新测试");
+        }
+        return startTestExecution(workflow, version, request, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse startBoundSubflowPreview(Long workflowId, Long versionId, AiWorkflowTestStartRequest request,
+                                                                    AiBusinessCapabilitySnapshot capability) {
+        var workflow = workflowMapper.selectById(workflowId);
+        var version = requireVersion(versionId);
+        if (workflow == null || !Boolean.TRUE.equals(workflow.getEnabled()) || !SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType())
+            || !AiAgentBusinessCapabilityService.isPublishedSnapshot(version, workflowId) || capability == null) {
+            throw new ServiceException("当前绑定的已发布业务子流程不可用");
+        }
+        return startTestExecution(workflow, version, request, capability);
+    }
+
+    @Override
+    public AiBusinessCapabilitySnapshot boundSubflowPreviewSnapshot(String executionId) {
+        var execution = requireExecution(executionId);
+        return "TEST".equals(execution.getChannelType()) ? readContext(execution.getContextJson()).capabilitySnapshot : null;
+    }
+
+    private AiWorkflowTestExecutionResponse startTestExecution(AiWorkflow workflow, AiWorkflowVersion version,
+                                                                AiWorkflowTestStartRequest request, AiBusinessCapabilitySnapshot capability) {
         JsonNode definition = definition(version);
         String startNodeId = findStartNode(definition);
+        if (SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType())) {
+            for (JsonNode node : definition.path("nodes")) {
+                if (!SubflowReturnNodeHandler.PREVIEW_NODES.contains(node.path("type").asText())) {
+                    throw new ServiceException("业务子流程测试只支持无副作用的模拟节点，请先校验草稿");
+                }
+            }
+        }
         RuntimeContext context = new RuntimeContext();
+        context.capabilitySnapshot = capability;
         context.variables.putAll(request.getVariables() == null ? Map.of() : request.getVariables());
+        context.variables.remove(SubflowReturnNodeHandler.RESULT_KEY);
         context.variables.putIfAbsent("workflow.testMode", true);
         context.variables.putIfAbsent("workflow.clarifyCount", 0);
 
         LocalDateTime now = LocalDateTime.now();
         AiWorkflowExecution execution = new AiWorkflowExecution();
         execution.setExecutionId(UUID.randomUUID().toString());
-        execution.setWorkflowId(workflowId);
+        execution.setWorkflowId(workflow.getId());
         execution.setWorkflowVersionId(version.getId());
         execution.setAiAgentId(request.getAgentId());
         execution.setChannelType("TEST");
@@ -115,6 +167,11 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         AiWorkflowVersion version = requireVersion(execution.getWorkflowVersionId());
         RuntimeContext context = readContext(execution.getContextJson());
         if (request.getInputId().equals(execution.getLastInputId())) return response(execution, version, context);
+        if (SubflowReturnNodeHandler.WAIT_STATUS.equals(execution.getStatus())) {
+            resumeSubflowTest(execution, version, context, request, null);
+            return response(execution, version, context);
+        }
+        if (request.getWaitingToken() != null) throw new ServiceException("子流程补参令牌已失效");
         if ("WAITING_DTMF".equals(execution.getStatus()) && "TEST".equals(execution.getChannelType())) {
             boolean timeout = "SILENCE".equals(request.getSignal());
             if (!timeout && request.getSignal() != null) throw new ServiceException("当前只等待模拟按键或超时");
@@ -140,6 +197,98 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         if (request.getText() == null || request.getText().isBlank()) throw new ServiceException("客户输入不能为空");
         resumeInput(execution, version, context, request.getInputId(), request.getText());
         return response(execution, version, context);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse resumeSubflowPreview(String executionId, AiWorkflowTestInputRequest request, Map<String, Object> values) {
+        var execution = requireExecution(executionId);
+        var version = requireVersion(execution.getWorkflowVersionId());
+        var context = readContext(execution.getContextJson());
+        if (!request.getInputId().equals(execution.getLastInputId())) {
+            resumeSubflowTest(execution, version, context, request, values);
+        }
+        return response(execution, version, context);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse clarifySubflowPreview(String executionId, String inputId, String waitingToken) {
+        var execution = requireExecution(executionId);
+        var version = requireVersion(execution.getWorkflowVersionId());
+        var context = readContext(execution.getContextJson());
+        requireSubflowWait(execution, waitingToken, LocalDateTime.now());
+        if (!inputId.equals(execution.getLastInputId())) {
+            execution.setLastInputId(inputId);
+            execution.setTurnNo(execution.getTurnNo() + 1);
+            if (++context.subflowClarifications >= 2) {
+                claimSubflowWait(execution, waitingToken, "CANCELLED");
+                context.variables.remove(SubflowReturnNodeHandler.RESULT_KEY);
+                finish(execution, "TERMINATED");
+            }
+            persist(execution, context);
+        }
+        return response(execution, version, context);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse cancelSubflowPreview(String executionId, String waitingToken) {
+        var execution = requireExecution(executionId);
+        var version = requireVersion(execution.getWorkflowVersionId());
+        var context = readContext(execution.getContextJson());
+        claimSubflowWait(execution, waitingToken, "CANCELLED");
+        context.variables.remove(SubflowReturnNodeHandler.RESULT_KEY);
+        finish(execution, "TERMINATED");
+        persist(execution, context);
+        return response(execution, version, context);
+    }
+
+    private void resumeSubflowTest(AiWorkflowExecution execution, AiWorkflowVersion version, RuntimeContext context,
+                                   AiWorkflowTestInputRequest request, Map<String, Object> values) {
+        if (!"TEST".equals(execution.getChannelType()) || request.getSignal() != null
+            || (values == null && (request.getText() == null || request.getText().isBlank()))) {
+            throw new ServiceException("请输入缺失参数的有效值");
+        }
+        if (!KnowledgeTextUtils.sha256(version.getDefinitionJson()).equals(context.subflowDefinitionHash)) {
+            throw new ServiceException("子流程草稿已变更，请重新开始测试");
+        }
+        JsonNode definition = definition(version);
+        JsonNode config = findNode(definition, execution.getCurrentNodeId()).path("config");
+        Map<String, Object> supplied = values == null ? Map.of(config.path("missingField").asText(), request.getText().trim()) : values;
+        if (supplied.isEmpty() || !SubflowReturnNodeHandler.inputFields(config).containsAll(supplied.keySet())
+            || supplied.values().stream().anyMatch(value -> !(value instanceof String text) || text.isBlank())) {
+            throw new ServiceException("请输入本步骤允许补充的参数");
+        }
+        claimSubflowWait(execution, request.getWaitingToken(), "RESUMED");
+        context.variables.remove(SubflowReturnNodeHandler.RESULT_KEY);
+        context.variables.putAll(supplied);
+        execution.setLastInputId(request.getInputId());
+        execution.setTurnNo(execution.getTurnNo() + 1);
+        execution.setCurrentNodeId(config.path("resumeNodeId").asText());
+        execution.setStatus("RUNNING");
+        run(execution, version, definition, context);
+    }
+
+    private void claimSubflowWait(AiWorkflowExecution execution, String token, String status) {
+        var now = LocalDateTime.now();
+        AiWorkflowWait wait = requireSubflowWait(execution, token, now);
+        int claimed = waitMapper.update(null, new LambdaUpdateWrapper<AiWorkflowWait>()
+            .eq(AiWorkflowWait::getId, wait.getId()).eq(AiWorkflowWait::getStatus, "WAITING")
+            .eq(AiWorkflowWait::getWaitToken, token).gt(AiWorkflowWait::getExpiresAt, now)
+            .set(AiWorkflowWait::getStatus, status).set(AiWorkflowWait::getResumedAt, now));
+        if (claimed != 1) throw new ServiceException("子流程补参令牌已被使用");
+    }
+
+    private AiWorkflowWait requireSubflowWait(AiWorkflowExecution execution, String token, LocalDateTime now) {
+        AiWorkflowWait wait = activeWait(execution.getExecutionId());
+        if (!"TEST".equals(execution.getChannelType()) || !SubflowReturnNodeHandler.WAIT_STATUS.equals(execution.getStatus())
+            || wait == null || !SubflowReturnNodeHandler.WAIT_TYPE.equals(wait.getWaitType())
+            || !java.util.Objects.equals(wait.getNodeId(), execution.getCurrentNodeId()) || token == null
+            || !token.equals(wait.getWaitToken()) || wait.getExpiresAt() == null || !wait.getExpiresAt().isAfter(now)) {
+            throw new ServiceException("子流程补参令牌已失效，请重新开始测试");
+        }
+        return wait;
     }
 
     @Override
@@ -465,6 +614,26 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
                     execution.setStatus("WAITING_ASYNC");
                     createWait(execution, node, result.waitType(), 120);
                 }
+                case SubflowReturnNodeHandler.WAIT_STATUS -> {
+                    JsonNode config = node.path("config");
+                    String resumeId = config.path("resumeNodeId").asText();
+                    var inputs = SubflowReturnNodeHandler.inputFields(config);
+                    var declaredText = java.util.stream.StreamSupport.stream(definition.path("variables").spliterator(), false)
+                        .filter(variable -> "STRING".equals(variable.path("type").asText("STRING")))
+                        .map(variable -> variable.path("key").asText()).collect(java.util.stream.Collectors.toSet());
+                    boolean validTarget = java.util.stream.StreamSupport.stream(definition.path("nodes").spliterator(), false)
+                        .anyMatch(candidate -> resumeId.equals(candidate.path("id").asText())
+                            && SubflowReturnNodeHandler.RESUME_NODE_TYPES.contains(candidate.path("type").asText()));
+                    if (inputs.size() > 5 || !declaredText.containsAll(inputs) || !validTarget || ++context.subflowWaitCount > 2) {
+                        context.variables.remove(SubflowReturnNodeHandler.RESULT_KEY);
+                        fail(execution, "INVALID_SUBFLOW_WAIT", "补参配置不正确或已达到两次补参上限");
+                    } else {
+                        execution.setStatus(SubflowReturnNodeHandler.WAIT_STATUS);
+                        context.subflowClarifications = 0;
+                        context.subflowDefinitionHash = KnowledgeTextUtils.sha256(version.getDefinitionJson());
+                        createWait(execution, node, SubflowReturnNodeHandler.WAIT_TYPE, 300);
+                    }
+                }
                 case "TRANSFERRED" -> {
                     context.pendingActionType = result.waitType() == null ? nodeType : result.waitType();
                     context.pendingActionTarget = result.output();
@@ -746,7 +915,7 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         wait.setNodeId(node.path("id").asText());
         wait.setWaitType(waitType);
         wait.setWaitToken(UUID.randomUUID().toString());
-        wait.setExpectedInputType("INPUT".equals(waitType) ? "FINAL_TEXT" : "CALLBACK");
+        wait.setExpectedInputType(("INPUT".equals(waitType) || SubflowReturnNodeHandler.WAIT_TYPE.equals(waitType)) ? "FINAL_TEXT" : "CALLBACK");
         wait.setStatus("WAITING");
         wait.setExpiresAt(LocalDateTime.now().plusSeconds(Math.max(1, timeoutSeconds)));
         waitMapper.insert(wait);
@@ -1001,6 +1170,10 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         private String pendingActionText;
         private String pendingActionTarget;
         private boolean resumeSameNode;
+        private int subflowWaitCount;
+        private int subflowClarifications;
+        private String subflowDefinitionHash;
+        private AiBusinessCapabilitySnapshot capabilitySnapshot;
         private String disclosureNodeId;
         private String disclosureText;
         private int disclosureInterruptions;

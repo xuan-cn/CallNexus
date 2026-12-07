@@ -1,6 +1,7 @@
 package org.dromara.ai.service.impl;
 
 import org.dromara.ai.workflow.handler.DtmfCaptureNodeHandler;
+import org.dromara.ai.workflow.handler.SubflowReturnNodeHandler;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -52,17 +53,17 @@ import java.util.stream.Collectors;
 public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationService {
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final Set<String> SCENE_TYPES = Set.of("VOICE_INBOUND", "VOICE_OUTBOUND", "ONLINE_CHAT", "COMMON");
+    private static final Set<String> SCENE_TYPES = Set.of("VOICE_INBOUND", "VOICE_OUTBOUND", "ONLINE_CHAT", "COMMON", SubflowReturnNodeHandler.SCENE);
     private static final Set<String> BINDING_SCENES = Set.of("VOICE_INBOUND", "VOICE_OUTBOUND", "ONLINE_CHAT");
     private static final Set<String> NODE_TYPES = Set.of(
-        "START", "END", "WAIT_INPUT", DtmfCaptureNodeHandler.TYPE, "SET_VARIABLE", "CONDITION", "LOOP_LIMIT", "TEMPLATE_REPLY", "DIALOGUE_STEP",
+        "START", "END", "WAIT_INPUT", DtmfCaptureNodeHandler.TYPE, SubflowReturnNodeHandler.TYPE, "SET_VARIABLE", "CONDITION", "LOOP_LIMIT", "TEMPLATE_REPLY", "DIALOGUE_STEP",
         "KNOWLEDGE_QUERY", "MODEL_REPLY", "INTENT_ROUTE", "SLOT_EXTRACT", "CONFIRM",
         "CUSTOMER_QUERY", "CUSTOMER_UPDATE", "FOLLOW_UP_CREATE", "TICKET_DRAFT_CREATE",
         "TICKET_CREATE", "TICKET_DRAFT_PREPARE", "AUTO_OUTBOUND_WRITEBACK", "DO_NOT_CALL_ADD", "HTTP_REQUEST",
         "TRANSFER_QUEUE", "TRANSFER_EXTENSION", "TRANSFER_IVR", "PLAY_MEDIA", "HANGUP"
     );
     private static final Set<String> TERMINAL_TYPES = Set.of(
-        "END", "TRANSFER_QUEUE", "TRANSFER_EXTENSION", "TRANSFER_IVR", "HANGUP"
+        "END", "TRANSFER_QUEUE", "TRANSFER_EXTENSION", "TRANSFER_IVR", "HANGUP", SubflowReturnNodeHandler.TYPE
     );
     private static final Set<String> CONDITION_OPERATORS = Set.of(
         "EQ", "NE", "CONTAINS", "NOT_CONTAINS", "GT", "GE", "LT", "LE", "EMPTY", "NOT_EMPTY"
@@ -75,6 +76,12 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
         {"schemaVersion":"1.0","variables":[],"nodes":[
           {"id":"start","type":"START","name":"开始","x":220,"y":160,"config":{}},
           {"id":"end","type":"END","name":"结束","x":480,"y":160,"config":{}}
+        ],"edges":[{"id":"edge_start_end","source":"start","target":"end","condition":""}]}
+        """;
+    private static final String SUBFLOW_DEFAULT_DEFINITION = """
+        {"schemaVersion":"1.0","variables":[],"nodes":[
+          {"id":"start","type":"START","name":"开始","x":220,"y":160,"config":{}},
+          {"id":"end","type":"SUBFLOW_RETURN","name":"返回主对话","x":480,"y":160,"config":{"returnStatus":"SUCCESS"}}
         ],"edges":[{"id":"edge_start_end","source":"start","target":"end","condition":""}]}
         """;
 
@@ -139,7 +146,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
         workflowMapper.insert(workflow);
         AiWorkflowDraftRequest draft = new AiWorkflowDraftRequest();
         draft.setVersionName("初始草稿");
-        draft.setDefinitionJson(DEFAULT_DEFINITION);
+        draft.setDefinitionJson(defaultDefinition(workflow));
         saveDraft(workflow.getId(), draft);
         return workflow.getId();
     }
@@ -232,7 +239,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
         if (!Boolean.TRUE.equals(workflow.getEnabled())) throw new ServiceException("AI 编排已停用");
         AiWorkflowVersion source = publishedSnapshot(workflowId, versionNo);
         if (!"ARCHIVED".equals(source.getStatus())) throw new ServiceException("只能回滚到历史发布版本");
-        validateForPublish(source);
+        validateForPublish(source, workflow.getSceneType());
         for (JsonNode node : parseDefinition(source.getDefinitionJson()).path("nodes")) {
             if (!"PLAY_MEDIA".equals(node.path("type").asText())) continue;
             MediaAsset asset = mediaAssetMapper.selectById(node.path("config").path("mediaId").asText());
@@ -272,7 +279,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             AiWorkflowVersion published = workflow.getCurrentPublishedVersionId() == null ? null
                 : versionMapper.selectById(workflow.getCurrentPublishedVersionId());
             request.setVersionName("新草稿");
-            request.setDefinitionJson(published == null ? DEFAULT_DEFINITION : published.getDefinitionJson());
+            request.setDefinitionJson(published == null ? defaultDefinition(workflow) : published.getDefinitionJson());
             return versionResponse(versionMapper.selectById(saveDraft(workflowId, request)));
         }
         return versionResponse(draft);
@@ -300,10 +307,10 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
 
     @Override
     public AiWorkflowValidationResponse validateDraft(Long workflowId) {
-        requireWorkflow(workflowId);
+        AiWorkflow workflow = requireWorkflow(workflowId);
         AiWorkflowVersion draft = currentDraft(workflowId);
         if (draft == null) throw new ServiceException("AI 编排没有可校验的草稿");
-        return validateDefinition(draft.getDefinitionJson());
+        return validateDefinition(draft.getDefinitionJson(), workflow.getSceneType());
     }
 
     @Override
@@ -312,15 +319,15 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
         AiWorkflow workflow = requireWorkflowForUpdate(workflowId);
         AiWorkflowVersion draft = currentDraft(workflowId);
         if (draft == null) throw new ServiceException("AI 编排没有可发布的草稿");
-        validateForPublish(draft);
+        validateForPublish(draft, workflow.getSceneType());
         int next = nextVersionNo(workflowId);
         if (draft.getVersionNo() < next - 1) draft.setVersionNo(next);
         activateVersion(workflow, draft);
         return versionResponse(draft);
     }
 
-    private void validateForPublish(AiWorkflowVersion version) {
-        AiWorkflowValidationResponse validation = validateDefinition(version.getDefinitionJson());
+    private void validateForPublish(AiWorkflowVersion version, String scene) {
+        AiWorkflowValidationResponse validation = validateDefinition(version.getDefinitionJson(), scene);
         if (!validation.isValid()) throw new ServiceException("AI 编排校验失败：" + String.join("；", validation.getErrors()));
     }
 
@@ -388,7 +395,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             .eq(AiAgentWorkflowBinding::getAiAgentId, agentId).eq(AiAgentWorkflowBinding::getSceneType, sceneType));
     }
 
-    private AiWorkflowValidationResponse validateDefinition(String definitionJson) {
+    private AiWorkflowValidationResponse validateDefinition(String definitionJson, String scene) {
         AiWorkflowValidationResponse result = new AiWorkflowValidationResponse();
         JsonNode root;
         try {
@@ -434,6 +441,17 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             JsonNode config = "INTENT_ROUTE".equals(type)
                 ? effectiveIntentConfig(node.path("config"), commonIntentFallback) : node.path("config");
             int nodeErrorStart = result.getErrors().size();
+            if (SubflowReturnNodeHandler.SCENE.equals(scene) && !SubflowReturnNodeHandler.PREVIEW_NODES.contains(type)) {
+                result.getErrors().add("当前业务子流程仅支持模拟节点：" + id);
+            }
+            if (SubflowReturnNodeHandler.TYPE.equals(type)) {
+                if (!SubflowReturnNodeHandler.SCENE.equals(scene)) result.getErrors().add("返回主对话仅可用于业务子流程：" + id);
+                try {
+                    SubflowReturnNodeHandler.validate(config, customTextVariableKeys);
+                } catch (ServiceException exception) {
+                    result.getErrors().add(exception.getMessage() + "：" + id);
+                }
+            }
             validateNodeConfig(id, type, config, customVariableKeys, result);
             if (DtmfCaptureNodeHandler.TYPE.equals(type)) {
                 try {
@@ -471,6 +489,9 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             }
             outgoing.computeIfAbsent(source, key -> new HashSet<>()).add(target);
             String sourceType = nodes.get(source).path("type").asText();
+            if (SubflowReturnNodeHandler.TYPE.equals(sourceType)) {
+                result.getErrors().add("返回主对话不能连接后续节点：" + source);
+            }
             String condition = edge.path("condition").asText("").trim();
             if (DtmfCaptureNodeHandler.TYPE.equals(sourceType) && !DtmfCaptureNodeHandler.BRANCHES.contains(condition)) {
                 result.getErrors().add("按键采集只能连接采集成功或采集超时出口：" + source);
@@ -507,6 +528,14 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
         }
         for (Map.Entry<String, JsonNode> entry : nodes.entrySet()) {
             String type = entry.getValue().path("type").asText();
+            if (SubflowReturnNodeHandler.TYPE.equals(type)) {
+                JsonNode config = entry.getValue().path("config");
+                String resumeId = config.path("resumeNodeId").asText();
+                if ("NEEDS_INPUT".equals(config.path("returnStatus").asText()) && !resumeId.isBlank()
+                    && (!nodes.containsKey(resumeId) || !SubflowReturnNodeHandler.RESUME_NODE_TYPES.contains(nodes.get(resumeId).path("type").asText()))) {
+                    result.getErrors().add("续跑节点必须选择本流程的条件判断或记录流程信息节点：" + entry.getKey());
+                }
+            }
             if (DtmfCaptureNodeHandler.TYPE.equals(type)
                 && !conditions.getOrDefault(entry.getKey(), Set.of()).containsAll(DtmfCaptureNodeHandler.BRANCHES)) {
                 result.getErrors().add("按键采集需要连接采集成功和采集超时两个出口：" + entry.getKey());
@@ -816,11 +845,19 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
     }
 
     private void fill(AiWorkflow workflow, AiWorkflowRequest request) {
+        if (workflow.getId() != null && (SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType())
+            != SubflowReturnNodeHandler.SCENE.equals(request.getSceneType()))) {
+            throw new ServiceException("独立流程与业务子流程不能互换，请新建流程");
+        }
         workflow.setWorkflowCode(request.getWorkflowCode().trim().toUpperCase());
         workflow.setWorkflowName(request.getWorkflowName().trim());
         workflow.setSceneType(request.getSceneType());
         workflow.setDescription(request.getDescription());
         workflow.setEnabled(request.getEnabled());
+    }
+
+    private static String defaultDefinition(AiWorkflow workflow) {
+        return SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType()) ? SUBFLOW_DEFAULT_DEFINITION : DEFAULT_DEFINITION;
     }
 
     private AiWorkflow requireWorkflow(Long id) {

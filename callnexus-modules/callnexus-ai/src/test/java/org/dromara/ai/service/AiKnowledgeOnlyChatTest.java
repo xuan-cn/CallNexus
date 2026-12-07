@@ -1,6 +1,8 @@
 package org.dromara.ai.service;
 
 import org.dromara.ai.domain.*;
+import org.dromara.ai.domain.request.AiBusinessSubflowPreviewRequest.HistoryTurn;
+import org.dromara.ai.service.AiAgentApplicationService.PreviewMode;
 import org.dromara.ai.mapper.*;
 import org.dromara.ai.provider.*;
 import org.dromara.ai.vector.VectorStore;
@@ -23,11 +25,12 @@ class AiKnowledgeOnlyChatTest {
     private final AiMessageMapper messages = mock(AiMessageMapper.class);
     private final ChatProviderRegistry chat = mock(ChatProviderRegistry.class);
     private final AiModelMapper models = mock(AiModelMapper.class);
+    private final AiModelProviderMapper providers = mock(AiModelProviderMapper.class);
     private final AiFaqLearningApplicationService learning = mock(AiFaqLearningApplicationService.class);
     private final AiAgentApplicationServiceImpl service = new AiAgentApplicationServiceImpl(agents, bindings, bases, faqs, versions,
-        mock(AiKnowledgeFaqAliasMapper.class), models, mock(AiModelProviderMapper.class), conversations, messages,
+        mock(AiKnowledgeFaqAliasMapper.class), models, providers, conversations, messages,
         mock(AiMessageCitationMapper.class), mock(AiModelUsageMapper.class), mock(EmbeddingProviderRegistry.class), chat,
-        mock(VectorStore.class), learning, mock(org.springframework.jdbc.core.JdbcTemplate.class));
+        mock(VectorStore.class), learning, mock(org.springframework.jdbc.core.JdbcTemplate.class), mock(AiAgentBusinessCapabilityMapper.class));
     private AiAgent setup(String policy) {
         var agent = new AiAgent(); agent.setId(8L); agent.setEnabled(true); agent.setRetrievalFailurePolicy(policy);
         agent.setFaqScoreThreshold(new BigDecimal("0.8")); agent.setScoreThreshold(new BigDecimal("0.8"));
@@ -78,5 +81,37 @@ class AiKnowledgeOnlyChatTest {
         assertEquals(org.dromara.ai.service.model.GuidedTurnDecision.Action.CHAT, decision.action());
         assertEquals("请准备供水户号。", decision.reply());
         verifyNoInteractions(chat, models, learning);
+    }
+
+    @Test void previewAfterIntentChangeUsesCurrentUtteranceAndDoesNotPersistConversation() {
+        var agent = setup("STRICT");
+        agent.setChatModelId(9L);
+        agent.setSystemPrompt("回答要简短。");
+        agent.setGuidedBusinessPrompt("仅在必要时询问一项信息。");
+        var model = new AiModel();
+        model.setEnabled(true);
+        model.setCapability("CHAT");
+        model.setProviderId(10L);
+        var provider = new AiModelProvider();
+        provider.setEnabled(true);
+        provider.setProviderType("PREVIEW");
+        var client = mock(ChatProvider.class);
+        when(models.selectById(9L)).thenReturn(model);
+        when(providers.selectById(10L)).thenReturn(provider);
+        when(chat.get("PREVIEW")).thenReturn(client);
+        when(client.chat(any())).thenReturn(new ChatResult("您想反映什么情况？", null, null));
+
+        var result = service.previewMainDialogue(8L, "不办理了，我要反映服务问题",
+            List.of(new HistoryTurn("我想办理", "请提供办理地点。")), PreviewMode.CHANGED_INTENT);
+
+        assertEquals("您想反映什么情况？", result.answer());
+        assertNull(result.conversationId());
+        var request = org.mockito.ArgumentCaptor.forClass(ChatRequest.class);
+        verify(client).chat(request.capture());
+        assertTrue(request.getValue().messages().get(0).content().contains("不再追问旧业务"));
+        assertTrue(request.getValue().messages().get(0).content().contains("回答要简短"));
+        assertEquals(new ChatMessage("assistant", "请提供办理地点。"), request.getValue().messages().get(2));
+        assertEquals(new ChatMessage("user", "不办理了，我要反映服务问题"), request.getValue().messages().get(3));
+        verifyNoInteractions(conversations, messages, learning);
     }
 }

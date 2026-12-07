@@ -1,5 +1,8 @@
 package org.dromara.ai.workflow;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.dromara.ai.domain.AiWorkflow;
 import org.dromara.ai.domain.AiAgentWorkflowBinding;
 import org.dromara.ai.domain.AiWorkflowExecution;
@@ -19,9 +22,11 @@ import org.dromara.ai.mapper.AiWorkflowVersionMapper;
 import org.dromara.ai.mapper.AiWorkflowWaitMapper;
 import org.dromara.ai.service.impl.AiWorkflowRuntimeServiceImpl;
 import org.dromara.ai.service.model.AiWorkflowTicketDraftEvent;
+import org.dromara.ai.service.model.AiBusinessCapabilitySnapshot;
 import org.dromara.ai.workflow.handler.ConditionNodeHandler;
 import org.dromara.ai.workflow.handler.DtmfCaptureNodeHandler;
 import org.dromara.ai.workflow.handler.FlowControlNodeHandler;
+import org.dromara.ai.workflow.handler.SubflowReturnNodeHandler;
 import org.dromara.ai.workflow.handler.TemplateReplyNodeHandler;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -36,6 +41,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -212,6 +218,125 @@ class AiWorkflowRuntimeServiceTest {
         var timedOut = service.input(testCollecting.getExecutionId(), silence);
         assertThat(timedOut.getOutputMessages()).containsExactly("输入超时");
         assertThat(timedOut.getVariables()).doesNotContainKey("workflow.custom_number");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void shouldRetryTheSubflowCheckpointWithTheMissingParameter(boolean usePrimaryField) {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "workflow-wait-test"), AiWorkflowWait.class);
+        var workflows = mock(AiWorkflowMapper.class);
+        var versions = mock(AiWorkflowVersionMapper.class);
+        var executions = mock(AiWorkflowExecutionMapper.class);
+        var traces = mock(AiWorkflowNodeLogMapper.class);
+        var waits = mock(AiWorkflowWaitMapper.class);
+        var workflow = new AiWorkflow();
+        workflow.setId(1L);
+        workflow.setEnabled(true);
+        workflow.setSceneType(SubflowReturnNodeHandler.SCENE);
+        when(workflows.selectById(1L)).thenReturn(workflow);
+        var version = version();
+        version.setStatus("DRAFT");
+        version.setDefinitionJson("""
+            {"variables":[{"key":"workflow.custom_area","type":"STRING"},{"key":"workflow.custom_place","type":"STRING"}],"nodes":[
+              {"id":"start","type":"START"},
+              {"id":"check","type":"CONDITION","config":{"variable":"workflow.custom_area","operator":"NOT_EMPTY"}},
+              {"id":"check-place","type":"CONDITION","config":{"variable":"workflow.custom_place","operator":"NOT_EMPTY"}},
+              {"id":"missing","type":"SUBFLOW_RETURN","config":{"returnStatus":"NEEDS_INPUT","missingField":"workflow.custom_area","alternativeFields":["workflow.custom_place"],"resumeNodeId":"check"}},
+              {"id":"found","type":"SUBFLOW_RETURN","config":{"returnStatus":"SUCCESS","returnText":"已查询"}}
+            ],"edges":[
+              {"source":"start","target":"check"},
+              {"source":"check","target":"check-place","condition":"FALSE"},
+              {"source":"check","target":"found","condition":"TRUE"},
+              {"source":"check-place","target":"missing","condition":"FALSE"},
+              {"source":"check-place","target":"found","condition":"TRUE"}
+            ]}
+            """);
+        when(versions.selectOne(any())).thenReturn(version);
+        when(versions.selectById(version.getId())).thenReturn(version);
+        var stored = new AiWorkflowExecution[1];
+        when(executions.insert(any(AiWorkflowExecution.class))).thenAnswer(call -> {
+            stored[0] = call.getArgument(0);
+            stored[0].setId(1L);
+            return 1;
+        });
+        when(executions.selectOne(any())).thenAnswer(call -> stored[0]);
+        when(executions.updateById(any(AiWorkflowExecution.class))).thenReturn(1);
+        var wait = new AiWorkflowWait[1];
+        when(waits.insert(any(AiWorkflowWait.class))).thenAnswer(call -> {
+            wait[0] = call.getArgument(0);
+            wait[0].setId(1L);
+            return 1;
+        });
+        when(waits.selectOne(any())).thenAnswer(call ->
+            wait[0] != null && "WAITING".equals(wait[0].getStatus()) ? wait[0] : null);
+        when(waits.update(any(), any())).thenAnswer(call -> {
+            wait[0].setStatus("RESUMED");
+            return 1;
+        });
+        List<AiWorkflowNodeLog> logs = new ArrayList<>();
+        when(traces.insert(any(AiWorkflowNodeLog.class))).thenAnswer(call -> logs.add(call.getArgument(0)) ? 1 : 0);
+        when(traces.selectList(any())).thenAnswer(call -> new ArrayList<>(logs));
+        var service = new AiWorkflowRuntimeServiceImpl(workflows, versions, executions, traces, waits,
+            mock(AiAgentWorkflowBindingMapper.class),
+            new AiWorkflowNodeHandlerRegistry(List.of(new FlowControlNodeHandler(), new ConditionNodeHandler(),
+                new SubflowReturnNodeHandler(new AiWorkflowTemplateResolver()))), WorkflowRuleTestSupport.matcher());
+
+        var paused = service.startTest(1L, new AiWorkflowTestStartRequest());
+        assertThat(paused.getStatus()).isEqualTo(SubflowReturnNodeHandler.WAIT_STATUS);
+        assertThat(paused.getWaitingToken()).isNotBlank();
+        assertThat(paused.getVariables().get(SubflowReturnNodeHandler.RESULT_KEY)).isEqualTo(
+            Map.of("status", "NEEDS_INPUT", "details", "", "missingFields", List.of("workflow.custom_area", "workflow.custom_place")));
+        assertThat(paused.getTraces()).extracting("nodeId").containsExactly("start", "check", "check-place", "missing");
+
+        var input = new AiWorkflowTestInputRequest();
+        input.setInputId("supplement");
+        input.setWaitingToken("stale-token");
+        input.setText("  东区 ");
+        assertThatThrownBy(() -> service.input(paused.getExecutionId(), input)).hasMessageContaining("令牌已失效");
+        input.setWaitingToken(paused.getWaitingToken());
+        String original = version.getDefinitionJson();
+        version.setDefinitionJson(original.replace("已查询", "修改后查询"));
+        assertThatThrownBy(() -> service.input(paused.getExecutionId(), input)).hasMessageContaining("草稿已变更");
+        version.setDefinitionJson(original);
+
+        assertThatThrownBy(() -> service.resumeSubflowPreview(paused.getExecutionId(), input, Map.of("workflow.custom_other", "不接受")))
+            .hasMessageContaining("允许补充");
+        var resumed = usePrimaryField ? service.input(paused.getExecutionId(), input)
+            : service.resumeSubflowPreview(paused.getExecutionId(), input, Map.of("workflow.custom_place", "北门"));
+        assertThat(resumed.getExecutionId()).isEqualTo(paused.getExecutionId());
+        assertThat(resumed.getStatus()).isEqualTo("COMPLETED");
+        assertThat(resumed.getWaitingToken()).isNull();
+        if (usePrimaryField) assertThat(resumed.getVariables()).containsEntry("workflow.custom_area", "东区");
+        else assertThat(resumed.getVariables()).containsEntry("workflow.custom_place", "北门").doesNotContainKey("workflow.custom_area");
+        assertThat(resumed.getVariables().get(SubflowReturnNodeHandler.RESULT_KEY)).isEqualTo(
+            Map.of("status", "SUCCESS", "details", "已查询", "missingFields", List.of()));
+        assertThat(resumed.getTraces()).extracting("nodeId").containsExactlyElementsOf(usePrimaryField
+            ? List.of("start", "check", "check-place", "missing", "check", "found")
+            : List.of("start", "check", "check-place", "missing", "check", "check-place", "found"));
+        assertThat(service.input(paused.getExecutionId(), input).getTraces()).hasSize(resumed.getTraces().size());
+
+        var stalled = service.startTest(1L, new AiWorkflowTestStartRequest());
+        assertThat(service.clarifySubflowPreview(stalled.getExecutionId(), "unclear-1", stalled.getWaitingToken()).getStatus())
+            .isEqualTo(SubflowReturnNodeHandler.WAIT_STATUS);
+        assertThat(service.clarifySubflowPreview(stalled.getExecutionId(), "unclear-1", stalled.getWaitingToken()).getStatus())
+            .isEqualTo(SubflowReturnNodeHandler.WAIT_STATUS);
+        assertThat(service.clarifySubflowPreview(stalled.getExecutionId(), "unclear-2", stalled.getWaitingToken()).getStatus())
+            .isEqualTo("TERMINATED");
+
+        var capability = new AiBusinessCapabilitySnapshot("测试能力", "测试条件", "原话提取", "HANDOFF_REQUIRED");
+        assertThatThrownBy(() -> service.startBoundSubflowPreview(1L, 11L, new AiWorkflowTestStartRequest(), capability))
+            .hasMessageContaining("已发布");
+        version.setStatus("PUBLISHED");
+        var bound = service.startBoundSubflowPreview(1L, 11L, new AiWorkflowTestStartRequest(), capability);
+        assertThat(bound.getWorkflowVersionId()).isEqualTo(11L);
+        assertThat(service.boundSubflowPreviewSnapshot(bound.getExecutionId())).isEqualTo(capability);
+        version.setStatus("ARCHIVED");
+        version.setPublishedAt(LocalDateTime.now());
+        var followUp = new AiWorkflowTestInputRequest();
+        followUp.setInputId("bound-resume");
+        followUp.setWaitingToken(bound.getWaitingToken());
+        assertThat(service.resumeSubflowPreview(bound.getExecutionId(), followUp, Map.of("workflow.custom_place", "北门")).getStatus())
+            .isEqualTo("COMPLETED");
     }
 
     private AiWorkflowVersion version() {
