@@ -29,5 +29,10 @@ public class TicketPageQuery {
     private String createTimeBegin;
     /** 创建时间止（含），格式 yyyy-MM-dd HH:mm:ss */
     private String createTimeEnd;
+    /**
+     * 二级当前节点：未推送|待签收|已签收|派工|进场|处理中|上报|办结|终止；
+     * READY_CLOSE_VISIT=上报及以后（可办结/回访）
+     */
+    private String dispatchStatus;
     private List<DynamicFieldFilter> dynamicFilters;
 }

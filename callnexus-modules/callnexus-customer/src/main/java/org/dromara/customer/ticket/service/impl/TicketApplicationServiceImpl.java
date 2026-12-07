@@ -34,6 +34,7 @@ import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
 import org.dromara.customer.ticket.service.TicketDeadlineService;
 import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
+import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
 import org.dromara.customer.water.service.WaterVisitPolicyService;
@@ -90,9 +91,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .eq(safeQuery.getTemplateId() != null, Ticket::getTemplateId, safeQuery.getTemplateId())
             .eq(safeQuery.getVisitMode() != null && !safeQuery.getVisitMode().isBlank(), Ticket::getVisitMode, safeQuery.getVisitMode())
             .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
-            .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd)
-            .last("ORDER BY CASE WHEN ticket_status IN ('OPEN', 'PROCESSING') THEN 0 ELSE 1 END, "
-                + "urgency_weight DESC, CASE deadline_status WHEN 'OVERDUE' THEN 0 WHEN 'DUE_SOON' THEN 1 ELSE 2 END, create_time DESC");
+            .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd);
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
         applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
         if (Boolean.TRUE.equals(safeQuery.getVisitOnly())) {
@@ -105,9 +104,21 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (!dynamicCondition.isEmpty()) {
             wrapper.apply(dynamicCondition.sql(), dynamicCondition.parameters());
         }
-        Page<Ticket> page = LoginHelper.isLogin()
-            ? ticketMapper.selectDataScopePage(pageQuery.build(), wrapper)
-            : ticketMapper.selectPage(pageQuery.build(), wrapper);
+        DispatchNodeFilter dispatchFilter = normalizeDispatchStatusFilter(safeQuery.getDispatchStatus());
+        // 列表排序 / 节点 EXISTS 均在 TicketMapper.xml，避免 Java 拼 SQL
+        Page<Ticket> page;
+        if (dispatchFilter == null) {
+            page = LoginHelper.isLogin()
+                ? ticketMapper.selectDataScopePageOrdered(pageQuery.build(), wrapper)
+                : ticketMapper.selectPageOrdered(pageQuery.build(), wrapper);
+        } else {
+            page = ticketMapper.selectDataScopePageByDispatch(
+                pageQuery.build(),
+                wrapper,
+                dispatchFilter.mode(),
+                dispatchFilter.exactStatus(),
+                dispatchFilter.readyStatuses());
+        }
         List<Long> ticketIds = page.getRecords().stream().map(Ticket::getId).toList();
         Map<Long, Map<String, Object>> formDataByTicket = formSubmissionService.getFormData(FormBusinessType.TICKET, ticketIds);
         Map<Long, String> dispatchStatusByTicket = loadDispatchStatusMap(ticketIds);
@@ -318,11 +329,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     }
 
     private boolean isReportedOrBeyond(String status) {
-        if (!StringUtils.hasText(status)) {
-            return false;
-        }
-        String normalized = status.trim();
-        return normalized.contains("上报") || "办结".equals(normalized) || "已办结".equals(normalized);
+        return WaterDispatchStatuses.isReadyForCloseOrVisit(status);
     }
 
     /** 待回访兼容：库中 PENDING，或已选人工/智能但 status 仍为空/NONE */
@@ -342,6 +349,30 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             return;
         }
         wrapper.eq(Ticket::getVisitStatus, visitStatus.trim());
+    }
+
+    private record DispatchNodeFilter(String mode, String exactStatus, List<String> readyStatuses) {
+    }
+
+    /** 规范化列表「当前节点」筛选；节点文案来自 {@link WaterDispatchStatuses}，非法值丢弃。 */
+    private DispatchNodeFilter normalizeDispatchStatusFilter(String dispatchStatus) {
+        if (dispatchStatus == null || dispatchStatus.isBlank()) {
+            return null;
+        }
+        String status = dispatchStatus.trim();
+        if (WaterDispatchStatuses.FILTER_READY_CLOSE_VISIT.equalsIgnoreCase(status)) {
+            return new DispatchNodeFilter(
+                WaterDispatchStatuses.FILTER_READY_CLOSE_VISIT,
+                null,
+                WaterDispatchStatuses.READY_FOR_CLOSE_OR_VISIT);
+        }
+        if (WaterDispatchStatuses.FILTER_NOT_PUSHED.equals(status)) {
+            return new DispatchNodeFilter(WaterDispatchStatuses.FILTER_MODE_NOT_PUSHED, null, null);
+        }
+        if (WaterDispatchStatuses.LIST_NODE_FILTERS.contains(status)) {
+            return new DispatchNodeFilter(WaterDispatchStatuses.FILTER_MODE_EXACT, status, null);
+        }
+        return null;
     }
 
     /**

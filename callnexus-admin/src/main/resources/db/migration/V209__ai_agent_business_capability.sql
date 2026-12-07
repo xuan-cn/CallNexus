@@ -1,4 +1,4 @@
-zxsCREATE TABLE IF NOT EXISTS cc_ai_agent_business_capability (
+CREATE TABLE IF NOT EXISTS cc_ai_agent_business_capability (
     ai_agent_id BIGINT NOT NULL,
     tenant_id VARCHAR(20) NOT NULL DEFAULT '000000',
     workflow_version_id BIGINT NOT NULL,
