@@ -588,6 +588,15 @@ public class WaterIntegrationService {
         if (!StringUtils.hasText(ext) && local != null) {
             ext = local.getExternalTicketNo();
         }
+        // 从未推送：无本地 dispatch、无二级单号 → 不查远端/不 MOCK 造单，避免打开处理页就被写成「待签收」
+        if (local == null && !StringUtils.hasText(ext)) {
+            Ticket ticket = findTicketByNo(ticketNo);
+            if (ticket != null && StringUtils.hasText(ticket.getExternalTicketNo())) {
+                ext = ticket.getExternalTicketNo();
+            } else {
+                return null;
+            }
+        }
         WaterDtos.DispatchStatusView remote = isMock(config)
             ? (local != null ? toDispatchView(local) : mockClient.ticketStatus(ticketNo, ext))
             : httpClient.ticketStatus(config, ticketNo, ext);

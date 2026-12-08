@@ -2,6 +2,7 @@ package org.dromara.customer.ticket.mapper;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
+import com.baomidou.mybatisplus.core.toolkit.Constants;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -84,6 +85,32 @@ public interface TicketMapper extends BaseMapperPlus<Ticket, Ticket> {
     default Page<Ticket> selectDataScopePage(Page<Ticket> page, Wrapper<Ticket> wrapper) {
         return selectPage(page, wrapper);
     }
+
+    /** 工单列表默认排序分页（ORDER BY 在 TicketMapper.xml） */
+    @DataPermission({
+        @DataColumn(key = "deptName", value = "create_dept"),
+        @DataColumn(key = "userName", value = "create_by")
+    })
+    Page<Ticket> selectDataScopePageOrdered(@Param("page") Page<Ticket> page,
+                                            @Param(Constants.WRAPPER) Wrapper<Ticket> queryWrapper);
+
+    /** 未登录场景：带默认排序的分页 */
+    Page<Ticket> selectPageOrdered(@Param("page") Page<Ticket> page,
+                                   @Param(Constants.WRAPPER) Wrapper<Ticket> queryWrapper);
+
+    /**
+     * 带二级「当前节点」条件的分页。
+     * filterMode：READY_CLOSE_VISIT | NOT_PUSHED | EXACT；节点文案由 Java 常量传入，XML 不写死中文。
+     */
+    @DataPermission({
+        @DataColumn(key = "deptName", value = "create_dept"),
+        @DataColumn(key = "userName", value = "create_by")
+    })
+    Page<Ticket> selectDataScopePageByDispatch(@Param("page") Page<Ticket> page,
+                                               @Param(Constants.WRAPPER) Wrapper<Ticket> queryWrapper,
+                                               @Param("filterMode") String filterMode,
+                                               @Param("exactStatus") String exactStatus,
+                                               @Param("readyStatuses") List<String> readyStatuses);
 
     @DataPermission({
         @DataColumn(key = "deptName", value = "create_dept"),
