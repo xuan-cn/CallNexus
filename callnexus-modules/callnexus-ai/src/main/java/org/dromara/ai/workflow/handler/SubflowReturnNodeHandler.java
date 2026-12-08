@@ -18,12 +18,13 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class SubflowReturnNodeHandler implements AiWorkflowNodeHandler {
     public static final String SCENE = "BUSINESS_SUBFLOW";
+    public static final String VOICE_CHANNEL = "VOICE_SUBFLOW";
     public static final String TYPE = "SUBFLOW_RETURN";
     public static final String RESULT_KEY = "workflow.subflowResult";
     public static final String WAIT_STATUS = "WAITING_SUBFLOW_INPUT";
     public static final String WAIT_TYPE = "SUBFLOW_INPUT";
     public static final Set<String> RESUME_NODE_TYPES = Set.of("CONDITION", "SET_VARIABLE");
-    public static final Set<String> PREVIEW_NODES = Set.of("START", "CONDITION", "SET_VARIABLE", TYPE);
+    public static final Set<String> SUPPORTED_NODES = Set.of("START", "CONDITION", "SET_VARIABLE", "DTMF_CAPTURE", SpokenDigitCapture.TYPE, TYPE);
     private static final Set<String> STATUSES = Set.of("SUCCESS", "NOT_FOUND", "TEMP_FAILURE", "HANDOFF_REQUIRED", "NEEDS_INPUT");
     private final AiWorkflowTemplateResolver resolver;
 
@@ -50,7 +51,9 @@ public class SubflowReturnNodeHandler implements AiWorkflowNodeHandler {
 
     @Override
     public AiWorkflowNodeResult execute(AiWorkflowNodeContext context) {
-        if (!"TEST".equals(context.channelType())) throw new ServiceException("业务子流程暂仅支持模拟测试");
+        if (!Set.of("TEST", VOICE_CHANNEL).contains(context.channelType())) {
+            throw new ServiceException("返回主对话仅可用于业务子流程");
+        }
         JsonNode config = context.node().path("config");
         String status = config.path("returnStatus").asText();
         if (!STATUSES.contains(status)) throw new ServiceException("无效的子流程返回状态");

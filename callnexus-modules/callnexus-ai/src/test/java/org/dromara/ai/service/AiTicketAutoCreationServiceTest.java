@@ -123,6 +123,24 @@ class AiTicketAutoCreationServiceTest {
     }
 
     @Test
+    void guidedHangupCreatesWhenFieldsAreCompleteWithoutUsingConfirmationAudit() {
+        var policy = guided("formal", "[]", true);
+        policy.setAfterCreateAction("SUBMIT");
+        when(conversion.convert(any())).thenReturn(99L);
+        assertThat(service.attemptGuidedOnHangup(policy, 10L, "AUTO_FORMAL_SIMPLE")).isEqualTo(99L);
+        verify(conversion).convert(argThat(command -> "formal".equals(command.ticketKind())
+            && "CREATE_ONLY".equals(command.afterCreateAction())));
+    }
+
+    @Test
+    void guidedHangupKeepsIncompleteDraftsAndRespectsSelectedTicketKinds() {
+        assertThat(service.attemptGuidedOnHangup(guided("formal", "[]", true), 10L, "AUTO_SIMPLE")).isNull();
+        assertThat(service.attemptGuidedOnHangup(guided("formal", "[\"content\"]", true), 10L, "AUTO_FORMAL_SIMPLE")).isNull();
+        assertThat(service.attemptGuidedOnHangup(guided("simple", "[]", false), 10L, "AUTO_SIMPLE")).isNull();
+        verify(conversion, never()).convert(any());
+    }
+
+    @Test
     void consultationCreatesOnlySimpleLocalTicketsWithoutCheckingCrossCallDuplicates() {
         var policy = guided("simple", "[]", true);
         policy.setAfterCreateAction("SUBMIT");

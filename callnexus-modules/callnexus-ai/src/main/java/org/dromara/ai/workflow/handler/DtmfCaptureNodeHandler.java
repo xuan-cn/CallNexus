@@ -17,13 +17,14 @@ public class DtmfCaptureNodeHandler implements AiWorkflowNodeHandler {
 
     @Override
     public Set<String> nodeTypes() {
-        return Set.of(TYPE);
+        return Set.of(TYPE, SpokenDigitCapture.TYPE);
     }
 
     @Override
     public AiWorkflowNodeResult execute(AiWorkflowNodeContext context) {
         config(context.node().path("config"));
-        return new AiWorkflowNodeResult(TYPE, null, "等待客户按键", null, Map.of());
+        String type = context.node().path("type").asText();
+        return new AiWorkflowNodeResult(type, null, TYPE.equals(type) ? "等待客户按键" : "等待口述数字", null, Map.of());
     }
 
     public static Config config(JsonNode value) {

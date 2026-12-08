@@ -32,6 +32,8 @@ public final class GuidedTurnRouting {
             + "影响通行|井盖.{0,3}(?:没|丢|缺)|报修|漏水|没水|没来水|停水|欠费");
     private static final Pattern STANDALONE_LANDMARK = Pattern.compile(
         "^(?:在|就在)?[\\p{IsHan}A-Za-z0-9]{2,32}(?:附近|旁边|对面|门口)[。！!\\s]*$");
+    private static final Pattern STANDALONE_AREA = Pattern.compile(
+        "^(?:属于|是在|就是|在|是)?[\\p{IsHan}A-Za-z0-9]{1,16}(?:区|片区)(?:啊|呀|吧)?[。！!\\s]*$");
 
     private GuidedTurnRouting() {
     }
@@ -43,12 +45,18 @@ public final class GuidedTurnRouting {
         String text = speech.strip();
         if (LIVE_QUERY.matcher(text).find()) return Path.LIVE_QUERY;
         if (PROCEDURE.matcher(text).matches()) return Path.PROCEDURE;
+        if (ACKNOWLEDGEMENT.matcher(text).matches()) return Path.MODEL_NO_KNOWLEDGE;
         if (collecting && !KNOWLEDGE_REQUEST.matcher(text).find() && !BUSINESS_SHIFT.matcher(text).find()
-            && (FIELD_ANSWER.matcher(text).matches() || CORRECTION.matcher(text).find()
-                || ACKNOWLEDGEMENT.matcher(text).matches())) {
+            && (FIELD_ANSWER.matcher(text).matches() || CORRECTION.matcher(text).find())) {
             return Path.MODEL_NO_KNOWLEDGE;
         }
         return Path.KNOWLEDGE_RETRIEVAL;
+    }
+
+    public static boolean skipCapabilityForStandaloneSpeech(String speech) {
+        if (speech == null) return false;
+        String text = speech.strip();
+        return ACKNOWLEDGEMENT.matcher(text).matches() || PROCEDURE.matcher(text).matches();
     }
 
     static boolean isOnlyLandmark(String speech) {
@@ -57,5 +65,14 @@ public final class GuidedTurnRouting {
             && !CORRECTION.matcher(speech).find()
             && !speech.matches(".*(?:想去|要去|请去|能去|找不到|不知道|不在).*")
             && STANDALONE_LANDMARK.matcher(speech.strip()).matches();
+    }
+
+    public static boolean answersLocationQuestion(String speech, String previousReply) {
+        if (speech == null || !GuidedIntake.asksLocation(previousReply)) return false;
+        String text = speech.strip().replaceFirst("^(?:嗯|呃|啊)[，,、\\s]*", "");
+        if (KNOWLEDGE_REQUEST.matcher(text).find() || BUSINESS_SHIFT.matcher(text).find()
+            || text.matches(".*(?:查|核实|核查|问|登记|查询|想|咨询|了解).*")) return false;
+        return FIELD_ANSWER.matcher(text).matches() || isOnlyLandmark(text) || STANDALONE_AREA.matcher(text).matches()
+            || text.matches("[\\p{IsHan}A-Za-z0-9]{2,32}(?:小区|花园|社区|苑|村|街|路)[\\p{IsHan}A-Za-z0-9号栋室单元\\s-]{0,28}[。！!]*");
     }
 }

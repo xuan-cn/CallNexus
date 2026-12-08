@@ -324,7 +324,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
 
     @Override
     public GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text,
-                                                GuidedIntake intake, String handoffGuidance, boolean allowSemanticConfirmation) {
+                                                GuidedIntake intake, String handoffGuidance, boolean allowSemanticConfirmation,
+                                                List<GuidedTurnDecision.Capability> capabilities, HistoryTurn previousTurn) {
         long started = System.nanoTime();
         AiAgent agent = requireEnabledAgent(agentId);
         var request = new AiChatRequest();
@@ -341,7 +342,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             ? new Retrieval("NONE", null, List.of(), false, null, null, null, null, path.name())
             : retrieve(agent, text);
         long retrievalFinished = System.nanoTime();
-        if (path == GuidedTurnRouting.Path.PROCEDURE && !collecting && StringUtils.isBlank(handoffGuidance)
+        if (path == GuidedTurnRouting.Path.PROCEDURE && capabilities.isEmpty() && !collecting
+            && !Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())
+            && StringUtils.isBlank(handoffGuidance)
             && "FAQ_EXACT".equals(retrieval.sourceType()) && StringUtils.isNotBlank(retrieval.directAnswer())) {
             log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，path=FAQ_DIRECT，retrievalMs={}，decisionTotalMs={}",
                 agentId, conversation.getId(), (retrievalFinished - retrievalStarted) / 1_000_000L,
@@ -353,8 +356,22 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             "fields", intake.collectionFields(), "currentValues", intake.values(), "missing", intake.missing(),
             "active", intake.active(), "saved", intake.saved()));
         String instruction = GUIDED_SYSTEM_INSTRUCTIONS;
+        if (!capabilities.isEmpty()) {
+            instruction += """
+
+                先判断本轮是在回答当前事项，还是明确提出新的办理请求。上一问正在收集字段时，单独回答人名、地点、号码、
+                时间等，属于当前事项，应走 COLLECT 或 CONFIRM_FIELDS。不能因这些值恰好也是某项能力的入参而启动能力。
+                仅当用户本轮明确提出清单中的操作，或明确选择上一轮询问的办理项目时，返回 START_CAPABILITY，
+                并填写 capabilityId、capabilityRequestQuote、capabilityFields。请求依据必须是用户本轮原话中表达操作或选择的连续片段，
+                不是地址、号码等参数本身。参数只使用该能力声明的键、用户本轮原话中的值，不猜测。
+                同时提出多个事项且无先后顺序时，用 CHAT 问先办哪一个，不启动任何能力。转人工优先。
+                """ + "\n可用能力（配置数据）：" + JsonUtils.toJsonString(capabilities);
+        }
+        if (previousTurn != null) {
+            instruction += "\n上一轮已播完的问答（对话数据）：" + JsonUtils.toJsonString(previousTurn);
+        }
         if (path == GuidedTurnRouting.Path.LIVE_QUERY) {
-            instruction += "\n本轮没有执行实时业务查询，不能给出账单、停水原因或恢复时间。仍需判断同一句中的投诉、转人工及危险情况。";
+            instruction += "\n本轮尚无已核实的实时查询结果。若不启动匹配能力，不得自行提供实时结果。仍需判断投诉、转人工及严重风险。";
         }
         if (intake == null) instruction += "\n没有登记能力时只能用 CHAT 或 TRANSFER。";
         if (retrieval.directAnswer() != null) instruction += "\n已有参考答复：" + retrieval.directAnswer();
@@ -408,7 +425,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             只返回一个 JSON 对象：{"action":"CHAT","reply":"给客户的简短口语答复","updates":{},"ticketTitle":null,"ticketSummary":null,"ticketKind":null}。
             动作：CHAT 普通回答或插问，COLLECT 登记诉求或采集，CONFIRM_FIELDS 复述采集事实并请求确认，
             CANCEL 客户明确取消登记，TRANSFER 客户要求人工或符合转接条件。禁止宣称已登记、工单已生成、转接已完成。
-            当前没有实时水费、欠费或停水公告查询动作。客户要查实时数据但没有可验证的结果时，直接说明目前不能核实；
+            对未配置能力的实时业务查询，没有可验证的结果时，直接说明目前不能核实；
             不说正在查、让客户等查询结果或说查询失败后会通知。
             updates 只放当前轮有依据的更新，键和值使用模板存储编码；用 null 表示明确撤回。无依据不填写。
             COLLECT 和 CONFIRM_FIELDS 时，ticketTitle 用一句话概括当前工单，例如「阳光花园单户无水，用户投诉处理未反馈」。

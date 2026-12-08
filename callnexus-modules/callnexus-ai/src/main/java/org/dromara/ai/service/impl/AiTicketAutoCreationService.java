@@ -69,6 +69,7 @@ public class AiTicketAutoCreationService {
     }
 
     public static final String CONSULTATION_RETAIN = "GUIDED_CONSULTATION_RETAIN";
+    public static final String HANGUP_RETAIN = "GUIDED_HANGUP_RETAIN";
 
     @Transactional(rollbackFor = Exception.class)
     public Long attemptConsultation(AiTicketPolicy policy, Long draftId) {
@@ -78,6 +79,11 @@ public class AiTicketAutoCreationService {
     @Transactional(rollbackFor = Exception.class)
     public Long attemptGuided(AiTicketPolicy policy, Long draftId, String mode) {
         return attemptGuided(policy, draftId, mode, "GUIDED_CONFIRMED_RETAIN");
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Long attemptGuidedOnHangup(AiTicketPolicy policy, Long draftId, String mode) {
+        return attemptGuided(policy, draftId, mode, HANGUP_RETAIN);
     }
 
     private Long attemptGuided(AiTicketPolicy policy, Long draftId, String mode, String auditAction) {
@@ -93,7 +99,7 @@ public class AiTicketAutoCreationService {
         var kind = draft.getTicketKind();
         if ("formal".equals(kind) && "AUTO_SIMPLE".equals(mode)) return null;
         var reasons = new ArrayList<String>();
-        if (!allowsGuidedKind(mode, kind)) reasons.add("未确认是正式工单还是简易工单");
+        if (!allowsGuidedKind(mode, kind)) reasons.add("办单类型未识别或不在自动建单范围内");
         if (!list(draft.getMissingFieldsJson()).isEmpty()) reasons.add("必填字段尚未齐全");
         if (draft.getCustomerId() == null && !validCallerNumber(draft.getCallerNumber())) reasons.add("缺少有效客户号码");
         var conversion = conversionServices.getIfAvailable();

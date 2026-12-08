@@ -144,7 +144,7 @@ public class AiWorkflowController {
     @GetMapping("/test-executions/{executionId}")
     @SaCheckPermission("callcenter:ai-workflow:test")
     public R<AiWorkflowTestExecutionResponse> testExecution(@PathVariable String executionId) {
-        return R.ok(runtimeService.execution(executionId));
+        return R.ok(runtimeService.testExecution(executionId));
     }
 
     @PostMapping("/test-executions/{executionId}/inputs")
@@ -157,7 +157,7 @@ public class AiWorkflowController {
     @DeleteMapping("/test-executions/{executionId}")
     @SaCheckPermission("callcenter:ai-workflow:test")
     public R<Void> terminateTest(@PathVariable String executionId) {
-        runtimeService.terminate(executionId, "用户结束测试");
+        runtimeService.terminateTest(executionId);
         return R.ok();
     }
 

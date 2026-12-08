@@ -17,6 +17,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
     @Test
+    void onlyHangupWithAutoCreationEnabledCanCreateWithoutConfirmation() {
+        var hangup = AiRealtimeMrcpEventService.GuidedDraftTrigger.HANGUP;
+        var review = AiRealtimeMrcpEventService.GuidedDraftTrigger.REVIEW;
+        assertEquals(hangup, AiRealtimeMrcpEventService.guidedEndTrigger("CHANNEL_HANGUP", false, "AUTO_FORMAL_SIMPLE"));
+        assertEquals(hangup, AiRealtimeMrcpEventService.guidedEndTrigger("CHANNEL_HANGUP_COMPLETE", false, "AUTO_SIMPLE"));
+        assertEquals(review, AiRealtimeMrcpEventService.guidedEndTrigger("CHANNEL_HANGUP", false, "DRAFT_REVIEW"));
+        assertEquals(review, AiRealtimeMrcpEventService.guidedEndTrigger("CHANNEL_HANGUP", true, "AUTO_FORMAL_SIMPLE"));
+        assertEquals(review, AiRealtimeMrcpEventService.guidedEndTrigger("AI_START_FAILED", false, "AUTO_FORMAL_SIMPLE"));
+    }
+    @Test
+    void reusesExistingChannelContextOnlyWhenExplicitIdentifiersAgree() {
+        assertTrue(AiRealtimeMrcpEventService.matchesKnownCall(null, null, null, "call-1", 3L, 5L));
+        assertTrue(AiRealtimeMrcpEventService.matchesKnownCall("call-1", 3L, 5L, "call-1", 3L, 5L));
+        assertFalse(AiRealtimeMrcpEventService.matchesKnownCall("call-2", null, null, "call-1", 3L, 5L));
+        assertFalse(AiRealtimeMrcpEventService.matchesKnownCall(null, 4L, null, "call-1", 3L, 5L));
+        assertFalse(AiRealtimeMrcpEventService.matchesKnownCall(null, null, 9L, "call-1", 3L, 5L));
+    }
+    @Test
     void inboundConsultationDoesNotClassifyOutboundAsInbound() {
         assertTrue(AiRealtimeMrcpEventService.isInboundCall(Map.of("Call-Direction", "inbound")));
         assertFalse(AiRealtimeMrcpEventService.isInboundCall(Map.of("Call-Direction", "inbound", "variable_callnexus_direction", "OUTBOUND")));
@@ -35,6 +53,19 @@ class AiRealtimeMrcpEventServiceTest {
             new GuidedTurnDecision(GuidedTurnDecision.Action.COLLECT, "请问位置", Map.of(), "漏水", "需要报修", null, "formal")));
         assertTrue(AiRealtimeMrcpEventService.isConsultationClosing("好的，谢谢您！"));
         assertFalse(AiRealtimeMrcpEventService.isConsultationClosing("谢谢，我还想投诉"));
+    }
+
+    @Test
+    void keepsTheCompletedConsultationAcrossAnAcknowledgmentButNotAComplaintOrHandoff() {
+        var chat = GuidedTurnDecision.Action.CHAT;
+        var completed = new GuidedTurnDecision(chat, "已回答", Map.of(), "咨询事项", "用户询问办理方式", null, "simple");
+        var acknowledgment = new GuidedTurnDecision(chat, "好的", Map.of(), null, null, null, null);
+        assertEquals(completed, AiRealtimeMrcpEventService.retainConsultationCandidate(completed, acknowledgment));
+        assertNull(AiRealtimeMrcpEventService.retainConsultationCandidate(null, acknowledgment));
+        assertNull(AiRealtimeMrcpEventService.retainConsultationCandidate(completed,
+            new GuidedTurnDecision(GuidedTurnDecision.Action.COLLECT, "请问具体情况", Map.of(), "投诉", "用户要求投诉", null, "formal")));
+        assertNull(AiRealtimeMrcpEventService.retainConsultationCandidate(completed,
+            new GuidedTurnDecision(GuidedTurnDecision.Action.TRANSFER, "转人工", Map.of(), null, null, null, null)));
     }
 
     @Test

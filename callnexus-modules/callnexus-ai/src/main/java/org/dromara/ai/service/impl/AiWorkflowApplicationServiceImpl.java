@@ -1,6 +1,7 @@
 package org.dromara.ai.service.impl;
 
 import org.dromara.ai.workflow.handler.DtmfCaptureNodeHandler;
+import org.dromara.ai.workflow.handler.SpokenDigitCapture;
 import org.dromara.ai.workflow.handler.SubflowReturnNodeHandler;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -56,7 +57,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
     private static final Set<String> SCENE_TYPES = Set.of("VOICE_INBOUND", "VOICE_OUTBOUND", "ONLINE_CHAT", "COMMON", SubflowReturnNodeHandler.SCENE);
     private static final Set<String> BINDING_SCENES = Set.of("VOICE_INBOUND", "VOICE_OUTBOUND", "ONLINE_CHAT");
     private static final Set<String> NODE_TYPES = Set.of(
-        "START", "END", "WAIT_INPUT", DtmfCaptureNodeHandler.TYPE, SubflowReturnNodeHandler.TYPE, "SET_VARIABLE", "CONDITION", "LOOP_LIMIT", "TEMPLATE_REPLY", "DIALOGUE_STEP",
+        "START", "END", "WAIT_INPUT", DtmfCaptureNodeHandler.TYPE, SpokenDigitCapture.TYPE, SubflowReturnNodeHandler.TYPE, "SET_VARIABLE", "CONDITION", "LOOP_LIMIT", "TEMPLATE_REPLY", "DIALOGUE_STEP",
         "KNOWLEDGE_QUERY", "MODEL_REPLY", "INTENT_ROUTE", "SLOT_EXTRACT", "CONFIRM",
         "CUSTOMER_QUERY", "CUSTOMER_UPDATE", "FOLLOW_UP_CREATE", "TICKET_DRAFT_CREATE",
         "TICKET_CREATE", "TICKET_DRAFT_PREPARE", "AUTO_OUTBOUND_WRITEBACK", "DO_NOT_CALL_ADD", "HTTP_REQUEST",
@@ -441,8 +442,8 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             JsonNode config = "INTENT_ROUTE".equals(type)
                 ? effectiveIntentConfig(node.path("config"), commonIntentFallback) : node.path("config");
             int nodeErrorStart = result.getErrors().size();
-            if (SubflowReturnNodeHandler.SCENE.equals(scene) && !SubflowReturnNodeHandler.PREVIEW_NODES.contains(type)) {
-                result.getErrors().add("当前业务子流程仅支持模拟节点：" + id);
+            if (SubflowReturnNodeHandler.SCENE.equals(scene) && !SubflowReturnNodeHandler.SUPPORTED_NODES.contains(type)) {
+                result.getErrors().add("当前业务子流程不支持该节点：" + id);
             }
             if (SubflowReturnNodeHandler.TYPE.equals(type)) {
                 if (!SubflowReturnNodeHandler.SCENE.equals(scene)) result.getErrors().add("返回主对话仅可用于业务子流程：" + id);
@@ -453,7 +454,10 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
                 }
             }
             validateNodeConfig(id, type, config, customVariableKeys, result);
-            if (DtmfCaptureNodeHandler.TYPE.equals(type)) {
+            if (SpokenDigitCapture.TYPE.equals(type) && !SubflowReturnNodeHandler.SCENE.equals(scene)) {
+                result.getErrors().add("语音数字采集仅支持业务子流程");
+            }
+            if (Set.of(DtmfCaptureNodeHandler.TYPE, SpokenDigitCapture.TYPE).contains(type)) {
                 try {
                     if (!customTextVariableKeys.contains(DtmfCaptureNodeHandler.config(config).outputVariable())) {
                         result.getErrors().add("按键采集输出必须选择已定义的文本变量：" + id);
@@ -493,7 +497,8 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
                 result.getErrors().add("返回主对话不能连接后续节点：" + source);
             }
             String condition = edge.path("condition").asText("").trim();
-            if (DtmfCaptureNodeHandler.TYPE.equals(sourceType) && !DtmfCaptureNodeHandler.BRANCHES.contains(condition)) {
+            if ((DtmfCaptureNodeHandler.TYPE.equals(sourceType) || SpokenDigitCapture.TYPE.equals(sourceType))
+                && !DtmfCaptureNodeHandler.BRANCHES.contains(condition)) {
                 result.getErrors().add("按键采集只能连接采集成功或采集超时出口：" + source);
             }
             if (("CONDITION".equals(sourceType) || "INTENT_ROUTE".equals(sourceType) || "LOOP_LIMIT".equals(sourceType) || "DIALOGUE_STEP".equals(sourceType))
@@ -536,7 +541,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
                     result.getErrors().add("续跑节点必须选择本流程的条件判断或记录流程信息节点：" + entry.getKey());
                 }
             }
-            if (DtmfCaptureNodeHandler.TYPE.equals(type)
+            if ((DtmfCaptureNodeHandler.TYPE.equals(type) || SpokenDigitCapture.TYPE.equals(type))
                 && !conditions.getOrDefault(entry.getKey(), Set.of()).containsAll(DtmfCaptureNodeHandler.BRANCHES)) {
                 result.getErrors().add("按键采集需要连接采集成功和采集超时两个出口：" + entry.getKey());
             }

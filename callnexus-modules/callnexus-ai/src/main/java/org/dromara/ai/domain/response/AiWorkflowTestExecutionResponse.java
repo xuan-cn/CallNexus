@@ -17,6 +17,9 @@ public class AiWorkflowTestExecutionResponse {
     private Integer turnNo;
     private String waitingType;
     private String waitingToken;
+    private Integer digitCount;
+    private Integer digitTimeoutSeconds;
+    private String spokenDigitPrompt;
     private List<String> outputMessages = new ArrayList<>();
     private Map<String, Object> variables;
     private List<AiWorkflowNodeTraceResponse> traces = new ArrayList<>();
