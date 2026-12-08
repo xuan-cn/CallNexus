@@ -98,7 +98,7 @@ public class TicketCallbackService {
         TicketResponse readable = tickets.get(ticketId);
         Ticket ticket = lockTicket(ticketId);
         if (ticket == null) throw new ServiceException("工单不存在");
-        requireResolved(ticket.getTicketStatus());
+        // 业务：先回访、回访完成后再办结，不要求工单已办结
         Policy policy = policy(ticket.getTemplateId());
         if (policy != null && "OFF".equals(policy.mode())) throw new ServiceException("该工单模板已关闭回访");
         if (existingCallback(ticketId, null)) {
@@ -130,20 +130,43 @@ public class TicketCallbackService {
     public void savePolicy(Long templateId, PolicyRequest request) {
         FormTemplateResponse template = requireTicketTemplate(templateId);
         if (request.expiryMinutes() <= request.delayMinutes()) throw new ServiceException("有效期必须大于办结后的等待时间");
-        boolean automatic = "AUTO".equals(request.mode());
-        Long taskId = automatic ? request.taskId() : null;
-        if (automatic) {
-            if (!Boolean.TRUE.equals(template.getEnabled())) throw new ServiceException("工单模板未启用");
-            if (taskId == null || lockTask(taskId) == null) throw new ServiceException("请选择专用 AI 自动外呼任务");
+        String mode = normalizePolicyMode(request.mode());
+        boolean automatic = isAutoEnqueueMode(mode);
+        boolean needsTask = needsOutboundTask(mode);
+        Long taskId = needsTask ? request.taskId() : null;
+        if (automatic && !Boolean.TRUE.equals(template.getEnabled())) {
+            throw new ServiceException("工单模板未启用");
+        }
+        if (needsTask) {
+            if (taskId == null || lockTask(taskId) == null) {
+                throw new ServiceException("请选择专用 AI 自动外呼任务");
+            }
         }
         Policy current = policy(templateId);
         boolean allowInboundCaller = automatic && (request.allowInboundCaller() == null
             ? allowsInboundCaller(current) : request.allowInboundCaller());
-        if (current != null && current.mode().equals(request.mode()) && Objects.equals(current.taskId(), taskId)
+        if (current != null && current.mode().equals(mode) && Objects.equals(current.taskId(), taskId)
             && current.delayMinutes() == request.delayMinutes() && current.expiryMinutes() == request.expiryMinutes()
             && current.allowInboundCaller() == allowInboundCaller) return;
-        policies.savePolicy(TenantHelper.getTenantId(), templateId, new Policy(request.mode(), taskId,
+        policies.savePolicy(TenantHelper.getTenantId(), templateId, new Policy(mode, taskId,
             request.delayMinutes(), request.expiryMinutes(), UUID.randomUUID().toString(), LocalDateTime.now(), allowInboundCaller));
+    }
+
+    /** OFF | MANUAL | AUTO | BOTH；旧 MANUAL/AUTO 仍可读，新配置统一写 BOTH。 */
+    private static String normalizePolicyMode(String mode) {
+        String value = mode == null ? "" : mode.trim().toUpperCase();
+        return switch (value) {
+            case "OFF", "MANUAL", "AUTO", "BOTH" -> value;
+            default -> "BOTH";
+        };
+    }
+
+    private static boolean isAutoEnqueueMode(String mode) {
+        return "AUTO".equals(mode) || "BOTH".equals(mode);
+    }
+
+    private static boolean needsOutboundTask(String mode) {
+        return "MANUAL".equals(mode) || "AUTO".equals(mode) || "BOTH".equals(mode);
     }
 
     private FormTemplateResponse requireTicketTemplate(Long templateId) {
@@ -187,7 +210,7 @@ public class TicketCallbackService {
         }
         LocalDateTime cycle = cycle(ticket);
         Policy policy = policy(ticket.getTemplateId());
-        if (policy == null || !"AUTO".equals(policy.mode()) || !cycle.isAfter(policy.enabledSince())
+        if (policy == null || !isAutoEnqueueMode(policy.mode()) || !cycle.isAfter(policy.enabledSince())
             || now.isBefore(cycle.plusMinutes(policy.delayMinutes())) || !now.isBefore(cycle.plusMinutes(policy.expiryMinutes()))
             || existingCallback(ticketId, cycle)) return;
         Contact contact = policies.contact(TenantHelper.getTenantId(), ticketId);
@@ -202,45 +225,78 @@ public class TicketCallbackService {
     }
 
     /**
-     * 咨询/简易工单开启「是否回访」后：登记来电号码并入智能体自动回访。
-     * 模板策略为 AUTO 时走调度延迟；否则有可用智能体外呼任务则立即入队。
+     * 标记智能体回访后一键入队（正式/简易均可）：自动取号并写入外呼任务。
      */
     @Transactional(rollbackFor = Exception.class)
     public void armSimpleAiCallback(Long ticketId) {
+        armAiVisitCallback(ticketId, false);
+    }
+
+    /**
+     * 智能体回访入队：标记智能体后即可入队（先回访、完成后再办结）。
+     *
+     * @param soft 为 true 时缺号码/任务仅跳过，不抛错
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void armAiVisitCallback(Long ticketId, boolean soft) {
         Ticket ticket = lockTicket(ticketId);
         if (ticket == null) {
+            if (soft) return;
             throw new ServiceException("工单不存在");
-        }
-        if (!isSimpleTicket(ticket)) {
-            throw new ServiceException("仅咨询/简易工单支持一键智能回访");
         }
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
             return;
         }
-        requireResolved(ticket.getTicketStatus());
-        String phone = phones.normalize(ticket.getCallerNumber());
+        String phone = pickArmPhone(ticket);
         if (!phones.isValid(phone)) {
-            throw new ServiceException("无有效来电号码，无法自动回访");
+            if (soft) return;
+            throw new ServiceException("无有效回访号码，无法自动回访");
         }
         String tenant = TenantHelper.getTenantId();
         Contact current = policies.contact(tenant, ticketId);
         if (current == null || !phone.equals(current.phone())) {
             policies.saveContact(tenant, ticketId, new Contact(phone, UUID.randomUUID().toString()));
         }
-        Policy policy = policy(ticket.getTemplateId());
-        if (policy != null && "AUTO".equals(policy.mode())) {
-            enqueueAutomatic(ticketId, LocalDateTime.now());
-            return;
-        }
         if (existingCallback(ticketId, cycle(ticket))) {
             return;
         }
-        OutboundTask candidate = firstEligibleTask();
-        OutboundTask task = candidate == null ? null : lockTask(candidate.getId());
+        Policy policy = policy(ticket.getTemplateId());
+        OutboundTask task = null;
+        if (policy != null && policy.taskId() != null) {
+            task = lockTask(policy.taskId());
+            if (task == null) {
+                if (soft) return;
+                throw new ServiceException("回访策略绑定的外呼任务不可用，请在回访策略中重新选择");
+            }
+        } else {
+            OutboundTask candidate = firstEligibleTask();
+            task = candidate == null ? null : lockTask(candidate.getId());
+        }
         if (task == null) {
-            throw new ServiceException("未配置可用的智能体外呼任务，无法自动回访");
+            if (soft) return;
+            throw new ServiceException("未配置可用的智能体外呼任务，请先在回访策略中绑定外呼任务");
         }
         insertMember(ticket, task, phone, null, null, blacklist.check(task.getId(), phone) != null);
+    }
+
+    /** 优先表单回访电话，其次客户/来电等候选号码。 */
+    private String pickArmPhone(Ticket ticket) {
+        TicketResponse readable;
+        try {
+            readable = tickets.get(ticket.getId());
+        } catch (ServiceException ignored) {
+            return phones.normalize(ticket.getCallerNumber());
+        }
+        List<PhoneOption> options = candidates(readable);
+        for (PhoneOption item : options) {
+            if (item.source() != null && item.source().contains("回访")) {
+                return item.phone();
+            }
+        }
+        if (!options.isEmpty()) {
+            return options.get(0).phone();
+        }
+        return phones.normalize(ticket.getCallerNumber());
     }
 
     private boolean isSimpleTicket(Ticket ticket) {
@@ -347,7 +403,7 @@ public class TicketCallbackService {
             return "工单不再处于本次办结状态";
         }
         Policy policy = policy(ticket.getTemplateId());
-        if (policy == null || !"AUTO".equals(policy.mode()) || !member.getCallbackPolicyRevision().equals(policy.revision())) {
+        if (policy == null || !isAutoEnqueueMode(policy.mode()) || !member.getCallbackPolicyRevision().equals(policy.revision())) {
             return "自动回访策略已调整或关闭";
         }
         if (!now.isBefore(member.getCallbackResolvedAt().plusMinutes(policy.expiryMinutes()))) return "自动回访已过有效期";
@@ -363,8 +419,10 @@ public class TicketCallbackService {
         OutboundMember member = new OutboundMember();
         member.setTaskId(task.getId());
         member.setCustomerId(ticket.getCustomerId());
+        // 工单号 + 手机号成对落库，便于名单区分与回写
         member.setCustomerName(ticket.getTicketNo());
         member.setPhoneNumber(phone);
+        member.setPhoneLabel("工单 " + ticket.getTicketNo());
         member.setSourceType(SOURCE);
         member.setSourceId(ticket.getId());
         member.setCallbackResolvedAt(cycle(ticket));
@@ -415,7 +473,7 @@ public class TicketCallbackService {
         Map<String, PhoneOption> result = new LinkedHashMap<>();
         if (values != null && !values.isEmpty()) {
             template.getFields().stream().filter(field -> Boolean.TRUE.equals(field.getEnabled()))
-                .filter(field -> "回访联系电话".equals(field.getFieldName()) || "回访电话".equals(field.getFieldName()))
+                .filter(this::isPhoneLikeField)
                 .forEach(field -> {
                     Object value = values.get(field.getFieldCode());
                     if (value != null) addPhone(result, String.valueOf(value), "工单：" + field.getFieldName());
@@ -424,9 +482,20 @@ public class TicketCallbackService {
         return List.copyOf(result.values());
     }
 
+    /** 回访电话/联系电话/手机号等表单字段 */
+    private boolean isPhoneLikeField(FormTemplateResponse.FieldResponse field) {
+        String name = blankTo(field.getFieldName(), "");
+        if (name.contains("回访") && (name.contains("电话") || name.contains("手机"))) {
+            return true;
+        }
+        return "联系电话".equals(name) || "联系人电话".equals(name)
+            || "手机号".equals(name) || "手机号码".equals(name) || "客户电话".equals(name)
+            || "电话".equals(name);
+    }
+
     private List<PhoneOption> automaticPhones(Long templateId, String sourceCallId, String ticketCaller,
                                                Map<String, Object> values, Policy policy) {
-        if (templateId == null || !"AUTO".equals(modeOf(policy))) return List.of();
+        if (templateId == null || !isAutoEnqueueMode(modeOf(policy))) return List.of();
         FormTemplateResponse template = templates.get(templateId);
         if (!Boolean.TRUE.equals(template.getEnabled()) || template.getBusinessType() != FormBusinessType.TICKET) return List.of();
         List<PhoneOption> formOptions = formPhones(template, values);
@@ -446,11 +515,11 @@ public class TicketCallbackService {
     }
 
     private boolean allowsInboundCaller(Policy policy) {
-        return policy != null && "AUTO".equals(policy.mode()) && policy.allowInboundCaller();
+        return policy != null && isAutoEnqueueMode(policy.mode()) && policy.allowInboundCaller();
     }
 
     private boolean isAutomaticPhone(Ticket ticket, String phone, Policy policy) {
-        if (ticket.getTemplateId() == null || !"AUTO".equals(modeOf(policy)) || !phones.isValid(phone)) return false;
+        if (ticket.getTemplateId() == null || !isAutoEnqueueMode(modeOf(policy)) || !phones.isValid(phone)) return false;
         try {
             return automaticPhones(ticket.getTemplateId(), ticket.getSourceCallId(), ticket.getCallerNumber(),
                 formData.getFormData(FormBusinessType.TICKET, ticket.getId()), policy)
@@ -522,7 +591,7 @@ public class TicketCallbackService {
 
     public record Request(@NotNull Long taskId, @NotBlank String phone, boolean confirmed) {}
     public record ContactRequest(String phone, @NotNull Boolean confirmed) {}
-    public record PolicyRequest(@NotBlank @Pattern(regexp = "OFF|MANUAL|AUTO") String mode, Long taskId,
+    public record PolicyRequest(@NotBlank @Pattern(regexp = "OFF|MANUAL|AUTO|BOTH") String mode, Long taskId,
                                 @Min(0) @Max(10080) int delayMinutes, @Min(1) @Max(43200) int expiryMinutes,
                                 Boolean allowInboundCaller) {}
     public record PolicySettings(String mode, String taskId, int delayMinutes, int expiryMinutes, boolean allowInboundCaller,

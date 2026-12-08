@@ -27,10 +27,10 @@ public final class WaterVisitSupport {
     public static String modeLabel(String visitMode) {
         String mode = visitMode == null ? "" : visitMode.trim().toUpperCase();
         return switch (mode) {
-            case "MANUAL" -> "人工回访";
-            case "AI" -> "智能回访";
-            case "NONE" -> "暂不回访";
-            default -> "未指定";
+            case "MANUAL" -> "\u4eba\u5de5\u56de\u8bbf";
+            case "AI" -> "\u667a\u80fd\u56de\u8bbf";
+            case "NONE" -> "\u6682\u4e0d\u56de\u8bbf";
+            default -> "\u672a\u6307\u5b9a";
         };
     }
 

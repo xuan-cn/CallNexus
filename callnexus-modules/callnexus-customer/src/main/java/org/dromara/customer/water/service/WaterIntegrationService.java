@@ -20,6 +20,7 @@ import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketProcessEvent;
 import org.dromara.customer.ticket.domain.TicketStatus;
+import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketRoutingService;
@@ -37,6 +38,7 @@ import org.dromara.customer.water.support.WaterDefaults;
 import org.dromara.customer.water.support.WaterVisitSupport;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.redisson.api.RedissonClient;
@@ -75,10 +77,12 @@ public class WaterIntegrationService {
     private final WaterMockClient mockClient;
     private final WaterHttpClient httpClient;
     private final WaterVisitPolicyService waterVisitPolicyService;
+    private final WaterOutageService waterOutageService;
     private final WaterVisitLexicon waterVisitLexicon;
     private final TicketRoutingService ticketRoutingService;
     private final JdbcTemplate jdbc;
     private final RedissonClient redis;
+    private final ApplicationEventPublisher eventPublisher;
     @Value("${callnexus.ticket.auto.dispatch.enabled:false}")
     private boolean autoDispatchEnabled;
 
@@ -308,6 +312,13 @@ public class WaterIntegrationService {
 
     public WaterDtos.OutageResult outage(String accountNo, WaterDtos.QueryContext ctx) {
         long start = System.currentTimeMillis();
+        WaterDtos.OutageResult local = waterOutageService.findActiveForAccount(accountNo);
+        if (local != null && Boolean.TRUE.equals(local.getHasOutage())) {
+            writeQueryLog("outage", ctx == null ? null : ctx.getPhone(), accountNo,
+                ctx, "HAS_OUTAGE_LOCAL", true, (int) (System.currentTimeMillis() - start),
+                Map.of("hasOutage", true, "source", "local"));
+            return local;
+        }
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "outage");
         WaterDtos.OutageResult result = isMock(config)
@@ -655,6 +666,7 @@ public class WaterIntegrationService {
                 case "billing" -> billing(param(params, "accountNo", "0101028831"),
                     param(params, "channel", "CALLCENTER"), null);
                 case "outage" -> outage(param(params, "accountNo", "0101028831"), null);
+                case "outageMap" -> waterOutageService.mapUrl();
                 case "departments" -> departments();
                 case "departmentSuggest" -> {
                     WaterDtos.DepartmentSuggestRequest req = new WaterDtos.DepartmentSuggestRequest();
@@ -801,12 +813,13 @@ public class WaterIntegrationService {
         if (ticket != null) {
             entity.setTicketId(ticket.getId());
             String status = entity.getDispatchStatus();
-            boolean reported = StringUtils.hasText(status) && status.contains("上报");
-            boolean closedLike = "办结".equals(status) || "已办结".equals(status);
+            boolean closedLike = org.dromara.customer.water.domain.WaterDispatchStatuses.isClosed(status);
+            // 二级状态到达配置节点后，配置的判定字段有值再走智能体分流
+            boolean stageReady = waterVisitPolicyService.isVisitTriggerReady(status);
             boolean shouldSuggest = WaterVisitSupport.isVisitUnset(ticket.getVisitMode())
-                && ((waterVisitPolicyService.isTriggerOnReport() && (reported || closedLike))
-                    || (waterVisitPolicyService.isTriggerOnResolved() && closedLike));
-            WaterVisitPolicyDtos.DecisionView decision = shouldSuggest ? waterVisitPolicyService.decide(ticket) : null;
+                && stageReady
+                && waterVisitPolicyService.hasJudgeFieldValue(entity);
+            WaterVisitPolicyDtos.DecisionView decision = shouldSuggest ? waterVisitPolicyService.decide(ticket, entity) : null;
             String visitMode = decision == null ? null : WaterVisitSupport.normalizeChannel(decision.getChannel());
             LambdaUpdateWrapper<Ticket> ticketUpdate = new LambdaUpdateWrapper<Ticket>()
                 .eq(Ticket::getId, ticket.getId())
@@ -815,14 +828,22 @@ public class WaterIntegrationService {
                 ticketUpdate.set(Ticket::getVisitMode, visitMode);
                 appendAutoVisitEvent(ticket, visitMode, decision.getReason(), status);
             }
-            if (("办结".equals(status) || "已办结".equals(status))
+            boolean becomingResolved = closedLike
                 && ticket.getTicketStatus() != null
                 && ticket.getTicketStatus() != org.dromara.customer.ticket.domain.TicketStatus.CLOSED
-                && ticket.getTicketStatus() != org.dromara.customer.ticket.domain.TicketStatus.RESOLVED) {
+                && ticket.getTicketStatus() != org.dromara.customer.ticket.domain.TicketStatus.RESOLVED;
+            if (becomingResolved) {
                 ticketUpdate.set(Ticket::getTicketStatus, org.dromara.customer.ticket.domain.TicketStatus.RESOLVED)
                     .set(Ticket::getResolvedAt, now);
             }
             ticketMapper.update(null, ticketUpdate);
+            // 上报节点判定为智能体后即可入队；办结时若尚未入队再补一次（幂等）
+            String armedMode = visitMode != null ? visitMode : ticket.getVisitMode();
+            boolean shouldArmAi = armedMode != null && "AI".equalsIgnoreCase(armedMode.trim())
+                && (visitMode != null || becomingResolved);
+            if (shouldArmAi) {
+                eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
+            }
         }
         if (insert) {
             dispatchMapper.insert(entity);
@@ -1187,10 +1208,11 @@ public class WaterIntegrationService {
         event.setTicketId(ticket.getId());
         event.setTicketNo(ticket.getTicketNo());
         event.setEventType("VISIT");
-        event.setTitle("回访分流（策略自动）");
-        event.setContent("对接状态「" + (StringUtils.hasText(dispatchStatus) ? dispatchStatus : "-")
-            + "」触发建议：" + WaterVisitSupport.modeLabel(visitMode)
-            + (StringUtils.hasText(reason) ? "。" + reason : ""));
+        event.setTitle("\u56de\u8bbf\u5206\u6d41\uff08\u7b56\u7565\u81ea\u52a8\uff09");
+        // 客户可见仅保留分流结论；判定细节（字段名/模型推理）只进 extraJson
+        event.setContent("\u5bf9\u63a5\u72b6\u6001\u300c"
+            + (StringUtils.hasText(dispatchStatus) ? dispatchStatus : "-")
+            + "\u300d\u89e6\u53d1\u5efa\u8bae\uff1a" + WaterVisitSupport.modeLabel(visitMode));
         event.setExtraJson(JsonUtils.toJsonString(Map.of(
             "visitMode", visitMode,
             "auto", true,
@@ -1198,7 +1220,7 @@ public class WaterIntegrationService {
             "dispatchStatus", dispatchStatus == null ? "" : dispatchStatus
         )));
         event.setOperatorId(0L);
-        event.setOperatorName("系统");
+        event.setOperatorName("\u7cfb\u7edf");
         ticketProcessEventMapper.insert(event);
     }
 }

@@ -35,6 +35,7 @@
                 AND EXISTS (
                     SELECT 1 FROM cc_water_ticket_dispatch d
                     WHERE d.ticket_id = cc_ticket.id
+                      AND d.deleted = 0
                       AND d.dispatch_status IN
                       <foreach collection="readyStatuses" item="status" open="(" separator="," close=")">
                           #{status}
@@ -46,6 +47,7 @@
                 AND NOT EXISTS (
                     SELECT 1 FROM cc_water_ticket_dispatch d
                     WHERE d.ticket_id = cc_ticket.id
+                      AND d.deleted = 0
                       AND d.dispatch_status IS NOT NULL
                       AND TRIM(d.dispatch_status) &lt;&gt; ''
                 )
@@ -54,6 +56,7 @@
                 AND EXISTS (
                     SELECT 1 FROM cc_water_ticket_dispatch d
                     WHERE d.ticket_id = cc_ticket.id
+                      AND d.deleted = 0
                       AND d.dispatch_status = #{exactStatus}
                 )
             </when>

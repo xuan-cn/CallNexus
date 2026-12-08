@@ -14,6 +14,7 @@ public final class WaterDefaults {
         list.add(endpoint("accountByPhone", "手机号查户号", "/account-by-phone", "平台→客户"));
         list.add(endpoint("billing", "水费查询", "/billing", "平台→客户"));
         list.add(endpoint("outage", "停水信息", "/outage", "平台→客户"));
+        list.add(endpoint("outageMap", "计划停水地图", "", "二级天地图入口"));
         list.add(endpoint("accountProfile", "用户基础信息", "/account-profile", "平台→客户"));
         list.add(endpoint("departments", "转办部门树", "/departments", "平台→客户"));
         list.add(endpoint("departmentSuggest", "转办部门建议", "/departments/suggest", "平台→客户"));

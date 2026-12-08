@@ -425,7 +425,12 @@ public class AutoOutboundTaskServiceImpl implements AutoOutboundTaskService {
         Page<OutboundMember> page = memberMapper.selectPage(pageQuery.build(), new LambdaQueryWrapper<OutboundMember>()
             .eq(OutboundMember::getTaskId, taskId)
             .eq(StringUtils.isNotBlank(status), OutboundMember::getStatus, status)
-            .like(StringUtils.isNotBlank(phoneNumber), OutboundMember::getPhoneNumber, phoneNumber)
+            .and(StringUtils.isNotBlank(phoneNumber), w -> w
+                .like(OutboundMember::getPhoneNumber, phoneNumber)
+                .or()
+                .like(OutboundMember::getCustomerName, phoneNumber)
+                .or()
+                .like(OutboundMember::getPhoneLabel, phoneNumber))
             .orderByDesc(OutboundMember::getCreateTime));
         List<AutoOutboundMemberResponse> responses = page.getRecords().stream().map(this::toMemberResponse).toList();
         if (!responses.isEmpty()) {
@@ -566,7 +571,7 @@ public class AutoOutboundTaskServiceImpl implements AutoOutboundTaskService {
 
     private void requireNoTicketCallbacks(Long taskId) {
         if (callbackPolicies.countAutomaticPolicies(TenantHelper.getTenantId(), taskId) > 0) {
-            throw new ServiceException("该任务已绑定工单自动回访策略，不支持删除、重跑或导入普通名单");
+            throw new ServiceException("该任务已绑定工单回访策略，不支持删除、重跑或导入普通名单");
         }
         if (memberMapper.selectCount(new LambdaQueryWrapper<OutboundMember>().eq(OutboundMember::getTaskId, taskId)
             .eq(OutboundMember::getSourceType, TicketCallbackService.SOURCE)) > 0) {
@@ -638,6 +643,7 @@ public class AutoOutboundTaskServiceImpl implements AutoOutboundTaskService {
         response.setPhoneNumber(member.getPhoneNumber());
         response.setCustomerPhoneId(member.getCustomerPhoneId());
         response.setPhoneLabel(member.getPhoneLabel());
+        response.setSourceType(member.getSourceType());
         response.setSourceId(member.getSourceId());
         response.setSourceImportTaskId(member.getSourceImportTaskId());
         response.setSourceImportBatchId(member.getSourceImportBatchId());
@@ -645,6 +651,9 @@ public class AutoOutboundTaskServiceImpl implements AutoOutboundTaskService {
         response.setAttemptCount(member.getAttemptCount());
         response.setBlockedReason(member.getBlockedReason());
         response.setCreateTime(member.getCreateTime());
+        if ("TICKET_CALLBACK".equals(member.getSourceType())) {
+            response.setTicketNo(member.getCustomerName());
+        }
         return response;
     }
 

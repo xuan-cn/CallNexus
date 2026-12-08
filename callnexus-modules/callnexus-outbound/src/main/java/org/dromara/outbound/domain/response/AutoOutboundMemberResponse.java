@@ -10,9 +10,12 @@ public class AutoOutboundMemberResponse {
     private Long id;
     private Long customerId;
     private String customerName;
+    /** 工单回访时为工单编号，与 phoneNumber 一一对应 */
+    private String ticketNo;
     private String phoneNumber;
     private Long customerPhoneId;
     private String phoneLabel;
+    private String sourceType;
     private Long sourceId;
     private Long sourceImportTaskId;
     private Long sourceImportBatchId;

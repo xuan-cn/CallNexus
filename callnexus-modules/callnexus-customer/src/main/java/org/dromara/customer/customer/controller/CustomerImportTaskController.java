@@ -2,6 +2,7 @@ package org.dromara.customer.customer.controller;
 
 import cn.dev33.satoken.annotation.SaCheckLogin;
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -48,13 +49,21 @@ public class CustomerImportTaskController {
     private final CustomerApplicationService customerService;
 
     @GetMapping
-    @SaCheckPermission("callcenter:customer-import-task:list")
+    @SaCheckPermission(value = {
+        "callcenter:customer-import-task:list",
+        "callcenter:auto-outbound-task:query",
+        "callcenter:auto-outbound-task:update"
+    }, mode = SaMode.OR)
     public TableDataInfo<CustomerImportTaskResponse> page(CustomerImportTaskQuery query, PageQuery pageQuery) {
         return taskService.page(query, pageQuery);
     }
 
     @GetMapping("/{taskId}")
-    @SaCheckPermission("callcenter:customer-import-task:list")
+    @SaCheckPermission(value = {
+        "callcenter:customer-import-task:list",
+        "callcenter:auto-outbound-task:query",
+        "callcenter:auto-outbound-task:update"
+    }, mode = SaMode.OR)
     public R<CustomerImportTaskResponse> get(@PathVariable Long taskId) {
         return R.ok(taskService.get(taskId));
     }
@@ -111,7 +120,11 @@ public class CustomerImportTaskController {
     }
 
     @GetMapping("/{taskId}/batches")
-    @SaCheckPermission("callcenter:customer-import-task:list")
+    @SaCheckPermission(value = {
+        "callcenter:customer-import-task:list",
+        "callcenter:auto-outbound-task:query",
+        "callcenter:auto-outbound-task:update"
+    }, mode = SaMode.OR)
     public TableDataInfo<CustomerImportBatchResponse> batches(
         @PathVariable Long taskId,
         CustomerImportBatchQuery query,

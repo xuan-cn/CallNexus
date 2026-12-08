@@ -40,6 +40,9 @@ import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
 import org.dromara.customer.water.service.WaterVisitPolicyService;
 import org.dromara.customer.water.support.WaterVisitSupport;
 import org.dromara.call.service.CallBusinessAssociationService;
+import org.dromara.common.tenant.helper.TenantHelper;
+import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.annotation.Transactional;
@@ -76,6 +79,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private final WaterTicketDispatchMapper waterTicketDispatchMapper;
     private final TicketProcessEventMapper ticketProcessEventMapper;
     private final WaterVisitPolicyService waterVisitPolicyService;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
@@ -315,6 +319,17 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setResolvedAt(resolvedAt);
         ticketDeadlineService.complete(ticket, resolvedAt);
         ticketMapper.updateById(ticket);
+        publishAiVisitArmIfNeeded(ticket);
+    }
+
+    private void publishAiVisitArmIfNeeded(Ticket ticket) {
+        if (ticket == null || ticket.getId() == null) {
+            return;
+        }
+        if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+            return;
+        }
+        eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
     }
 
     /** 正式交办单需二级环节到「上报」（或已办结）后方可本侧办结；简易/反馈不限制 */
@@ -379,7 +394,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     /**
      * 正式单且策略开启时：
      * - 必须先选人工/智能回访（不能仍是 NONE/空）
-     * - 人工回访须已登记结果（DONE）；智能体回访在办结后外呼，办结前仅要求已分流
+     * - 人工/智能体均须回访完成（DONE）后再办结
      */
     private void assertVisitBeforeCloseIfRequired(Ticket ticket) {
         if (!WaterVisitSupport.isFormalTicket(ticket) || !waterVisitPolicyService.requireVisitBeforeClose()) {
@@ -389,11 +404,12 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (!StringUtils.hasText(mode) || "NONE".equals(mode)) {
             throw new ServiceException("当前策略要求正式单先完成回访分流（人工/智能），再办结或关闭");
         }
-        if ("MANUAL".equals(mode)) {
-            String status = resolveVisitStatus(ticket.getVisitMode(), ticket.getVisitStatus(), ticket.getAiSatisfaction());
-            if (!"DONE".equals(status)) {
-                throw new ServiceException("当前策略要求正式单人工回访先登记结果（满意度/意见），再办结或关闭");
+        String status = resolveVisitStatus(ticket.getVisitMode(), ticket.getVisitStatus(), ticket.getAiSatisfaction());
+        if (!"DONE".equals(status)) {
+            if ("AI".equals(mode)) {
+                throw new ServiceException("当前策略要求正式单智能体回访完成后再办结或关闭");
             }
+            throw new ServiceException("当前策略要求正式单人工回访先登记结果（满意度/意见），再办结或关闭");
         }
     }
 

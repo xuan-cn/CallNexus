@@ -46,11 +46,22 @@ public class TicketCallbackController {
         return R.ok(service.enqueue(id, request));
     }
 
-    /** 咨询/简易工单开启回访后：登记号码并入智能体自动回访 */
+    /** 智能体回访一键入队：自动取号并写入外呼任务（正式/简易均可） */
     @PostMapping("/arm-simple")
     @SaCheckPermission("callcenter:ticket:create")
     public R<Void> armSimple(@PathVariable Long id) {
         service.armSimpleAiCallback(id);
+        return R.ok();
+    }
+
+    /** 工单处理页：标记智能体后自动入队 */
+    @PostMapping("/arm")
+    @SaCheckPermission(value = {
+        "callcenter:ticket:create",
+        "callcenter:auto-outbound-task:execute"
+    }, mode = cn.dev33.satoken.annotation.SaMode.OR)
+    public R<Void> arm(@PathVariable Long id) {
+        service.armAiVisitCallback(id, false);
         return R.ok();
     }
 }

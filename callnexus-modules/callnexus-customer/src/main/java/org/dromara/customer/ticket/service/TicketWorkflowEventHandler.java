@@ -5,9 +5,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.dromara.common.core.domain.event.ProcessEvent;
 import org.dromara.common.core.domain.event.ProcessTaskEvent;
 import org.dromara.common.core.enums.BusinessStatusEnum;
+import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
+import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
@@ -23,6 +26,7 @@ public class TicketWorkflowEventHandler {
 
     private final TicketMapper ticketMapper;
     private final TicketDeadlineService ticketDeadlineService;
+    private final ApplicationEventPublisher eventPublisher;
 
     @EventListener
     public void handleProcessEvent(ProcessEvent event) {
@@ -30,6 +34,7 @@ public class TicketWorkflowEventHandler {
         if (ticket == null) {
             return;
         }
+        TicketStatus before = ticket.getTicketStatus();
         ticket.setFlowInstanceId(event.getInstanceId());
         ticket.setProcessStatus(event.getStatus());
         ticket.setCurrentNodeCode(event.getNodeCode());
@@ -41,6 +46,10 @@ public class TicketWorkflowEventHandler {
             applyBusinessStatus(ticket, event.getStatus());
         }
         ticketMapper.updateById(ticket);
+        if (before != TicketStatus.RESOLVED && ticket.getTicketStatus() == TicketStatus.RESOLVED
+            && ticket.getVisitMode() != null && "AI".equalsIgnoreCase(ticket.getVisitMode().trim())) {
+            eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
+        }
         log.info("工单流程状态已同步，ticketId={}，flowCode={}，processStatus={}，ticketStatus={}，nodeCode={}",
             ticket.getId(), event.getFlowCode(), event.getStatus(), ticket.getTicketStatus(), event.getNodeCode());
     }

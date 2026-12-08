@@ -1,6 +1,7 @@
 package org.dromara.agent.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.agent.domain.request.*;
@@ -20,7 +21,11 @@ public class AgentController {
     private final AgentApplicationService applicationService;
 
     @GetMapping
-    @SaCheckPermission("callcenter:agent:list")
+    @SaCheckPermission(value = {
+        "callcenter:agent:list",
+        "callcenter:auto-outbound-task:query",
+        "callcenter:auto-outbound-task:update"
+    }, mode = SaMode.OR)
     public TableDataInfo<AgentResponse> page(AgentPageQuery query, PageQuery pageQuery) {
         return applicationService.page(query, pageQuery);
     }

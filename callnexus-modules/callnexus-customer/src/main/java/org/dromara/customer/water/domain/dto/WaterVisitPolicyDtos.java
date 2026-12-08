@@ -5,6 +5,7 @@ import lombok.Data;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public final class WaterVisitPolicyDtos {
     private WaterVisitPolicyDtos() {
@@ -19,9 +20,21 @@ public final class WaterVisitPolicyDtos {
     @Data
     public static class PolicyView {
         private Boolean aiEnabled;
+        /** 分流判定用智能体 */
+        private Long aiAgentId;
         private List<ConditionItem> conditions = new ArrayList<>();
-        /** REPORT | RESOLVED */
+        /** 兼容旧字段 REPORT | RESOLVED */
         private String triggerStage;
+        /** 二级触发分流节点，如：上报 */
+        private String triggerStatus;
+        /** 可选触发节点（来自二级流程常量） */
+        private List<String> triggerStatusOptions = new ArrayList<>();
+        /** @deprecated 兼容旧单字段 */
+        private String judgeField;
+        /** 分流判定主依据字段（可多选） */
+        private List<String> judgeFields = new ArrayList<>();
+        /** 可选判定字段 [{value,label}] */
+        private List<Map<String, String>> judgeFieldOptions = new ArrayList<>();
         private Boolean simpleDefaultCallback;
         private Boolean requireVisitBeforeClose;
         /** 字典 water_visit_sample_condition，供页面快捷芯片 */
@@ -32,9 +45,16 @@ public final class WaterVisitPolicyDtos {
     public static class PolicySaveRequest {
         @NotNull
         private Boolean aiEnabled;
+        private Long aiAgentId;
         private List<ConditionItem> conditions = new ArrayList<>();
-        /** REPORT | RESOLVED */
+        /** 兼容旧字段 REPORT | RESOLVED */
         private String triggerStage;
+        /** 二级触发分流节点，如：上报 */
+        private String triggerStatus;
+        /** @deprecated 兼容旧单字段 */
+        private String judgeField;
+        /** 分流判定主依据字段（可多选） */
+        private List<String> judgeFields;
         private Boolean simpleDefaultCallback;
         private Boolean requireVisitBeforeClose;
     }

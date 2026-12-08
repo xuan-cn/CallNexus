@@ -7,12 +7,14 @@ import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.satoken.utils.LoginHelper;
+import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketProcessEvent;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
 import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
+import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
@@ -25,6 +27,7 @@ import org.dromara.customer.water.mapper.WaterTicketSecondaryOpMapper;
 import org.dromara.customer.water.service.WaterIntegrationService;
 import org.dromara.customer.water.service.WaterVisitPolicyService;
 import org.dromara.customer.water.support.WaterVisitSupport;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -51,6 +54,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private final WaterIntegrationService waterIntegrationService;
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final TicketApplicationService ticketApplicationService;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -402,6 +406,9 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         ticketMapper.updateById(ticket);
         String content = firstNonBlank(request.getContent(), "回访方式：" + visitModeLabel(mode));
         appendEvent(ticket, "VISIT", "回访分流", content, Map.of("visitMode", mode, "visitStatus", ticket.getVisitStatus()));
+        if ("AI".equals(mode)) {
+            eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
+        }
         return ticketApplicationService.get(ticket.getId());
     }
 

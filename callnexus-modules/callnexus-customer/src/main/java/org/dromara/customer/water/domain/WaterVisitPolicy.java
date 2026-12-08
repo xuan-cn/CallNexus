@@ -16,10 +16,18 @@ public class WaterVisitPolicy extends TenantEntity {
     private Long id;
     /** 智能体回访总开关 */
     private Boolean aiEnabled;
+    /** 分流判定使用的 AI 机器人（取其聊天模型） */
+    private Long aiAgentId;
     /** [{id,text}] */
     private String conditionsJson;
-    /** REPORT | RESOLVED */
+    /** 兼容旧字段 REPORT | RESOLVED */
     private String triggerStage;
+    /** 二级触发分流节点，如：上报 / 办结 */
+    private String triggerStatus;
+    /** 兼容旧单字段，如 handleResult */
+    private String judgeField;
+    /** 分流判定主依据字段 JSON 数组，如 ["handleResult","handleMeasure"] */
+    private String judgeFieldsJson;
     /** 咨询/简易默认是否回访 */
     private Boolean simpleDefaultCallback;
     /** 正式单是否要求回访后再关闭 */

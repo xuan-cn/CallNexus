@@ -1,0 +1,119 @@
+package org.dromara.customer.water.domain.dto;
+
+import cn.idev.excel.annotation.ExcelProperty;
+import jakarta.validation.constraints.NotBlank;
+import lombok.Data;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+public final class WaterOutageDtos {
+    private WaterOutageDtos() {
+    }
+
+    @Data
+    public static class Query {
+        private String templateCode;
+        private String status;
+        private String keyword;
+        private String publishStatus;
+    }
+
+    @Data
+    public static class SaveRequest {
+        @NotBlank
+        private String templateCode;
+        private String subTemplate;
+        private String title;
+        private String reason;
+        private String sourceUnit;
+        private String startTime;
+        private String endTime;
+        private BigDecimal expectedHours;
+        private String impactScope;
+        private String geomJson;
+        private List<String> emergencyPoints = new ArrayList<>();
+        private String announceBody;
+        private List<String> warmTips = new ArrayList<>();
+        private Map<String, Object> extra;
+        private List<AccountItem> accounts = new ArrayList<>();
+        /** DRAFT | ACTIVE */
+        private String status;
+    }
+
+    @Data
+    public static class AccountItem {
+        @NotBlank
+        private String accountNo;
+        private String accountName;
+        private String address;
+        private String remark;
+    }
+
+    @Data
+    public static class NoticeView {
+        private Long id;
+        private String templateCode;
+        private String templateLabel;
+        private String subTemplate;
+        private String title;
+        private String reason;
+        private String sourceUnit;
+        private String startTime;
+        private String endTime;
+        private BigDecimal expectedHours;
+        private String impactScope;
+        private String geomJson;
+        private List<String> emergencyPoints = new ArrayList<>();
+        private String announceBody;
+        private List<String> warmTips = new ArrayList<>();
+        private String publishStatus;
+        private String publishStatusLabel;
+        private String publishedAt;
+        private String visibility;
+        private String visibilityLabel;
+        private Boolean canPublish;
+        private String status;
+        private String statusLabel;
+        private Map<String, Object> extra;
+        private Integer accountCount;
+        private List<AccountItem> accounts = new ArrayList<>();
+        private String createTime;
+        private String updateTime;
+    }
+
+    @Data
+    public static class ImportRow {
+        @ExcelProperty("\u6237\u53f7")
+        private String accountNo;
+        @ExcelProperty("\u6237\u540d")
+        private String accountName;
+        @ExcelProperty("\u5730\u5740")
+        private String address;
+        @ExcelProperty("\u5907\u6ce8")
+        private String remark;
+    }
+
+    @Data
+    public static class ImportResult {
+        private int totalCount;
+        private int validCount;
+        private int skippedCount;
+        private List<AccountItem> accounts = new ArrayList<>();
+    }
+
+    @Data
+    public static class MapUrlView {
+        private String mapUrl;
+        private Boolean configured;
+    }
+
+    @Data
+    public static class MapCallbackRequest {
+        private String impactScope;
+        private String geomJson;
+        private List<AccountItem> accounts = new ArrayList<>();
+    }
+}

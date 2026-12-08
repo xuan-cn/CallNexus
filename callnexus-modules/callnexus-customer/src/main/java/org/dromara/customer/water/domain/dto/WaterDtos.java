@@ -147,6 +147,11 @@ public final class WaterDtos {
         private String impactScope;
         private String emergencyWaterPoints;
         private String sourceUnit;
+        /** INTERNAL | EXTERNAL */
+        private String visibility;
+        private String announceBody;
+        private List<String> warmTips = new ArrayList<>();
+        private Boolean published;
     }
 
     @Data

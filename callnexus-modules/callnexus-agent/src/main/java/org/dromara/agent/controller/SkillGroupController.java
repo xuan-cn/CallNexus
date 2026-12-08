@@ -1,6 +1,7 @@
 package org.dromara.agent.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.agent.domain.request.SkillGroupRequest;
@@ -18,7 +19,11 @@ public class SkillGroupController {
     private final SkillGroupService service;
 
     @GetMapping
-    @SaCheckPermission("callcenter:skill-group:list")
+    @SaCheckPermission(value = {
+        "callcenter:skill-group:list",
+        "callcenter:auto-outbound-task:query",
+        "callcenter:auto-outbound-task:update"
+    }, mode = SaMode.OR)
     public R<List<SkillGroupResponse>> list() {
         return R.ok(service.list());
     }

@@ -47,7 +47,7 @@ public interface TicketCallbackPolicyMapper {
     @Delete("DELETE FROM cc_ticket_callback_contact WHERE tenant_id = #{tenant} AND ticket_id = #{ticketId}")
     void revokeContact(@Param("tenant") String tenant, @Param("ticketId") Long ticketId);
 
-    @Select("SELECT DISTINCT tenant_id FROM cc_ticket_callback_policy WHERE mode = 'AUTO'")
+    @Select("SELECT DISTINCT tenant_id FROM cc_ticket_callback_policy WHERE mode IN ('AUTO', 'BOTH')")
     List<String> automaticTenants();
 
     @Select("""
@@ -56,7 +56,7 @@ public interface TicketCallbackPolicyMapper {
         JOIN cc_ticket_callback_contact c ON c.tenant_id = t.tenant_id AND c.ticket_id = t.id
         JOIN cc_form_template f ON f.tenant_id = p.tenant_id AND f.id = p.template_id
         JOIN cc_outbound_task a ON a.tenant_id = p.tenant_id AND a.id = p.task_id
-        WHERE p.tenant_id = #{tenant} AND p.mode = 'AUTO'
+        WHERE p.tenant_id = #{tenant} AND p.mode IN ('AUTO', 'BOTH')
           AND f.deleted = 0 AND f.enabled = 1 AND f.business_type = 'TICKET'
           AND a.deleted = 0 AND a.task_type = 'AUTO' AND a.dial_mode = 'AGENTLESS_AI'
           AND a.target_id IS NOT NULL AND a.status IN ('DRAFT', 'RUNNING', 'COMPLETED')
@@ -82,7 +82,7 @@ public interface TicketCallbackPolicyMapper {
 
     @Select("""
         SELECT COUNT(*) FROM cc_ticket_callback_policy
-        WHERE tenant_id = #{tenant} AND task_id = #{taskId} AND mode = 'AUTO'
+        WHERE tenant_id = #{tenant} AND task_id = #{taskId} AND mode IN ('AUTO', 'MANUAL', 'BOTH')
         """)
     long countAutomaticPolicies(@Param("tenant") String tenant, @Param("taskId") Long taskId);
 
