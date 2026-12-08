@@ -347,8 +347,12 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         if (cached != null) {
             sendSegmentStarted(session, segment);
             try {
-                synchronized (session) {
-                    session.sendMessage(new BinaryMessage(ByteBuffer.wrap(cached.bytes())));
+                byte[] pcm = cached.bytes();
+                for (int offset = 0; offset < pcm.length; offset += 8192) {
+                    if (state.cancelled.get() || !session.isOpen()) return;
+                    synchronized (session) {
+                        session.sendMessage(new BinaryMessage(ByteBuffer.wrap(pcm, offset, Math.min(8192, pcm.length - offset))));
+                    }
                 }
                 sendSegmentCompleted(session, state, segment, cached.bytes().length);
                 log.info("AI 实时 TTS WS 命中预热缓存，sessionId={}，textLen={}，bytes={}，costMs={}",
@@ -431,7 +435,8 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
 
         AiRealtimeTtsInternalService.StreamingExecution execution = null;
         try {
-            execution = ttsService.generateStream(request, listener);
+            execution = "opening".equals(state.turnId)
+                ? ttsService.generateStream(request, listener, true) : ttsService.generateStream(request, listener);
             AiRealtimeTtsInternalService.StreamingExecution previous = state.activeTts.getAndSet(execution);
             if (previous != null && previous != execution) {
                 previous.cancel();

@@ -2,6 +2,7 @@ package org.dromara.ai.service.impl;
 
 import org.dromara.ai.workflow.handler.DtmfCaptureNodeHandler;
 import org.dromara.ai.workflow.handler.SubflowReturnNodeHandler;
+import org.dromara.ai.workflow.handler.SpokenDigitCapture;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -100,20 +101,33 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
             || !definitionHash.equals(KnowledgeTextUtils.sha256(version.getDefinitionJson())))) {
             throw new ServiceException("业务子流程草稿已变更，请重新测试");
         }
-        return startTestExecution(workflow, version, request, null);
+        return startSubflowOrTestExecution(workflow, version, request, null, null);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public AiWorkflowTestExecutionResponse startBoundSubflowPreview(Long workflowId, Long versionId, AiWorkflowTestStartRequest request,
                                                                     AiBusinessCapabilitySnapshot capability) {
+        return startBoundSubflow(workflowId, versionId, request, capability, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse startVoiceSubflow(Long workflowId, Long versionId, AiWorkflowTestStartRequest request,
+                                                             AiBusinessCapabilitySnapshot capability, String businessCallId) {
+        if (businessCallId == null || businessCallId.isBlank()) throw new ServiceException("业务子流程缺少通话标识");
+        return startBoundSubflow(workflowId, versionId, request, capability, businessCallId);
+    }
+
+    private AiWorkflowTestExecutionResponse startBoundSubflow(Long workflowId, Long versionId, AiWorkflowTestStartRequest request,
+                                                               AiBusinessCapabilitySnapshot capability, String businessCallId) {
         var workflow = workflowMapper.selectById(workflowId);
         var version = requireVersion(versionId);
         if (workflow == null || !Boolean.TRUE.equals(workflow.getEnabled()) || !SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType())
             || !AiAgentBusinessCapabilityService.isPublishedSnapshot(version, workflowId) || capability == null) {
             throw new ServiceException("当前绑定的已发布业务子流程不可用");
         }
-        return startTestExecution(workflow, version, request, capability);
+        return startSubflowOrTestExecution(workflow, version, request, capability, businessCallId);
     }
 
     @Override
@@ -122,14 +136,21 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         return "TEST".equals(execution.getChannelType()) ? readContext(execution.getContextJson()).capabilitySnapshot : null;
     }
 
-    private AiWorkflowTestExecutionResponse startTestExecution(AiWorkflow workflow, AiWorkflowVersion version,
-                                                                AiWorkflowTestStartRequest request, AiBusinessCapabilitySnapshot capability) {
+    @Override
+    public AiBusinessCapabilitySnapshot voiceSubflowSnapshot(String executionId) {
+        var execution = requireExecution(executionId);
+        return SubflowReturnNodeHandler.VOICE_CHANNEL.equals(execution.getChannelType())
+            ? readContext(execution.getContextJson()).capabilitySnapshot : null;
+    }
+
+    private AiWorkflowTestExecutionResponse startSubflowOrTestExecution(AiWorkflow workflow, AiWorkflowVersion version,
+            AiWorkflowTestStartRequest request, AiBusinessCapabilitySnapshot capability, String businessCallId) {
         JsonNode definition = definition(version);
         String startNodeId = findStartNode(definition);
         if (SubflowReturnNodeHandler.SCENE.equals(workflow.getSceneType())) {
             for (JsonNode node : definition.path("nodes")) {
-                if (!SubflowReturnNodeHandler.PREVIEW_NODES.contains(node.path("type").asText())) {
-                    throw new ServiceException("业务子流程测试只支持无副作用的模拟节点，请先校验草稿");
+                if (!SubflowReturnNodeHandler.SUPPORTED_NODES.contains(node.path("type").asText())) {
+                    throw new ServiceException("业务子流程包含暂不支持的节点");
                 }
             }
         }
@@ -137,7 +158,7 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         context.capabilitySnapshot = capability;
         context.variables.putAll(request.getVariables() == null ? Map.of() : request.getVariables());
         context.variables.remove(SubflowReturnNodeHandler.RESULT_KEY);
-        context.variables.putIfAbsent("workflow.testMode", true);
+        context.variables.put("workflow.testMode", businessCallId == null);
         context.variables.putIfAbsent("workflow.clarifyCount", 0);
 
         LocalDateTime now = LocalDateTime.now();
@@ -146,7 +167,8 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         execution.setWorkflowId(workflow.getId());
         execution.setWorkflowVersionId(version.getId());
         execution.setAiAgentId(request.getAgentId());
-        execution.setChannelType("TEST");
+        execution.setChannelType(businessCallId == null ? "TEST" : SubflowReturnNodeHandler.VOICE_CHANNEL);
+        execution.setBusinessCallId(businessCallId);
         execution.setStatus("RUNNING");
         execution.setCurrentNodeId(startNodeId);
         execution.setContextJson(writeContext(context));
@@ -164,9 +186,15 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
     @Transactional(rollbackFor = Exception.class)
     public AiWorkflowTestExecutionResponse input(String executionId, AiWorkflowTestInputRequest request) {
         AiWorkflowExecution execution = requireExecution(executionId);
+        if (SubflowReturnNodeHandler.VOICE_CHANNEL.equals(execution.getChannelType())) {
+            throw new ServiceException("电话业务子流程不接受测试台输入");
+        }
         AiWorkflowVersion version = requireVersion(execution.getWorkflowVersionId());
         RuntimeContext context = readContext(execution.getContextJson());
         if (request.getInputId().equals(execution.getLastInputId())) return response(execution, version, context);
+        if (SpokenDigitCapture.STATUS.equals(execution.getStatus()) && "TEST".equals(execution.getChannelType())) {
+            return spokenDigits(execution, version, context, request);
+        }
         if (SubflowReturnNodeHandler.WAIT_STATUS.equals(execution.getStatus())) {
             resumeSubflowTest(execution, version, context, request, null);
             return response(execution, version, context);
@@ -246,7 +274,7 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
 
     private void resumeSubflowTest(AiWorkflowExecution execution, AiWorkflowVersion version, RuntimeContext context,
                                    AiWorkflowTestInputRequest request, Map<String, Object> values) {
-        if (!"TEST".equals(execution.getChannelType()) || request.getSignal() != null
+        if (!isSubflowChannel(execution) || request.getSignal() != null
             || (values == null && (request.getText() == null || request.getText().isBlank()))) {
             throw new ServiceException("请输入缺失参数的有效值");
         }
@@ -282,7 +310,7 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
 
     private AiWorkflowWait requireSubflowWait(AiWorkflowExecution execution, String token, LocalDateTime now) {
         AiWorkflowWait wait = activeWait(execution.getExecutionId());
-        if (!"TEST".equals(execution.getChannelType()) || !SubflowReturnNodeHandler.WAIT_STATUS.equals(execution.getStatus())
+        if (!isSubflowChannel(execution) || !SubflowReturnNodeHandler.WAIT_STATUS.equals(execution.getStatus())
             || wait == null || !SubflowReturnNodeHandler.WAIT_TYPE.equals(wait.getWaitType())
             || !java.util.Objects.equals(wait.getNodeId(), execution.getCurrentNodeId()) || token == null
             || !token.equals(wait.getWaitToken()) || wait.getExpiresAt() == null || !wait.getExpiresAt().isAfter(now)) {
@@ -392,6 +420,74 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         return voiceResponse(execution, context);
     }
 
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse boundSubflowDigits(String executionId, String waitingToken, String digits) {
+        var execution = requireExecution(executionId);
+        if (!SubflowReturnNodeHandler.VOICE_CHANNEL.equals(execution.getChannelType())
+            || !"WAITING_DTMF".equals(execution.getStatus())) return null;
+        var context = readContext(execution.getContextJson());
+        if (context.capabilitySnapshot == null) return null;
+        var wait = activeWait(executionId);
+        if (wait == null || !"DTMF".equals(wait.getWaitType()) || !wait.getWaitToken().equals(waitingToken)) return null;
+        var version = requireVersion(execution.getWorkflowVersionId());
+        resumeDigits(execution, version, context, digits, digits == null);
+        return response(execution, version, context);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AiWorkflowTestExecutionResponse voiceSubflowSpokenInput(String executionId, AiWorkflowTestInputRequest request) {
+        var execution = requireExecution(executionId);
+        if (!SubflowReturnNodeHandler.VOICE_CHANNEL.equals(execution.getChannelType())
+            || !SpokenDigitCapture.STATUS.equals(execution.getStatus())) {
+            throw new ServiceException("电话业务子流程未等待语音报号");
+        }
+        var version = requireVersion(execution.getWorkflowVersionId());
+        var context = readContext(execution.getContextJson());
+        return request.getInputId().equals(execution.getLastInputId()) ? response(execution, version, context)
+            : spokenDigits(execution, version, context, request);
+    }
+
+    private static boolean isSubflowChannel(AiWorkflowExecution execution) {
+        return Set.of("TEST", SubflowReturnNodeHandler.VOICE_CHANNEL).contains(execution.getChannelType());
+    }
+
+    private AiWorkflowTestExecutionResponse spokenDigits(AiWorkflowExecution execution, AiWorkflowVersion version,
+                                                          RuntimeContext context, AiWorkflowTestInputRequest request) {
+        var wait = activeWait(execution.getExecutionId());
+        if (wait == null || !SpokenDigitCapture.TYPE.equals(wait.getWaitType())
+            || request.getWaitingToken() == null || !request.getWaitingToken().equals(wait.getWaitToken())) {
+            throw new ServiceException("语音数字采集已失效");
+        }
+        var definition = definition(version);
+        var node = findNode(definition, execution.getCurrentNodeId());
+        var config = DtmfCaptureNodeHandler.config(node.path("config"));
+        var outcome = wait.getExpiresAt().isAfter(LocalDateTime.now())
+            ? SpokenDigitCapture.accept(context.spokenDigits, config.digitCount(), request.getText())
+            : new SpokenDigitCapture.Result(context.spokenDigits, "TIMEOUT", null, null);
+        execution.setLastInputId(request.getInputId());
+        execution.setTurnNo(execution.getTurnNo() + 1);
+        execution.setLastActiveAt(LocalDateTime.now());
+        if (outcome.branch() == null) {
+            context.spokenDigits = outcome.state();
+            context.spokenDigitPrompt = outcome.prompt();
+            context.outputMessages.add(outcome.prompt());
+            persist(execution, context);
+        } else {
+            boolean success = "SUCCESS".equals(outcome.branch());
+            resumeWait(execution.getExecutionId(), SpokenDigitCapture.TYPE, success ? "RESUMED" : "EXPIRED");
+            if (success) context.variables.put(config.outputVariable(), outcome.digits());
+            context.spokenDigits = null;
+            context.spokenDigitPrompt = null;
+            logNode(execution, node, AiWorkflowNodeResult.continueWith(outcome.branch()), null, LocalDateTime.now(), null);
+            execution.setCurrentNodeId(nextNodeId(definition, execution.getCurrentNodeId(), outcome.branch()));
+            execution.setStatus("RUNNING");
+            run(execution, version, definition, context);
+        }
+        return response(execution, version, context);
+    }
+
     private void resumeDigits(AiWorkflowExecution execution, AiWorkflowVersion version, RuntimeContext context,
                               String digits, boolean timeout) {
         JsonNode definition = definition(version);
@@ -477,9 +573,31 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
     }
 
     @Override
+    public AiWorkflowTestExecutionResponse testExecution(String executionId) {
+        var execution = requireTestExecution(executionId);
+        return response(execution, requireVersion(execution.getWorkflowVersionId()), readContext(execution.getContextJson()));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void terminateTest(String executionId) {
+        terminate(requireTestExecution(executionId), "用户结束测试");
+    }
+
+    private AiWorkflowExecution requireTestExecution(String executionId) {
+        var execution = requireExecution(executionId);
+        if (!"TEST".equals(execution.getChannelType())) throw new ServiceException("不是网页测试执行");
+        return execution;
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public void terminate(String executionId, String reason) {
-        AiWorkflowExecution execution = requireExecution(executionId);
+        terminate(requireExecution(executionId), reason);
+    }
+
+    private void terminate(AiWorkflowExecution execution, String reason) {
+        String executionId = execution.getExecutionId();
         if (isTerminal(execution.getStatus())) return;
         execution.setStatus("TERMINATED");
         RuntimeContext context = readContext(execution.getContextJson());
@@ -609,6 +727,15 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
                     execution.setStatus("WAITING_DTMF");
                     createWait(execution, node, "DTMF", "TEST".equals(execution.getChannelType())
                         ? 3600 : context.digitConfig.timeoutSeconds());
+                }
+                case SpokenDigitCapture.TYPE -> {
+                    var config = DtmfCaptureNodeHandler.config(node.path("config"));
+                    context.variables.remove(config.outputVariable());
+                    context.spokenDigits = SpokenDigitCapture.State.empty();
+                    context.spokenDigitPrompt = SpokenDigitCapture.firstPrompt(config.digitCount());
+                    context.outputMessages.add(context.spokenDigitPrompt);
+                    execution.setStatus(SpokenDigitCapture.STATUS);
+                    createWait(execution, node, SpokenDigitCapture.TYPE, 300);
                 }
                 case "WAIT_ASYNC" -> {
                     execution.setStatus("WAITING_ASYNC");
@@ -1080,9 +1207,14 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         result.setStatus(execution.getStatus());
         result.setCurrentNodeId(execution.getCurrentNodeId());
         result.setTurnNo(execution.getTurnNo());
+        result.setSpokenDigitPrompt(context.spokenDigitPrompt);
         result.setOutputMessages(new ArrayList<>(context.outputMessages));
         result.setVariables(new LinkedHashMap<>(context.variables));
         result.setFailureMessage(execution.getFailureMessage());
+        if (context.digitConfig != null) {
+            result.setDigitCount(context.digitConfig.digitCount());
+            result.setDigitTimeoutSeconds(context.digitConfig.timeoutSeconds());
+        }
         AiWorkflowWait wait = activeWait(execution.getExecutionId());
         if (wait != null) {
             result.setWaitingType(wait.getWaitType());
@@ -1159,6 +1291,8 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
     @Data
     private static class RuntimeContext {
         public DtmfCaptureNodeHandler.Config digitConfig;
+        private SpokenDigitCapture.State spokenDigits;
+        private String spokenDigitPrompt;
         private Map<String, Object> variables = new LinkedHashMap<>();
         private Map<String, AiWorkflowTicketPreview> ticketPreviews = new LinkedHashMap<>();
         private JsonNode ticketDraftConfig;

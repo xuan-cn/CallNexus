@@ -1,15 +1,68 @@
 package org.dromara.ai.service;
 
+import org.dromara.ai.domain.AiSpeechProvider;
+import org.dromara.ai.domain.request.AiRealtimeTtsRequest;
+import org.dromara.ai.mapper.AiSpeechProviderMapper;
+import org.dromara.ai.provider.StreamingTtsListener;
+import org.dromara.ai.provider.StreamingTtsProvider;
+import org.dromara.ai.provider.StreamingTtsProviderRegistry;
 import org.dromara.ai.provider.StreamingTtsSession;
+import org.dromara.ai.provider.TtsProviderRegistry;
 import org.junit.jupiter.api.Test;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class AiRealtimeTtsInternalServiceTest {
+    @Test
+    void cachesOnlyCompleteOpeningPcmForTheSameTenantAndText() {
+        var mapper = mock(AiSpeechProviderMapper.class);
+        var provider = new AiSpeechProvider();
+        provider.setId(1L);
+        provider.setProviderType("TEST");
+        provider.setDefaultVoice("voice");
+        provider.setTtsEnabled(true);
+        when(mapper.selectOne(any())).thenReturn(provider);
+        var registry = mock(StreamingTtsProviderRegistry.class);
+        var streaming = mock(StreamingTtsProvider.class);
+        when(registry.get("TEST")).thenReturn(streaming);
+        var callback = new AtomicReference<StreamingTtsListener>();
+        when(streaming.open(any(), any(), any())).thenAnswer(invocation -> {
+            callback.set(invocation.getArgument(2));
+            return mock(StreamingTtsSession.class);
+        });
+        var service = new AiRealtimeTtsInternalService(null, mapper, mock(TtsProviderRegistry.class),
+            registry, null, mock(ThreadPoolTaskScheduler.class));
+        var request = new AiRealtimeTtsRequest();
+        request.setTenantId("tenant-a");
+        request.setText("Hello");
+        request.setVoice("voice");
+        request.setSampleRate(8000);
+        request.setFormat("pcm");
+        var cancelled = service.generateStream(request, mock(StreamingTtsListener.class), true);
+        callback.get().onAudio(new byte[]{3, 4});
+        cancelled.cancel();
+        callback.get().onCompleted();
+        assertNull(service.findCachedForStream(request));
+
+        service.generateStream(request, mock(StreamingTtsListener.class), true);
+        callback.get().onAudio(new byte[]{1, 2});
+        callback.get().onAudio(new byte[]{3, 4});
+        assertNull(service.findCachedForStream(request));
+        callback.get().onCompleted();
+        assertArrayEquals(new byte[]{1, 2, 3, 4}, service.findCachedForStream(request).bytes());
+        request.setTenantId("tenant-b");
+        assertNull(service.findCachedForStream(request));
+    }
 
     @Test
     void shouldReleaseProviderSessionAndTimerWhenCancelled() {

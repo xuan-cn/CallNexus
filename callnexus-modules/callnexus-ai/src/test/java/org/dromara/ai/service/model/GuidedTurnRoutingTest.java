@@ -4,8 +4,40 @@ import org.junit.jupiter.api.Test;
 
 import static org.dromara.ai.service.model.GuidedTurnRouting.Path.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GuidedTurnRoutingTest {
+    @Test
+    void keepsLocationAnswersInTheCurrentMatterWithoutBlockingExplicitNewRequests() {
+        String question = "好的，请问具体在哪个小区？";
+        assertTrue(GuidedTurnRouting.answersLocationQuestion("嗯，阳光花园。", question));
+        assertTrue(GuidedTurnRouting.answersLocationQuestion("阳光花园小区一号楼一单元1001。", question));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("阳光花园今天有停水公告吗", question));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("阳光花园，顺便帮我查有没有停水公告", question));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("阳光花园，我要投诉", question));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("阳光花园", "您好，需要什么帮助？"));
+    }
+
+    @Test
+    void treatsBareDistrictNamesAsAnswersOnlyAfterLocationQuestions() {
+        String question = "好的，请问小区属于哪个区？";
+        assertTrue(GuidedTurnRouting.answersLocationQuestion("嗯，城东区。", question));
+        assertTrue(GuidedTurnRouting.answersLocationQuestion("呃，在城西区。", question));
+        assertTrue(GuidedTurnRouting.answersLocationQuestion("东区", question));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("城东区", "您好，需要什么帮助？"));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("帮我查城东区", question));
+        assertFalse(GuidedTurnRouting.answersLocationQuestion("城东区今天有没有停水公告", question));
+    }
+    @Test
+    void onlyBypassesCapabilityRoutingForStandaloneAcknowledgmentsAndProcedures() {
+        assertTrue(GuidedTurnRouting.skipCapabilityForStandaloneSpeech("好，好。"));
+        assertTrue(GuidedTurnRouting.skipCapabilityForStandaloneSpeech("请问过户要带什么材料？"));
+        assertFalse(GuidedTurnRouting.skipCapabilityForStandaloneSpeech("好的，我要投诉"));
+        assertFalse(GuidedTurnRouting.skipCapabilityForStandaloneSpeech("过户带什么材料？帮我转人工"));
+        assertFalse(GuidedTurnRouting.skipCapabilityForStandaloneSpeech("帮我查一下我家的水费"));
+        assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("好的。", false));
+    }
     @Test
     void skipsKnowledgeForPlainCollectionAndCorrectionsOnlyDuringIntake() {
         assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("张三丰便民超市附近", true));

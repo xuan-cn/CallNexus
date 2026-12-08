@@ -22,6 +22,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Service;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -43,6 +44,7 @@ public class AiRealtimeTtsInternalService {
     private static final int MAX_TEXT_LENGTH = 2000;
     private static final long CACHE_TTL_MILLIS = 10 * 60 * 1000L;
     private static final int MAX_CACHE_ENTRIES = 256;
+    private static final int MAX_OPENING_PCM_BYTES = 320_000;
     private static final long FIRST_AUDIO_TIMEOUT_SECONDS = 15L;
     private static final long STREAM_AUDIO_IDLE_TIMEOUT_SECONDS = 10L;
 
@@ -122,10 +124,13 @@ public class AiRealtimeTtsInternalService {
      * 每次收到音频都会刷新活动时间，只有连续无音频达到阈值才关闭 session。该超时不能按整段
      * 总时长计算，否则长文本在正常持续返回 PCM 时也会被错误中断。</p>
      *
-     * <p>本次不实现文本缓存：不同 chunk 到达是异步的，缓存会破坏 chunk 边界；且实时对话
-     * 短句复用率低，缓存收益有限。老 HTTP 路径的缓存不受影响。</p>
+     * <p>普通实时回复不进入缓存；固定开场白可在完整合成后缓存 PCM。</p>
      */
     public StreamingExecution generateStream(AiRealtimeTtsRequest request, StreamingTtsListener listener) {
+        return generateStream(request, listener, false);
+    }
+
+    public StreamingExecution generateStream(AiRealtimeTtsRequest request, StreamingTtsListener listener, boolean cacheOpening) {
         if (listener == null) {
             throw new ServiceException("AI 实时 TTS 流式合成缺少监听器");
         }
@@ -144,24 +149,33 @@ public class AiRealtimeTtsInternalService {
         Integer sampleRate = request.getSampleRate();
         String voice = request.getVoice();
         StreamingTtsRequest streamingRequest = new StreamingTtsRequest(voice, format, sampleRate, Map.of());
+        String openingKey = cacheOpening && sampleRate != null && sampleRate > 0
+            ? cacheKey(request.getTenantId(), provider, normalizeVoice(voice, provider.getDefaultVoice()),
+                format, sampleRate, request.getText()) : null;
 
         StreamingExecution execution = new StreamingExecution();
         AtomicBoolean timedOut = new AtomicBoolean();
         AtomicBoolean firstAudioReceived = new AtomicBoolean();
         AtomicLong lastAudioActivityNanos = new AtomicLong(System.nanoTime());
         StreamingTtsListener wrapped = new StreamingTtsListener() {
+            private ByteArrayOutputStream openingAudio = openingKey == null ? null : new ByteArrayOutputStream();
+
             @Override
             public void onStarted() {
                 safeInvoke(listener::onStarted, "onStarted");
             }
 
             @Override
-            public void onAudio(byte[] audioBytes) {
+            public synchronized void onAudio(byte[] audioBytes) {
                 if (execution.isFinished() || timedOut.get()) {
                     return;
                 }
                 firstAudioReceived.set(true);
                 lastAudioActivityNanos.set(System.nanoTime());
+                if (openingAudio != null && audioBytes != null) {
+                    if (audioBytes.length > MAX_OPENING_PCM_BYTES - openingAudio.size()) openingAudio = null;
+                    else openingAudio.writeBytes(audioBytes);
+                }
                 try {
                     listener.onAudio(audioBytes);
                 } catch (Exception exception) {
@@ -170,9 +184,13 @@ public class AiRealtimeTtsInternalService {
             }
 
             @Override
-            public void onCompleted() {
+            public synchronized void onCompleted() {
                 if (!execution.markFinished()) {
                     return;
+                }
+                if (openingAudio != null && openingAudio.size() > 0 && openingAudio.size() % 2 == 0) {
+                    putCache(openingKey, new RealtimeTtsAudio(openingAudio.toByteArray(),
+                        "audio/L16;rate=" + sampleRate + ";channels=1"));
                 }
                 safeInvoke(listener::onCompleted, "onCompleted");
                 execution.releaseResources();

@@ -278,7 +278,7 @@ class AiWorkflowRuntimeServiceTest {
         when(traces.selectList(any())).thenAnswer(call -> new ArrayList<>(logs));
         var service = new AiWorkflowRuntimeServiceImpl(workflows, versions, executions, traces, waits,
             mock(AiAgentWorkflowBindingMapper.class),
-            new AiWorkflowNodeHandlerRegistry(List.of(new FlowControlNodeHandler(), new ConditionNodeHandler(),
+            new AiWorkflowNodeHandlerRegistry(List.of(new FlowControlNodeHandler(), new ConditionNodeHandler(), new DtmfCaptureNodeHandler(),
                 new SubflowReturnNodeHandler(new AiWorkflowTemplateResolver()))), WorkflowRuleTestSupport.matcher());
 
         var paused = service.startTest(1L, new AiWorkflowTestStartRequest());
@@ -337,6 +337,41 @@ class AiWorkflowRuntimeServiceTest {
         followUp.setWaitingToken(bound.getWaitingToken());
         assertThat(service.resumeSubflowPreview(bound.getExecutionId(), followUp, Map.of("workflow.custom_place", "北门")).getStatus())
             .isEqualTo("COMPLETED");
+
+        version.setStatus("PUBLISHED");
+        var voiceWait = service.startVoiceSubflow(1L, 11L, new AiWorkflowTestStartRequest(), capability, "call-1");
+        assertThat(voiceWait.getVariables()).containsEntry("workflow.testMode", false);
+        assertThat(service.voiceSubflowSnapshot(voiceWait.getExecutionId())).isEqualTo(capability);
+        assertThat(service.boundSubflowPreviewSnapshot(voiceWait.getExecutionId())).isNull();
+        var voiceFollowUp = new AiWorkflowTestInputRequest();
+        voiceFollowUp.setInputId("voice-resume");
+        voiceFollowUp.setWaitingToken(voiceWait.getWaitingToken());
+        assertThatThrownBy(() -> service.input(voiceWait.getExecutionId(), voiceFollowUp)).hasMessageContaining("不接受测试台");
+        assertThatThrownBy(() -> service.testExecution(voiceWait.getExecutionId())).hasMessageContaining("不是网页测试执行");
+        assertThatThrownBy(() -> service.terminateTest(voiceWait.getExecutionId())).hasMessageContaining("不是网页测试执行");
+        assertThat(service.resumeSubflowPreview(voiceWait.getExecutionId(), voiceFollowUp, Map.of("workflow.custom_place", "北门")).getStatus())
+            .isEqualTo("COMPLETED");
+        version.setDefinitionJson("""
+            {"nodes":[{"id":"start","type":"START"},
+              {"id":"digits","type":"DTMF_CAPTURE","config":{"digitCount":4,"timeoutSeconds":15,"outputVariable":"workflow.custom_number"}},
+              {"id":"ok","type":"SUBFLOW_RETURN","config":{"returnStatus":"SUCCESS"}},
+              {"id":"timeout","type":"SUBFLOW_RETURN","config":{"returnStatus":"TEMP_FAILURE"}}],
+             "edges":[{"source":"start","target":"digits"},
+              {"source":"digits","target":"ok","condition":"SUCCESS"},
+              {"source":"digits","target":"timeout","condition":"TIMEOUT"}]}
+            """);
+        var previewDigits = service.startBoundSubflowPreview(1L, 11L, new AiWorkflowTestStartRequest(), capability);
+        assertThat(service.boundSubflowDigits(previewDigits.getExecutionId(), previewDigits.getWaitingToken(), "0012")).isNull();
+        var digitWait = service.startVoiceSubflow(1L, 11L, new AiWorkflowTestStartRequest(), capability, "call-1");
+        assertThat(digitWait.getDigitCount()).isEqualTo(4);
+        assertThat(digitWait.getDigitTimeoutSeconds()).isEqualTo(15);
+        assertThat(service.boundSubflowDigits(digitWait.getExecutionId(), "old-token", "0012")).isNull();
+        assertThat(service.boundSubflowDigits(digitWait.getExecutionId(), digitWait.getWaitingToken(), "0012").getVariables())
+            .containsEntry("workflow.custom_number", "0012");
+        assertThat(service.boundSubflowDigits(digitWait.getExecutionId(), digitWait.getWaitingToken(), "0012")).isNull();
+        var noDigits = service.startVoiceSubflow(1L, 11L, new AiWorkflowTestStartRequest(), capability, "call-2");
+        assertThat(service.boundSubflowDigits(noDigits.getExecutionId(), noDigits.getWaitingToken(), null).getCurrentNodeId())
+            .isEqualTo("timeout");
     }
 
     private AiWorkflowVersion version() {

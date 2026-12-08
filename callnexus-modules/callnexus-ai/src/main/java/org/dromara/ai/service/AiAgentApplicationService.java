@@ -30,8 +30,13 @@ public interface AiAgentApplicationService {
     AiChatTurnResult chatOnceKnowledgeOnly(Long agentId, Long conversationId, String message);
     AiChatTurnResult chatOnceModel(Long agentId, Long conversationId, String message);
     AiChatTurnResult previewMainDialogue(Long agentId, String message, List<HistoryTurn> history, PreviewMode mode);
+    default GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
+                                                boolean allowSemanticConfirmation) {
+        return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation, List.of(), null);
+    }
     GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
-                                       boolean allowSemanticConfirmation);
+                                       boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
+                                       HistoryTurn previousTurn);
     void recordGuidedReply(Long agentId, Long conversationId, String reply);
     void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply);
 }

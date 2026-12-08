@@ -3,6 +3,14 @@ package org.dromara.ai.service.model;
 import java.util.Map;
 
 public record GuidedTurnDecision(Action action, String reply, Map<String, Object> updates, String ticketTitle, String ticketSummary,
-                                 String confirmationQuote, String ticketKind) {
-    public enum Action { CHAT, COLLECT, CONFIRM_FIELDS, ACCEPT_CONFIRMATION, CANCEL, TRANSFER }
+                                 String confirmationQuote, String ticketKind, String capabilityId,
+                                 String capabilityRequestQuote, Map<String, Object> capabilityFields) {
+    public GuidedTurnDecision(Action action, String reply, Map<String, Object> updates, String ticketTitle, String ticketSummary,
+                              String confirmationQuote, String ticketKind) {
+        this(action, reply, updates, ticketTitle, ticketSummary, confirmationQuote, ticketKind, null, null, null);
+    }
+
+    public enum Action { CHAT, COLLECT, CONFIRM_FIELDS, ACCEPT_CONFIRMATION, CANCEL, TRANSFER, START_CAPABILITY }
+
+    public record Capability(String id, String name, String triggerGuidance, String inputGuidance, Map<String, String> fields) {}
 }

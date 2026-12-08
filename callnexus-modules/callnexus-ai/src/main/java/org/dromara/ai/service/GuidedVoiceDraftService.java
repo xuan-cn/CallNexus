@@ -64,6 +64,11 @@ public class GuidedVoiceDraftService {
     }
 
     @Transactional(rollbackFor = Exception.class)
+    public AiTicketDraftResponse retainOnHangup(Setup setup, String callId, Long agentId) {
+        return retain(setup, callId, agentId, AiTicketAutoCreationService.HANGUP_RETAIN);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
     public AiTicketDraftResponse retainConsultation(Setup setup, String callId, Long agentId, GuidedTurnDecision decision,
                                                      boolean sameTemplate) {
         var intake = setup.intake();
@@ -101,6 +106,7 @@ public class GuidedVoiceDraftService {
         String summary = intake.draftSummary();
         String reviewNote = switch (auditAction) {
             case "GUIDED_CONFIRMED_RETAIN" -> "客户已确认本次采集内容。";
+            case AiTicketAutoCreationService.HANGUP_RETAIN -> "通话结束，已保留采集内容，客户未单独确认。";
             case AiTicketAutoCreationService.CONSULTATION_RETAIN -> "普通咨询自动留痕，不涉及客户确认或派单。";
             default -> "客户未完成确认，已保留采集信息，请人工补核。";
         };
@@ -150,14 +156,18 @@ public class GuidedVoiceDraftService {
     }
 
     public Long attemptConfirmedAutoCreation(AiTicketDraftResponse draft) {
-        return attemptAutoCreation(draft, false);
+        return attemptAutoCreation(draft, false, false);
+    }
+
+    public Long attemptHangupAutoCreation(AiTicketDraftResponse draft) {
+        return attemptAutoCreation(draft, false, true);
     }
 
     public Long attemptConsultationAutoCreation(AiTicketDraftResponse draft) {
-        return attemptAutoCreation(draft, true);
+        return attemptAutoCreation(draft, true, false);
     }
 
-    private Long attemptAutoCreation(AiTicketDraftResponse draft, boolean consultation) {
+    private Long attemptAutoCreation(AiTicketDraftResponse draft, boolean consultation, boolean hangup) {
         try {
             var agent = agents.selectById(draft.getAiAgentId());
             if (agent == null || !Boolean.TRUE.equals(agent.getEnabled()) || !Boolean.TRUE.equals(agent.getGuidedServiceEnabled())) return null;
@@ -170,7 +180,8 @@ public class GuidedVoiceDraftService {
                 policy.setTicketTemplateId(configuredTemplate);
             }
             if (!draft.getTicketTemplateId().equals(policy.getTicketTemplateId())) return null;
-            return consultation ? autoCreation.attemptConsultation(policy, draft.getId())
+            if (consultation) return autoCreation.attemptConsultation(policy, draft.getId());
+            return hangup ? autoCreation.attemptGuidedOnHangup(policy, draft.getId(), agent.getGuidedTicketCreationMode())
                 : autoCreation.attemptGuided(policy, draft.getId(), agent.getGuidedTicketCreationMode());
         } catch (RuntimeException exception) {
             log.warn("对话办事自动建单失败，保留待审草稿，draftId={}，errorType={}", draft.getId(), exception.getClass().getSimpleName());

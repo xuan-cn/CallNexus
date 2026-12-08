@@ -1,5 +1,7 @@
 package org.dromara.ai.service.impl;
 
+import org.dromara.ai.service.model.GuidedTurnDecision;
+
 import org.dromara.ai.domain.AiAgent;
 import org.dromara.ai.domain.AiAgentBusinessCapability;
 import org.dromara.ai.domain.AiModel;
@@ -202,6 +204,9 @@ class AiBusinessSubflowPreviewServiceTest {
         var disabled = service.boundTurn(1L, 6L, new AiBoundSubflowPreviewRequest("你好", "disabled", null, null, List.of()));
         assertThat(disabled.action()).isEqualTo("NO_MATCH");
         assertThat(disabled.execution()).isNull();
+        var voz = service.voiceTurn(1L, "call-1", new AiBoundSubflowPreviewRequest("你好", "voice-fallback", null, null, List.of()));
+        assertThat(voz.action()).isEqualTo("NO_MATCH");
+        assertThat(voz.reply()).isNull();
 
         binding.setEnabled(true);
         binding.setWorkflowVersionId(5L);
@@ -257,6 +262,20 @@ class AiBusinessSubflowPreviewServiceTest {
         var switchOrder = org.mockito.Mockito.inOrder(runtime);
         switchOrder.verify(runtime).cancelSubflowPreview("switch-exec", "switch-token");
         switchOrder.verify(runtime).startBoundSubflowPreview(eq(8L), eq(7L), any(), eq(feeSnapshot));
+        when(chat.chat(any())).thenReturn(new ChatResult("{\"matches\":[\"32\"],\"fields\":{}}", null, null));
+        when(runtime.startVoiceSubflow(eq(8L), eq(7L), any(), eq(feeSnapshot), eq("call-1"))).thenReturn(completed);
+        assertThat(service.executeVoiceCapability(1L, "call-1", "东区", "invalid",
+            new GuidedTurnDecision(GuidedTurnDecision.Action.START_CAPABILITY, null, null, null, null, null, null,
+                "32", "查询水费", Map.of()))).isNull();
+        assertThat(service.executeVoiceCapability(1L, "call-1", "帮我查水费", "invalid",
+            new GuidedTurnDecision(GuidedTurnDecision.Action.START_CAPABILITY, null, null, null, null, null, null,
+                "unknown", "帮我查水费", Map.of()))).isNull();
+        var voice = service.executeVoiceCapability(1L, "call-1", "帮我查水费", "outbound-voice",
+            new GuidedTurnDecision(GuidedTurnDecision.Action.START_CAPABILITY, null, null, null, null, null, null,
+                "32", "帮我查水费", Map.of()));
+        assertThat(voice.action()).isEqualTo("SUCCESS");
+        assertThat(voice.capabilityName()).isEqualTo("查个人水费");
+        verify(runtime).startVoiceSubflow(eq(8L), eq(7L), any(), eq(feeSnapshot), eq("call-1"));
     }
 
     private AiBusinessSubflowPreviewRequest request(String message, String executionId, String token) {
