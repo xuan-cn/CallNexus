@@ -46,7 +46,7 @@ public class TicketCallbackController {
         return R.ok(service.enqueue(id, request));
     }
 
-    /** 智能体回访一键入队：自动取号并写入外呼任务（正式/简易均可） */
+    /** 简易单：登记回访号码，交调度按等待/有效期入队（不再即时入队） */
     @PostMapping("/arm-simple")
     @SaCheckPermission("callcenter:ticket:create")
     public R<Void> armSimple(@PathVariable Long id) {
@@ -54,7 +54,7 @@ public class TicketCallbackController {
         return R.ok();
     }
 
-    /** 工单处理页：标记智能体后自动入队 */
+    /** 正式单：标记智能体后即时入队；简易单仅登记号码 */
     @PostMapping("/arm")
     @SaCheckPermission(value = {
         "callcenter:ticket:create",

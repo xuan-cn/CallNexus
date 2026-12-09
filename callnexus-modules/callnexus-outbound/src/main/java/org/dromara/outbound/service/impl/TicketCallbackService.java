@@ -234,7 +234,7 @@ public class TicketCallbackService {
     }
 
     /**
-     * 标记智能体回访后一键入队（正式/简易均可）：自动取号并写入外呼任务。
+     * 简易单：仅登记回访号码，交由调度按「办结后等待/有效期」入队（不再即时入队）。
      */
     @Transactional(rollbackFor = Exception.class)
     public void armSimpleAiCallback(Long ticketId) {
@@ -242,7 +242,7 @@ public class TicketCallbackService {
     }
 
     /**
-     * 智能体回访入队：标记智能体后即可入队（先回访、完成后再办结）。
+     * 智能体回访：正式单即时入队；简易/反馈单只登记号码，等调度扫单入队。
      *
      * @param soft 为 true 时缺号码/任务仅跳过，不抛错
      */
@@ -254,6 +254,11 @@ public class TicketCallbackService {
             throw new ServiceException("工单不存在");
         }
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+            return;
+        }
+        // 简易/反馈：只备号，等待/有效期由 dueTickets + enqueueAutomatic 生效
+        if (isConsultationTicket(ticket)) {
+            prepareScheduledCallback(ticket, soft);
             return;
         }
         String phone = pickArmPhone(ticket);
@@ -294,6 +299,24 @@ public class TicketCallbackService {
             return;
         }
         insertMember(ticket, task, phone, null, null, blacklist.check(task.getId(), phone) != null);
+    }
+
+    /** 简易自动回访：登记号码 + 待回访，真正入队交给调度轮询。 */
+    private void prepareScheduledCallback(Ticket ticket, boolean soft) {
+        String phone = pickArmPhone(ticket);
+        if (!phones.isValid(phone)) {
+            if (soft) return;
+            throw new ServiceException("无有效回访号码，无法自动回访");
+        }
+        String tenant = TenantHelper.getTenantId();
+        Contact current = policies.contact(tenant, ticket.getId());
+        if (current == null || !phone.equals(current.phone())) {
+            policies.saveContact(tenant, ticket.getId(), new Contact(phone, UUID.randomUUID().toString()));
+        }
+        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getVisitMode, "AI")
+            .set(Ticket::getVisitStatus, "PENDING"));
     }
 
     private OutboundTask resolveCallbackTask(Policy policy, boolean soft) {
