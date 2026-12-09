@@ -9,23 +9,59 @@ public final class WaterDefaults {
     private WaterDefaults() {
     }
 
+    public static List<WaterDtos.PlatformConfig> platforms() {
+        List<WaterDtos.PlatformConfig> list = new ArrayList<>();
+        list.add(revenuePlatform());
+        list.add(platform("P2", "平台二", "API_KEY"));
+        list.add(platform("P3", "平台三", "BEARER"));
+        return list;
+    }
+
     public static List<WaterDtos.EndpointConfig> endpoints() {
         List<WaterDtos.EndpointConfig> list = new ArrayList<>();
-        list.add(endpoint("accountByPhone", "手机号查户号", "/account-by-phone", "平台→客户"));
-        list.add(endpoint("billing", "水费查询", "/billing", "平台→客户"));
-        list.add(endpoint("outage", "停水信息", "/outage", "平台→客户"));
-        list.add(endpoint("outageMap", "计划停水地图", "", "二级天地图入口"));
-        list.add(endpoint("accountProfile", "用户基础信息", "/account-profile", "平台→客户"));
-        list.add(endpoint("departments", "转办部门树", "/departments", "平台→客户"));
-        list.add(endpoint("departmentSuggest", "转办部门建议", "/departments/suggest", "平台→客户"));
-        list.add(endpoint("ticketPush", "二级工单推送", "/tickets/push", "平台→客户"));
-        list.add(endpoint("ticketUrge", "工单催办", "/tickets/urge", "平台→客户"));
-        list.add(endpoint("ticketResend", "工单重发补充", "/tickets/resend", "平台→客户"));
-        list.add(endpoint("ticketTerminate", "工单终止", "/tickets/terminate", "平台→客户"));
-        list.add(endpoint("ticketFollow", "工单跟进/新诉求", "/tickets/follow", "平台→客户"));
-        list.add(endpoint("ticketCallback", "工单状态回调", "/tickets/callback", "客户→平台"));
-        list.add(endpoint("ticketStatus", "工单状态查询", "/tickets/status", "平台→客户"));
+        list.add(endpoint("accountByPhone", "手机号查户号", "/account-by-phone", "平台→客户", null));
+        list.add(endpoint("accountProfile", "用户基础信息", "/userInfo", "平台→客户", "P1"));
+        list.add(endpoint("billing", "欠费信息", "/bill", "平台→客户", "P1"));
+        list.add(endpoint("pay", "缴费记录", "/pay", "平台→客户", "P1"));
+        list.add(endpoint("waterBill", "用水信息", "/waterBill", "平台→客户", "P1"));
+        list.add(endpoint("outage", "停水信息", "/outage", "平台→客户", null));
+        list.add(endpoint("outageMap", "计划停水地图", "", "二级天地图入口", null));
+        list.add(endpoint("departments", "转办部门树", "/departments", "平台→客户", null));
+        list.add(endpoint("departmentSuggest", "转办部门建议", "/departments/suggest", "平台→客户", null));
+        list.add(endpoint("ticketPush", "二级工单推送", "/tickets/push", "平台→客户", null));
+        list.add(endpoint("ticketUrge", "工单催办", "/tickets/urge", "平台→客户", null));
+        list.add(endpoint("ticketResend", "工单重发补充", "/tickets/resend", "平台→客户", null));
+        list.add(endpoint("ticketTerminate", "工单终止", "/tickets/terminate", "平台→客户", null));
+        list.add(endpoint("ticketFollow", "工单跟进/新诉求", "/tickets/follow", "平台→客户", null));
+        list.add(endpoint("ticketCallback", "工单状态回调", "/tickets/callback", "客户→平台", null));
+        list.add(endpoint("ticketStatus", "工单状态查询", "/tickets/status", "平台→客户", null));
         return list;
+    }
+
+    private static WaterDtos.PlatformConfig revenuePlatform() {
+        WaterDtos.PlatformConfig item = platform("P1", "营收系统", "PASSWORD_LOGIN");
+        item.setBaseUrl("http://192.168.0.6:15687/revenue/api");
+        item.setUsername("test");
+        item.setPassword("test");
+        item.setTokenUrl("/login");
+        item.setRemark("POST /login 换票；userInfo/pay/bill/waterBill");
+        return item;
+    }
+
+    private static WaterDtos.PlatformConfig platform(String code, String name, String authType) {
+        WaterDtos.PlatformConfig item = new WaterDtos.PlatformConfig();
+        item.setCode(code);
+        item.setName(name);
+        item.setEnabled(true);
+        item.setBaseUrl("");
+        item.setTimeoutMs(8000);
+        item.setAuthType(authType);
+        item.setAuthSecret("");
+        item.setUsername("");
+        item.setPassword("");
+        item.setTokenUrl("");
+        item.setRemark("");
+        return item;
     }
 
     /** 默认：12345 / 媒体相关号码强制走人工（需配合呼入路由到人工队列） */
@@ -38,13 +74,14 @@ public final class WaterDefaults {
         return list;
     }
 
-    private static WaterDtos.EndpointConfig endpoint(String key, String name, String path, String direction) {
+    private static WaterDtos.EndpointConfig endpoint(String key, String name, String path, String direction, String platformCode) {
         WaterDtos.EndpointConfig item = new WaterDtos.EndpointConfig();
         item.setKey(key);
         item.setName(name);
         item.setEnabled(true);
         item.setPath(path);
         item.setDirection(direction);
+        item.setPlatformCode(platformCode);
         return item;
     }
 

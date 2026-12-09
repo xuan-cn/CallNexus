@@ -110,6 +110,10 @@ public class WaterIntegrationService {
             ? WaterDefaults.endpoints()
             : mergeEndpoints(request.getEndpoints());
         config.setEndpointsJson(JsonUtils.toJsonString(endpoints));
+        List<WaterDtos.PlatformConfig> platforms = request.getPlatforms() == null || request.getPlatforms().isEmpty()
+            ? WaterDefaults.platforms()
+            : mergePlatforms(request.getPlatforms(), config.getPlatformsJson());
+        config.setPlatformsJson(JsonUtils.toJsonString(platforms));
         List<WaterDtos.ForceHumanRule> rules = request.getForceHumanRules() == null || request.getForceHumanRules().isEmpty()
             ? WaterDefaults.forceHumanRules()
             : sanitizeForceHumanRules(request.getForceHumanRules());
@@ -128,6 +132,7 @@ public class WaterIntegrationService {
         config.setAuthSecret(null);
         config.setCallbackSecret(null);
         config.setEndpointsJson(JsonUtils.toJsonString(WaterDefaults.endpoints()));
+        config.setPlatformsJson(JsonUtils.toJsonString(WaterDefaults.platforms()));
         config.setForceHumanRulesJson(JsonUtils.toJsonString(WaterDefaults.forceHumanRules()));
         configMapper.updateById(config);
         return toView(config);
@@ -307,6 +312,36 @@ public class WaterIntegrationService {
                 "responseCode", result.getResponseCode(),
                 "balance", result.getBalance()
             ));
+        return result;
+    }
+
+    /** 缴费记录 · 营收 /pay */
+    public WaterDtos.PayResult pay(String accountNo, WaterDtos.QueryContext ctx) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "pay");
+        WaterDtos.PayResult result = isMock(config)
+            ? mockClient.pay(accountNo)
+            : httpClient.pay(config, accountNo);
+        writeQueryLog("pay", ctx == null ? null : ctx.getPhone(), accountNo,
+            ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
+            (int) (System.currentTimeMillis() - start),
+            Map.of("count", result.getItems() == null ? 0 : result.getItems().size()));
+        return result;
+    }
+
+    /** 用水信息 · 营收 /waterBill */
+    public WaterDtos.WaterUsageResult waterBill(String accountNo, WaterDtos.QueryContext ctx) {
+        long start = System.currentTimeMillis();
+        WaterIntegrationConfig config = requireConfig();
+        ensureEnabled(config, "waterBill");
+        WaterDtos.WaterUsageResult result = isMock(config)
+            ? mockClient.waterBill(accountNo)
+            : httpClient.waterBill(config, accountNo);
+        writeQueryLog("waterBill", ctx == null ? null : ctx.getPhone(), accountNo,
+            ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
+            (int) (System.currentTimeMillis() - start),
+            Map.of("count", result.getItems() == null ? 0 : result.getItems().size()));
         return result;
     }
 
@@ -665,6 +700,8 @@ public class WaterIntegrationService {
                 case "accountProfile" -> accountProfile(param(params, "accountNo", "0101028831"), null);
                 case "billing" -> billing(param(params, "accountNo", "0101028831"),
                     param(params, "channel", "CALLCENTER"), null);
+                case "pay" -> pay(param(params, "accountNo", "0101028831"), null);
+                case "waterBill" -> waterBill(param(params, "accountNo", "0101028831"), null);
                 case "outage" -> outage(param(params, "accountNo", "0101028831"), null);
                 case "outageMap" -> waterOutageService.mapUrl();
                 case "departments" -> departments();
@@ -994,6 +1031,7 @@ public class WaterIntegrationService {
         config.setTimeoutMs(8000);
         config.setAuthType("BEARER");
         config.setEndpointsJson(JsonUtils.toJsonString(WaterDefaults.endpoints()));
+        config.setPlatformsJson(JsonUtils.toJsonString(WaterDefaults.platforms()));
         config.setForceHumanRulesJson(JsonUtils.toJsonString(WaterDefaults.forceHumanRules()));
         configMapper.insert(config);
         return config;
@@ -1011,10 +1049,118 @@ public class WaterIntegrationService {
         view.setCallbackSecretSet(cbSet);
         view.setAuthSecret(authSet ? SECRET_MASK : "");
         view.setCallbackSecret(cbSet ? SECRET_MASK : "");
+        view.setPlatforms(maskPlatforms(parsePlatforms(config.getPlatformsJson())));
         view.setEndpoints(mergeEndpoints(httpClient.parseEndpoints(config.getEndpointsJson())));
         view.setForceHumanRules(parseForceHumanRules(config.getForceHumanRulesJson()));
         view.setUpdatedAt(formatDate(config.getUpdateTime() != null ? config.getUpdateTime() : config.getCreateTime()));
         return view;
+    }
+
+    private List<WaterDtos.PlatformConfig> parsePlatforms(String json) {
+        if (!StringUtils.hasText(json)) {
+            return new ArrayList<>(WaterDefaults.platforms());
+        }
+        try {
+            List<WaterDtos.PlatformConfig> parsed = JsonUtils.parseArray(json, WaterDtos.PlatformConfig.class);
+            if (parsed == null || parsed.isEmpty()) {
+                return new ArrayList<>(WaterDefaults.platforms());
+            }
+            return mergePlatforms(parsed, json);
+        } catch (Exception ignored) {
+            return new ArrayList<>(WaterDefaults.platforms());
+        }
+    }
+
+    private List<WaterDtos.PlatformConfig> mergePlatforms(List<WaterDtos.PlatformConfig> incoming, String previousJson) {
+        Map<String, WaterDtos.PlatformConfig> previous = new java.util.LinkedHashMap<>();
+        if (StringUtils.hasText(previousJson)) {
+            try {
+                List<WaterDtos.PlatformConfig> old = JsonUtils.parseArray(previousJson, WaterDtos.PlatformConfig.class);
+                if (old != null) {
+                    for (WaterDtos.PlatformConfig item : old) {
+                        if (item != null && StringUtils.hasText(item.getCode())) {
+                            previous.put(item.getCode(), item);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
+        Map<String, WaterDtos.PlatformConfig> defaults = new java.util.LinkedHashMap<>();
+        for (WaterDtos.PlatformConfig item : WaterDefaults.platforms()) {
+            defaults.put(item.getCode(), item);
+        }
+        List<WaterDtos.PlatformConfig> source = incoming == null || incoming.isEmpty()
+            ? new ArrayList<>(defaults.values())
+            : incoming;
+        List<WaterDtos.PlatformConfig> result = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (WaterDtos.PlatformConfig item : source) {
+            if (item == null || !StringUtils.hasText(item.getCode())) {
+                continue;
+            }
+            String code = item.getCode().trim();
+            if (!seen.add(code)) {
+                continue;
+            }
+            WaterDtos.PlatformConfig base = defaults.getOrDefault(code, previous.getOrDefault(code, item));
+            WaterDtos.PlatformConfig old = previous.get(code);
+            WaterDtos.PlatformConfig merged = new WaterDtos.PlatformConfig();
+            merged.setCode(code);
+            merged.setName(StringUtils.hasText(item.getName()) ? item.getName().trim() : base.getName());
+            merged.setEnabled(item.getEnabled() == null || item.getEnabled());
+            merged.setBaseUrl(item.getBaseUrl() == null ? "" : item.getBaseUrl().trim());
+            merged.setTimeoutMs(item.getTimeoutMs() == null ? (base.getTimeoutMs() == null ? 8000 : base.getTimeoutMs()) : item.getTimeoutMs());
+            String authType = StringUtils.hasText(item.getAuthType()) ? item.getAuthType().trim().toUpperCase() : "BEARER";
+            merged.setAuthType(authType);
+            if (StringUtils.hasText(item.getAuthSecret()) && !SECRET_MASK.equals(item.getAuthSecret())) {
+                merged.setAuthSecret(item.getAuthSecret().trim());
+            } else if (old != null) {
+                merged.setAuthSecret(old.getAuthSecret());
+            } else {
+                merged.setAuthSecret(null);
+            }
+            merged.setUsername(item.getUsername() == null ? "" : item.getUsername().trim());
+            if (StringUtils.hasText(item.getPassword()) && !SECRET_MASK.equals(item.getPassword())) {
+                merged.setPassword(item.getPassword().trim());
+            } else if (old != null) {
+                merged.setPassword(old.getPassword());
+            } else {
+                merged.setPassword(null);
+            }
+            merged.setTokenUrl(item.getTokenUrl() == null ? "" : item.getTokenUrl().trim());
+            merged.setRemark(item.getRemark() == null ? "" : item.getRemark().trim());
+            result.add(merged);
+        }
+        if (result.isEmpty()) {
+            return new ArrayList<>(WaterDefaults.platforms());
+        }
+        return result;
+    }
+
+    private List<WaterDtos.PlatformConfig> maskPlatforms(List<WaterDtos.PlatformConfig> platforms) {
+        List<WaterDtos.PlatformConfig> list = new ArrayList<>();
+        for (WaterDtos.PlatformConfig item : platforms) {
+            WaterDtos.PlatformConfig view = new WaterDtos.PlatformConfig();
+            view.setCode(item.getCode());
+            view.setName(item.getName());
+            view.setEnabled(item.getEnabled());
+            view.setBaseUrl(item.getBaseUrl());
+            view.setTimeoutMs(item.getTimeoutMs());
+            view.setAuthType(item.getAuthType());
+            boolean authSet = StringUtils.hasText(item.getAuthSecret());
+            boolean pwdSet = StringUtils.hasText(item.getPassword());
+            view.setAuthSecretSet(authSet);
+            view.setPasswordSet(pwdSet);
+            view.setAuthSecret(authSet ? SECRET_MASK : "");
+            view.setPassword(pwdSet ? SECRET_MASK : "");
+            view.setUsername(item.getUsername());
+            view.setTokenUrl(item.getTokenUrl());
+            view.setRemark(item.getRemark());
+            list.add(view);
+        }
+        return list;
     }
 
     private List<WaterDtos.ForceHumanRule> parseForceHumanRules(String json) {
@@ -1164,6 +1310,7 @@ public class WaterIntegrationService {
             merged.setEnabled(item.getEnabled() == null || item.getEnabled());
             merged.setPath(StringUtils.hasText(item.getPath()) ? item.getPath() : base.getPath());
             merged.setDirection(StringUtils.hasText(item.getDirection()) ? item.getDirection() : base.getDirection());
+            merged.setPlatformCode(StringUtils.hasText(item.getPlatformCode()) ? item.getPlatformCode().trim() : null);
             defaults.put(item.getKey(), merged);
         }
         return List.copyOf(defaults.values());

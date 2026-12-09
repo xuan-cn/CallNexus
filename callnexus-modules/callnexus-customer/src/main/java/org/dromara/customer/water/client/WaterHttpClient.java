@@ -14,28 +14,67 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Component
 public class WaterHttpClient {
 
+    private final ConcurrentHashMap<String, String> tokenCache = new ConcurrentHashMap<>();
+
     public WaterDtos.AccountByPhoneResult accountByPhone(WaterIntegrationConfig config, String phone) {
-        return get(config, "accountByPhone", Map.of("phone", phone), WaterDtos.AccountByPhoneResult.class);
+        return adaptAccountByPhone(getRaw(config, "accountByPhone", Map.of("phone", phone)), phone);
     }
 
     public WaterDtos.AccountProfile accountProfile(WaterIntegrationConfig config, String accountNo) {
-        return get(config, "accountProfile", Map.of("accountNo", accountNo), WaterDtos.AccountProfile.class);
+        return adaptAccountProfile(getRaw(config, "accountProfile", Map.of("accountNo", accountNo)), accountNo);
     }
 
     public WaterDtos.BillingResult billing(WaterIntegrationConfig config, String accountNo, String channel) {
-        return get(config, "billing", Map.of("accountNo", accountNo, "channel", channel == null ? "CALLCENTER" : channel),
-            WaterDtos.BillingResult.class);
+        Map<String, String> params = Map.of(
+            "accountNo", accountNo,
+            "channel", channel == null ? "CALLCENTER" : channel
+        );
+        WaterDtos.BillingResult result = adaptBilling(getRaw(config, "billing", params), accountNo);
+        if (endpointEnabled(config, "pay") && hasBoundPath(config, "pay")) {
+            try {
+                List<WaterDtos.PaymentItem> payments = adaptPayments(getRaw(config, "pay", params));
+                if (!payments.isEmpty()) {
+                    result.setRecentPayments(payments);
+                }
+            } catch (Exception ignored) {
+                // optional
+            }
+        }
+        return result;
     }
 
-    public WaterDtos.OutageResult outage(WaterIntegrationConfig config, String accountNo) {
-        return get(config, "outage", Map.of("accountNo", accountNo), WaterDtos.OutageResult.class);
+    public WaterDtos.PayResult pay(WaterIntegrationConfig config, String accountNo) {
+        Map<String, String> params = Map.of("accountNo", accountNo == null ? "" : accountNo);
+        WaterDtos.PayResult result = new WaterDtos.PayResult();
+        result.setAccountNo(accountNo);
+        try {
+            List<WaterDtos.PaymentItem> items = adaptPayments(getRaw(config, "pay", params));
+            result.setItems(items);
+            result.setResponseCode("OK");
+            result.setMessage(items.isEmpty() ? "empty" : ("count=" + items.size()));
+        } catch (Exception e) {
+            result.setResponseCode("ERROR");
+            result.setMessage(e.getMessage());
+        }
+        return result;
+    }
+
+    public WaterDtos.WaterUsageResult waterBill(WaterIntegrationConfig config, String accountNo) {
+        Map<String, String> params = Map.of("accountNo", accountNo == null ? "" : accountNo);
+        return adaptWaterUsage(getRaw(config, "waterBill", params), accountNo);
+    }
+
+    public Object rawJson(WaterIntegrationConfig config, String apiKey, Map<String, String> params) {
+        return JsonUtils.parseObject(getRaw(config, apiKey, params == null ? Map.of() : params), Object.class);
     }
 
     @SuppressWarnings("unchecked")
@@ -47,11 +86,10 @@ public class WaterHttpClient {
                 .map(item -> JsonUtils.parseObject(JsonUtils.toJsonString(item), WaterDtos.DepartmentNode.class))
                 .collect(Collectors.toList());
         }
-        // 兼容 { data: [] }
         if (parsed instanceof Map<?, ?> map && map.get("data") != null) {
             return JsonUtils.parseArray(JsonUtils.toJsonString(map.get("data")), WaterDtos.DepartmentNode.class);
         }
-        throw new ServiceException("部门树响应格式无法解析");
+        throw new ServiceException("department tree parse failed");
     }
 
     public WaterDtos.DepartmentSuggestResult suggestDepartment(WaterIntegrationConfig config,
@@ -78,46 +116,52 @@ public class WaterHttpClient {
         return get(config, "ticketStatus", params, WaterDtos.DispatchStatusView.class);
     }
 
+    public WaterDtos.OutageResult outage(WaterIntegrationConfig config, String accountNo) {
+        return get(config, "outage", Map.of("accountNo", accountNo), WaterDtos.OutageResult.class);
+    }
+
     private <T> T get(WaterIntegrationConfig config, String apiKey, Map<String, String> params, Class<T> type) {
         return JsonUtils.parseObject(getRaw(config, apiKey, params), type);
     }
 
     private String getRaw(WaterIntegrationConfig config, String apiKey, Map<String, String> params) {
-        String url = buildUrl(config, apiKey, params);
+        ResolvedTarget target = resolveTarget(config, apiKey);
+        String url = buildUrl(target, apiKey, params, config);
         HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(url))
-            .timeout(Duration.ofMillis(timeout(config)))
+            .timeout(Duration.ofMillis(target.timeoutMs()))
             .GET();
-        applyAuth(builder, config);
-        return send(builder.build(), config);
+        applyAuth(builder, target);
+        return send(builder.build(), target.timeoutMs());
     }
 
     private <T> T post(WaterIntegrationConfig config, String apiKey, Object body, Class<T> type) {
-        String url = buildUrl(config, apiKey, Map.of());
+        ResolvedTarget target = resolveTarget(config, apiKey);
+        String url = buildUrl(target, apiKey, Map.of(), config);
         HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(url))
-            .timeout(Duration.ofMillis(timeout(config)))
+            .timeout(Duration.ofMillis(target.timeoutMs()))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8));
-        applyAuth(builder, config);
-        return JsonUtils.parseObject(send(builder.build(), config), type);
+        applyAuth(builder, target);
+        return JsonUtils.parseObject(send(builder.build(), target.timeoutMs()), type);
     }
 
-    private String send(HttpRequest request, WaterIntegrationConfig config) {
+    private String send(HttpRequest request, int timeoutMs) {
         try {
             HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(timeout(config)))
+                .connectTimeout(Duration.ofMillis(timeoutMs))
                 .version(HttpClient.Version.HTTP_1_1)
                 .build();
             HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 return unwrapData(response.body());
             }
-            throw new ServiceException("客户接口 HTTP " + response.statusCode() + ": " + abbreviate(response.body()));
+            throw new ServiceException("HTTP " + response.statusCode() + ": " + abbreviate(response.body()));
         } catch (ServiceException e) {
             throw e;
         } catch (Exception e) {
-            throw new ServiceException("调用客户接口失败: " + e.getMessage());
+            throw new ServiceException("customer api failed: " + e.getMessage());
         }
     }
 
@@ -131,27 +175,134 @@ public class WaterHttpClient {
                 return JsonUtils.toJsonString(map.get("data"));
             }
         } catch (Exception ignored) {
-            // raw body
+            // raw
         }
         return body;
     }
 
-    private void applyAuth(HttpRequest.Builder builder, WaterIntegrationConfig config) {
-        String secret = config.getAuthSecret();
-        if (secret == null || secret.isBlank()) {
+    private void applyAuth(HttpRequest.Builder builder, ResolvedTarget target) {
+        String type = target.authType() == null ? "NONE" : target.authType().trim().toUpperCase();
+        if ("BEARER".equals(type) && hasText(target.authSecret())) {
+            builder.header("Authorization", "Bearer " + target.authSecret());
             return;
         }
-        if ("BEARER".equalsIgnoreCase(config.getAuthType())) {
-            builder.header("Authorization", "Bearer " + secret);
-        } else if ("API_KEY".equalsIgnoreCase(config.getAuthType())) {
-            builder.header("X-Api-Key", secret);
+        if ("API_KEY".equals(type) && hasText(target.authSecret())) {
+            builder.header("X-Api-Key", target.authSecret());
+            return;
+        }
+        if ("BASIC".equals(type) && hasText(target.username()) && hasText(target.password())) {
+            String token = java.util.Base64.getEncoder()
+                .encodeToString((target.username() + ":" + target.password()).getBytes(StandardCharsets.UTF_8));
+            builder.header("Authorization", "Basic " + token);
+            return;
+        }
+        if ("PASSWORD_LOGIN".equals(type)) {
+            String bearer = target.authSecret();
+            if (!hasText(bearer)) {
+                bearer = obtainAccessToken(target);
+            }
+            if (hasText(bearer)) {
+                builder.header("Authorization", "Bearer " + bearer);
+            }
         }
     }
 
-    private String buildUrl(WaterIntegrationConfig config, String apiKey, Map<String, String> params) {
+    private String obtainAccessToken(ResolvedTarget target) {
+        String cacheKey = nvl(target.baseUrl()) + "|" + nvl(target.username()) + "|" + nvl(target.tokenUrl());
+        String cached = tokenCache.get(cacheKey);
+        if (hasText(cached)) {
+            return cached;
+        }
+        String tokenUrl = resolveTokenUrl(target);
+        if (tokenUrl == null) {
+            return null;
+        }
+        Map<String, String> body = new java.util.LinkedHashMap<>();
+        body.put("username", hasText(target.username()) ? target.username() : "test");
+        body.put("password", hasText(target.password()) ? target.password() : "test");
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(tokenUrl))
+                .timeout(Duration.ofMillis(target.timeoutMs()))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8))
+                .build();
+            String raw = send(request, target.timeoutMs());
+            String token = extractToken(raw);
+            if (hasText(token)) {
+                tokenCache.put(cacheKey, token);
+            }
+            return token;
+        } catch (ServiceException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ServiceException("login failed: " + e.getMessage());
+        }
+    }
+
+    private String resolveTokenUrl(ResolvedTarget target) {
+        String path = target.tokenUrl();
+        if (!hasText(path)) {
+            path = "/login";
+        }
+        if (path.startsWith("http://") || path.startsWith("https://")) {
+            return path;
+        }
+        String base = target.baseUrl() == null ? "" : target.baseUrl().replaceAll("/$", "");
+        if (!hasText(base)) {
+            return null;
+        }
+        return base + (path.startsWith("/") ? path : "/" + path);
+    }
+
+    private String extractToken(String raw) {
+        if (!hasText(raw)) {
+            return null;
+        }
+        try {
+            Object parsed = JsonUtils.parseObject(raw, Object.class);
+            if (parsed instanceof Map<?, ?> map) {
+                Object token = firstNonBlank(map.get("accessToken"), map.get("token"), map.get("access_token"));
+                if (token != null) {
+                    return String.valueOf(token);
+                }
+                Object data = map.get("data");
+                if (data instanceof Map<?, ?> dataMap) {
+                    Object nested = firstNonBlank(dataMap.get("accessToken"), dataMap.get("token"), dataMap.get("access_token"));
+                    if (nested != null) {
+                        return String.valueOf(nested);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            return raw.trim();
+        }
+        return null;
+    }
+
+    private Object firstNonBlank(Object... values) {
+        if (values == null) {
+            return null;
+        }
+        for (Object value : values) {
+            if (value != null && !String.valueOf(value).isBlank()) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    private String buildUrl(ResolvedTarget target, String apiKey, Map<String, String> params, WaterIntegrationConfig config) {
         String path = pathOf(config, apiKey);
-        String base = config.getBaseUrl() == null ? "" : config.getBaseUrl().replaceAll("/$", "");
-        String full = base + (path.startsWith("/") ? path : "/" + path);
+        if (path != null && (path.startsWith("http://") || path.startsWith("https://"))) {
+            return appendQuery(path, params);
+        }
+        String base = target.baseUrl() == null ? "" : target.baseUrl().replaceAll("/$", "");
+        String full = base + (path == null || path.isBlank() ? "" : (path.startsWith("/") ? path : "/" + path));
+        return appendQuery(full, params);
+    }
+
+    private String appendQuery(String full, Map<String, String> params) {
         if (params == null || params.isEmpty()) {
             return full;
         }
@@ -161,6 +312,58 @@ public class WaterHttpClient {
                 + URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8))
             .collect(Collectors.joining("&"));
         return full + (full.contains("?") ? "&" : "?") + query;
+    }
+
+    private ResolvedTarget resolveTarget(WaterIntegrationConfig config, String apiKey) {
+        WaterDtos.EndpointConfig endpoint = parseEndpoints(config.getEndpointsJson()).stream()
+            .filter(item -> apiKey.equals(item.getKey()))
+            .findFirst()
+            .orElse(null);
+        String platformCode = endpoint == null ? null : endpoint.getPlatformCode();
+        if (hasText(platformCode)) {
+            WaterDtos.PlatformConfig platform = parsePlatforms(config.getPlatformsJson()).stream()
+                .filter(item -> platformCode.equals(item.getCode()))
+                .findFirst()
+                .orElse(null);
+            if (platform != null) {
+                int timeout = platform.getTimeoutMs() == null || platform.getTimeoutMs() < 1000
+                    ? timeout(config) : platform.getTimeoutMs();
+                return new ResolvedTarget(
+                    platform.getBaseUrl(),
+                    platform.getAuthType(),
+                    platform.getAuthSecret(),
+                    platform.getUsername(),
+                    platform.getPassword(),
+                    platform.getTokenUrl(),
+                    timeout
+                );
+            }
+        }
+        return new ResolvedTarget(
+            config.getBaseUrl(),
+            config.getAuthType(),
+            config.getAuthSecret(),
+            null,
+            null,
+            null,
+            timeout(config)
+        );
+    }
+
+    private List<WaterDtos.PlatformConfig> parsePlatforms(String json) {
+        if (json == null || json.isBlank()) {
+            return WaterDefaults.platforms();
+        }
+        try {
+            List<WaterDtos.PlatformConfig> parsed = JsonUtils.parseArray(json, WaterDtos.PlatformConfig.class);
+            return parsed == null || parsed.isEmpty() ? WaterDefaults.platforms() : parsed;
+        } catch (Exception e) {
+            return WaterDefaults.platforms();
+        }
+    }
+
+    private record ResolvedTarget(String baseUrl, String authType, String authSecret,
+                                  String username, String password, String tokenUrl, int timeoutMs) {
     }
 
     private String pathOf(WaterIntegrationConfig config, String apiKey) {
@@ -196,6 +399,14 @@ public class WaterHttpClient {
             .orElse(true);
     }
 
+    private boolean hasBoundPath(WaterIntegrationConfig config, String apiKey) {
+        return parseEndpoints(config.getEndpointsJson()).stream()
+            .filter(item -> apiKey.equals(item.getKey()))
+            .findFirst()
+            .map(item -> hasText(item.getPath()) && hasText(item.getPlatformCode()))
+            .orElse(false);
+    }
+
     private int timeout(WaterIntegrationConfig config) {
         return config.getTimeoutMs() == null || config.getTimeoutMs() < 1000 ? 8000 : config.getTimeoutMs();
     }
@@ -205,5 +416,208 @@ public class WaterHttpClient {
             return "";
         }
         return text.length() <= 200 ? text : text.substring(0, 200) + "...";
+    }
+
+    @SuppressWarnings("unchecked")
+    private WaterDtos.AccountProfile adaptAccountProfile(String raw, String accountNo) {
+        WaterDtos.AccountProfile direct = tryParse(raw, WaterDtos.AccountProfile.class);
+        if (direct != null && hasText(direct.getAccountNo()) && hasText(direct.getAccountName())) {
+            return direct;
+        }
+        Object parsed = JsonUtils.parseObject(raw, Object.class);
+        WaterDtos.AccountProfile profile = new WaterDtos.AccountProfile();
+        profile.setAccountNo(accountNo);
+        if (parsed instanceof Map<?, ?> map) {
+            Object consObj = map.get("C_CONS");
+            if (consObj instanceof Map<?, ?> cons) {
+                profile.setAccountNo(str(firstNonBlank(cons.get("CONS_NO"), accountNo)));
+                profile.setAccountName(str(cons.get("CONS_NAME")));
+                profile.setAddress(str(cons.get("WATER_ADDR")));
+                profile.setRegion(str(firstNonBlank(cons.get("MR_SECT_NAME"), cons.get("ORG_NAME"))));
+            }
+            Object contactObj = map.get("C_CONTACT");
+            if (contactObj instanceof List<?> list && !list.isEmpty() && list.get(0) instanceof Map<?, ?> contact) {
+                profile.setReservedPhone(str(firstNonBlank(contact.get("MOBILE"), contact.get("HOMEPHONE"))));
+            }
+        }
+        if (!hasText(profile.getAccountNo())) {
+            profile.setAccountNo(accountNo);
+        }
+        return profile;
+    }
+
+    @SuppressWarnings("unchecked")
+    private WaterDtos.BillingResult adaptBilling(String raw, String accountNo) {
+        WaterDtos.BillingResult direct = tryParse(raw, WaterDtos.BillingResult.class);
+        if (direct != null && hasText(direct.getAccountNo()) && direct.getResponseCode() != null) {
+            return direct;
+        }
+        WaterDtos.BillingResult result = new WaterDtos.BillingResult();
+        result.setAccountNo(accountNo);
+        result.setResponseCode("OK");
+        List<Map<String, Object>> rows = extractRows(JsonUtils.parseObject(raw, Object.class));
+        if (!rows.isEmpty()) {
+            Map<String, Object> first = rows.get(0);
+            result.setAccountNo(str(firstNonBlank(first.get("CONS_NO"), accountNo)));
+            result.setAccountName(str(first.get("CONS_NAME")));
+            result.setAddress(str(first.get("ADDR")));
+            result.setBalance(trimNumber(str(first.get("PREPAY_AMT"))));
+            result.setBillingPeriod(str(first.get("YM")));
+            double total = 0;
+            int periods = 0;
+            for (Map<String, Object> row : rows) {
+                Double owe = toDouble(row.get("OWE_AMT"));
+                if (owe != null && owe > 0) {
+                    total += owe;
+                    periods++;
+                }
+            }
+            result.setArrearsPeriods(periods);
+            result.setArrearsTotal(String.format("%.2f", total));
+            result.setCurrentAmountDue(result.getArrearsTotal());
+            if (periods == 0 && rows.size() == 1) {
+                result.setResponseCode("EMPTY");
+            }
+        } else {
+            result.setResponseCode("EMPTY");
+            result.setArrearsTotal("0.00");
+        }
+        // keep Chinese status expected by service logs
+        if ("OK".equals(result.getResponseCode())) {
+            result.setResponseCode("\u6210\u529f");
+        } else if ("EMPTY".equals(result.getResponseCode())) {
+            result.setResponseCode("\u6682\u65e0\u8d26\u5355\u6570\u636e");
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<WaterDtos.PaymentItem> adaptPayments(String raw) {
+        List<WaterDtos.PaymentItem> list = new ArrayList<>();
+        List<Map<String, Object>> rows = extractRows(JsonUtils.parseObject(raw, Object.class));
+        for (Map<String, Object> row : rows) {
+            WaterDtos.PaymentItem item = new WaterDtos.PaymentItem();
+            item.setPeriod(str(firstNonBlank(row.get("YM"), row.get("CHARGE_DATE"))));
+            item.setAmount(trimNumber(str(firstNonBlank(row.get("RCV_AMT"), row.get("amount")))));
+            item.setPaidAt(str(row.get("CHARGE_DATE")));
+            item.setStatus(str(firstNonBlank(row.get("PAY_TYPE"), row.get("status"), "paid")));
+            item.setPayMode(str(row.get("PAY_MODE")));
+            item.setBalanceAfter(trimNumber(str(row.get("THIS_BAL"))));
+            list.add(item);
+            if (list.size() >= 20) {
+                break;
+            }
+        }
+        return list;
+    }
+
+    @SuppressWarnings("unchecked")
+    private WaterDtos.WaterUsageResult adaptWaterUsage(String raw, String accountNo) {
+        WaterDtos.WaterUsageResult result = new WaterDtos.WaterUsageResult();
+        result.setAccountNo(accountNo);
+        List<Map<String, Object>> rows = extractRows(JsonUtils.parseObject(raw, Object.class));
+        for (Map<String, Object> row : rows) {
+            WaterDtos.WaterUsageItem item = new WaterDtos.WaterUsageItem();
+            item.setPeriod(str(row.get("YM")));
+            item.setLastRead(trimNumber(str(row.get("LAST_MR_NUM"))));
+            item.setThisRead(trimNumber(str(row.get("THIS_READ"))));
+            item.setUsage(trimNumber(str(firstNonBlank(row.get("T_PQ"), row.get("ADD_PQ")))));
+            item.setAmountDue(trimNumber(str(row.get("RCVBL_AMT"))));
+            item.setSettleStatus(str(row.get("SETTLE_FLAG_STR")));
+            item.setAccountName(str(row.get("CONS_NAME")));
+            if (!hasText(result.getAccountNo())) {
+                result.setAccountNo(str(firstNonBlank(row.get("CONS_NO"), accountNo)));
+            }
+            result.getItems().add(item);
+            if (result.getItems().size() >= 24) {
+                break;
+            }
+        }
+        result.setResponseCode("\u6210\u529f");
+        result.setMessage(result.getItems().isEmpty() ? "empty" : ("count=" + result.getItems().size()));
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private WaterDtos.AccountByPhoneResult adaptAccountByPhone(String raw, String phone) {
+        WaterDtos.AccountByPhoneResult direct = tryParse(raw, WaterDtos.AccountByPhoneResult.class);
+        if (direct != null && hasText(direct.getAccountNo())) {
+            if (!hasText(direct.getPhone())) {
+                direct.setPhone(phone);
+            }
+            return direct;
+        }
+        WaterDtos.AccountByPhoneResult result = new WaterDtos.AccountByPhoneResult();
+        result.setPhone(phone);
+        Object parsed = JsonUtils.parseObject(raw, Object.class);
+        if (parsed instanceof Map<?, ?> map) {
+            Object cons = map.get("C_CONS");
+            if (cons instanceof Map<?, ?> consMap) {
+                result.setAccountNo(str(consMap.get("CONS_NO")));
+            } else {
+                result.setAccountNo(str(firstNonBlank(map.get("accountNo"), map.get("CONS_NO"))));
+            }
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> extractRows(Object parsed) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        if (parsed instanceof Map<?, ?> map) {
+            Object rowsObj = map.get("rows");
+            if (rowsObj instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item instanceof Map<?, ?> row) {
+                        rows.add((Map<String, Object>) row);
+                    }
+                }
+            }
+        } else if (parsed instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> row) {
+                    rows.add((Map<String, Object>) row);
+                }
+            }
+        }
+        return rows;
+    }
+
+    private <T> T tryParse(String raw, Class<T> type) {
+        try {
+            return JsonUtils.parseObject(raw, type);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean hasText(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    private String nvl(String value) {
+        return value == null ? "" : value;
+    }
+
+    private String str(Object value) {
+        return value == null ? null : String.valueOf(value).trim();
+    }
+
+    private String trimNumber(String value) {
+        if (value == null) {
+            return null;
+        }
+        return value.trim().replaceAll("\\s+", "");
+    }
+
+    private Double toDouble(Object value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            return Double.parseDouble(String.valueOf(value).trim().replaceAll("\\s+", ""));
+        } catch (Exception e) {
+            return null;
+        }
     }
 }
