@@ -470,6 +470,10 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             }
             if (Set.of(DtmfCaptureNodeHandler.TYPE, SpokenDigitCapture.TYPE).contains(type)) {
                 try {
+                    if (SpokenDigitCapture.TYPE.equals(type)) {
+                        SpokenDigitCapture.confirmationTemplate(config);
+                        SpokenDigitCapture.extraConfirmations(config);
+                    }
                     if (!customTextVariableKeys.contains(DtmfCaptureNodeHandler.config(config).outputVariable())) {
                         result.getErrors().add("按键采集输出必须选择已定义的文本变量：" + id);
                     }

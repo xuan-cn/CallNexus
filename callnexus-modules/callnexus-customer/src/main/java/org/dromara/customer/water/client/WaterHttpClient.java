@@ -59,7 +59,7 @@ public class WaterHttpClient {
         try {
             List<WaterDtos.PaymentItem> items = adaptPayments(getRaw(config, "pay", params));
             result.setItems(items);
-            result.setResponseCode("OK");
+            result.setResponseCode("\u6210\u529f");
             result.setMessage(items.isEmpty() ? "empty" : ("count=" + items.size()));
         } catch (Exception e) {
             result.setResponseCode("ERROR");

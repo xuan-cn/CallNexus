@@ -2,11 +2,15 @@ package org.dromara.ai.service;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
+import org.dromara.ai.domain.response.AiWorkflowNodeTraceResponse;
+import org.dromara.ai.domain.response.AiWorkflowTestExecutionResponse;
+import org.dromara.ai.service.impl.AiBusinessSubflowPreviewService;
 import org.dromara.ai.service.model.GuidedTurnDecision;
 
 import java.time.LocalDateTime;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -16,6 +20,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
+    @Test
+    void retainsOnlySuccessfulReadOnlySubflowResultsWithoutCopyingPrivateReplyIntoTicketSummary() {
+        var execution = new AiWorkflowTestExecutionResponse();
+        execution.setTurnNo(3);
+        var trace = new AiWorkflowNodeTraceResponse();
+        trace.setNodeType("BUSINESS_SERVICE");
+        trace.setBranchValue("SUCCESS");
+        trace.setTurnNo(2);
+        execution.setTraces(List.of(trace));
+        String reply = "营收系统显示该户当前欠费33元。";
+        var success = new AiBusinessSubflowPreviewService.Turn("SUCCESS", reply, execution, "SUBFLOW", Map.of(), "按户号查欠费");
+        assertNull(AiRealtimeMrcpEventService.subflowConsultationCandidate(success));
+        trace.setTurnNo(3);
+        var candidate = AiRealtimeMrcpEventService.subflowConsultationCandidate(success);
+        assertEquals("simple", candidate.ticketKind());
+        assertFalse(candidate.ticketSummary().contains("33"));
+        var failure = new AiBusinessSubflowPreviewService.Turn("HANDOFF_REQUIRED", reply, execution);
+        assertNull(AiRealtimeMrcpEventService.subflowConsultationCandidate(failure));
+    }
+
+    @Test
+    void permitsCompletedConsultationRetentionWhenChannelDisappearsBeforeListeningAgain() {
+        assertTrue(AiRealtimeMrcpEventService.consultationEndAllowsRetention("CHANNEL_GONE_BEFORE_RECOGNIZE"));
+        assertFalse(AiRealtimeMrcpEventService.consultationEndAllowsRetention("AI_HANDOFF_COMPLETE"));
+    }
     @Test
     void onlyHangupWithAutoCreationEnabledCanCreateWithoutConfirmation() {
         var hangup = AiRealtimeMrcpEventService.GuidedDraftTrigger.HANGUP;

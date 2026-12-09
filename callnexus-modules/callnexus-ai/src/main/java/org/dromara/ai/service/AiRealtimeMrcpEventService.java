@@ -1076,7 +1076,11 @@ public class AiRealtimeMrcpEventService {
             accepted = isInputTaskCurrent(runtime, generation);
             if (accepted) {
                 runtime.businessSubflowWait.set(next);
-                if (execution != null) runtime.completedConsultation = null;
+                if (execution != null) {
+                    runtime.completedConsultation = null;
+                    var consultation = runtime.consultationAutoCreate ? subflowConsultationCandidate(result) : null;
+                    runtime.pendingConsultation = consultation == null ? null : new ConsultationTurn(turn.getSequenceNo(), consultation);
+                }
             }
         }
         if (!accepted) {
@@ -2514,6 +2518,24 @@ public class AiRealtimeMrcpEventService {
             && (StringUtils.isBlank(next.ticketKind()) || "simple".equals(next.ticketKind())) ? completed : null;
     }
 
+    static GuidedTurnDecision subflowConsultationCandidate(AiBusinessSubflowPreviewService.Turn result) {
+        var execution = result.execution();
+        if (!"SUCCESS".equals(result.action()) || execution == null || StringUtils.isBlank(result.reply())
+            || execution.getTraces() == null || execution.getTraces().stream().noneMatch(trace ->
+                "BUSINESS_SERVICE".equals(trace.getNodeType()) && "SUCCESS".equals(trace.getBranchValue())
+                    && Objects.equals(execution.getTurnNo(), trace.getTurnNo()))) {
+            return null;
+        }
+        String name = StringUtils.left(StringUtils.blankToDefault(result.capabilityName(), "业务查询"), 100);
+        return new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT, result.reply(), Map.of(),
+            name + "咨询", "用户咨询" + name + "，系统查询成功并已答复。", null, "simple");
+    }
+
+    static boolean consultationEndAllowsRetention(String reason) {
+        return reason != null && Set.of("CHANNEL_HANGUP", "CHANNEL_HANGUP_COMPLETE", "CHANNEL_DESTROY",
+            "CONSECUTIVE_EMPTY_RECOGNITION", "CHANNEL_GONE_BEFORE_RECOGNIZE").contains(reason);
+    }
+
     static boolean isConsultationClosing(String speech) {
         return speech != null && speech.replaceAll("[\\p{P}\\s]+", "")
             .matches("(?:好(?:的)?|嗯)?(?:谢谢(?:你|您)?(?:了)?|再见|没有(?:了|别的问题了)|没(?:有)?其他问题了)(?:了|啊|哈|再见)?");
@@ -2525,8 +2547,7 @@ public class AiRealtimeMrcpEventService {
         if (!runtime.consultationAutoCreate) return;
         if (decision == null || runtime.guidedHandoffInProgress.get()
             || (original != null && (original.intake().saved() || original.intake().active()))
-            || !("CHANNEL_HANGUP".equals(reason) || "CHANNEL_HANGUP_COMPLETE".equals(reason)
-                || "CHANNEL_DESTROY".equals(reason) || "CONSECUTIVE_EMPTY_RECOGNITION".equals(reason))) {
+            || !consultationEndAllowsRetention(reason)) {
             log.info("普通咨询未留单，businessCallId={}，reason={}，hasCompletedCandidate={}，handoff={}，hasBusinessIntake={}",
                 runtime.businessCallId, reason, decision != null, runtime.guidedHandoffInProgress.get(),
                 original != null && (original.intake().saved() || original.intake().active()));

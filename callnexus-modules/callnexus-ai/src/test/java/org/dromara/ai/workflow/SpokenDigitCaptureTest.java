@@ -1,13 +1,52 @@
 package org.dromara.ai.workflow;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import org.dromara.ai.workflow.handler.SpokenDigitCapture;
+import org.dromara.common.core.exception.ServiceException;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Tag("dev")
 class SpokenDigitCaptureTest {
+    @Test
+    void matchesExtraPhrasesOnlyAsAWholeAndOnlyAfterAllDigitsAreCollected() {
+        var config = JsonNodeFactory.instance.objectNode().put("confirmationPhrases", "好的\n就是这个号");
+        var phrases = SpokenDigitCapture.extraConfirmations(config);
+        var template = SpokenDigitCapture.confirmationTemplate(config);
+        var whole = new SpokenDigitCapture.State("0012", "3456", 0);
+        assertThat(SpokenDigitCapture.accept(whole, 8, "就是这个号。", template, phrases).digits()).isEqualTo("00123456");
+        assertThat(SpokenDigitCapture.accept(whole, 8, "好的，最后一位是九", template, phrases).digits()).isNull();
+        assertThat(SpokenDigitCapture.accept(whole, 8, "是的", template, phrases).digits()).isEqualTo("00123456");
+        var partial = new SpokenDigitCapture.State("", "0012", 0);
+        assertThat(SpokenDigitCapture.accept(partial, 8, "好的", template, phrases).digits()).isNull();
+        config.put("confirmationPhrases", "对，但是不对");
+        assertThatThrownBy(() -> SpokenDigitCapture.extraConfirmations(config)).isInstanceOf(ServiceException.class);
+    }
+    @Test
+    void usesCustomTemplateForWholeNumberAndRetryWithoutChangingConfirmationRules() {
+        var config = JsonNodeFactory.instance.objectNode().put("confirmationPrompt", "我听到的户号是{{digits}}，请问对吗？");
+        String template = SpokenDigitCapture.confirmationTemplate(config);
+        var first = SpokenDigitCapture.accept(SpokenDigitCapture.State.empty(), 4, "零一", template);
+        assertThat(first.prompt()).isEqualTo("您继续。");
+        var last = SpokenDigitCapture.accept(first.state(), 4, "二三", template);
+        assertThat(last.prompt()).isEqualTo("我听到的户号是零、一、二、三，请问对吗？");
+        assertThat(last.digits()).isNull();
+        assertThat(SpokenDigitCapture.accept(last.state(), 4, "嗯", template).prompt()).isEqualTo(last.prompt());
+        assertThat(SpokenDigitCapture.accept(last.state(), 4, "对", template).digits()).isEqualTo("0123");
+    }
+
+    @Test
+    void acceptsBlankTemplateButRequiresExactlyOneTokenWhenConfigured() {
+        var config = JsonNodeFactory.instance.objectNode().put("confirmationPrompt", " ");
+        assertThat(SpokenDigitCapture.confirmationTemplate(config)).isEqualTo("完整数字是{{digits}}，对吗？");
+        for (String text : new String[]{"请确认", "{{digits}}{{digits}}", "a".repeat(200) + "{{digits}}"}) {
+            config.put("confirmationPrompt", text);
+            assertThatThrownBy(() -> SpokenDigitCapture.confirmationTemplate(config)).isInstanceOf(ServiceException.class);
+        }
+    }
     @Test
     void acceptsRepeatedAffirmationsFromAsrButNotMixedOrFillerOnlySpeech() {
         var state = new SpokenDigitCapture.State("0012", "3456", 0);

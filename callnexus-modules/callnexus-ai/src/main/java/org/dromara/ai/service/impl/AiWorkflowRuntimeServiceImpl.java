@@ -464,7 +464,8 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         var node = findNode(definition, execution.getCurrentNodeId());
         var config = DtmfCaptureNodeHandler.config(node.path("config"));
         var outcome = wait.getExpiresAt().isAfter(LocalDateTime.now())
-            ? SpokenDigitCapture.accept(context.spokenDigits, config.digitCount(), request.getText())
+            ? SpokenDigitCapture.accept(context.spokenDigits, config.digitCount(), request.getText(),
+                SpokenDigitCapture.confirmationTemplate(node.path("config")), SpokenDigitCapture.extraConfirmations(node.path("config")))
             : new SpokenDigitCapture.Result(context.spokenDigits, "TIMEOUT", null, null);
         execution.setLastInputId(request.getInputId());
         execution.setTurnNo(execution.getTurnNo() + 1);
