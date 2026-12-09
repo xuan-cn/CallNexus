@@ -31,6 +31,7 @@ public class OutboundAutomaticRetryServiceImpl implements OutboundAutomaticRetry
     private final OutboundTaskMapper taskMapper;
     private final OutboundMemberMapper memberMapper;
     private final OutboundTaskRetryRuleMapper retryRuleMapper;
+    private final TicketCallbackService ticketCallbacks;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -74,6 +75,13 @@ public class OutboundAutomaticRetryServiceImpl implements OutboundAutomaticRetry
             reactivateCompletedTask(task.getId());
         } else {
             completeTaskIfFinished(task.getId());
+            // ESL/平台失败等走系统完成时，须结束工单「回访中」，避免办结后仍显示回访中
+            if (TicketCallbackService.SOURCE.equals(member.getSourceType())) {
+                OutboundMember latest = memberMapper.selectById(memberId);
+                if (latest != null) {
+                    ticketCallbacks.markVisitFinished(latest, suggestedResultCode, true);
+                }
+            }
         }
         log.info("外呼名单已按系统建议自动流转，taskId={}，memberId={}，result={}，nextStatus={}，nextRetryAt={}",
             task.getId(), memberId, suggestedResultCode, retry ? "RETRY" : "COMPLETED", nextRetryAt);

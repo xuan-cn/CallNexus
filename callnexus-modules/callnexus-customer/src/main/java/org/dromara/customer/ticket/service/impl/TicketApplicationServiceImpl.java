@@ -329,6 +329,11 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
             return;
         }
+        // 回访已结束（含拨打失败）时办结不再二次入队，避免办结后仍变「回访中」
+        String visitStatus = blankTo(ticket.getVisitStatus(), "NONE").toUpperCase();
+        if ("DONE".equals(visitStatus) || "FAILED".equals(visitStatus)) {
+            return;
+        }
         eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
     }
 

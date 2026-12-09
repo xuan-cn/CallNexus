@@ -59,7 +59,7 @@ public interface TicketCallbackPolicyMapper {
         WHERE p.tenant_id = #{tenant} AND p.mode IN ('AUTO', 'BOTH')
           AND f.deleted = 0 AND f.enabled = 1 AND f.business_type = 'TICKET'
           AND a.deleted = 0 AND a.task_type = 'AUTO' AND a.dial_mode = 'AGENTLESS_AI'
-          AND a.target_id IS NOT NULL AND a.status IN ('DRAFT', 'RUNNING', 'COMPLETED')
+          AND a.target_id IS NOT NULL AND a.status IN ('DRAFT', 'RUNNING', 'PAUSED', 'COMPLETED', 'STOPPED')
           AND t.deleted = 0 AND t.ticket_status IN ('RESOLVED', 'CLOSED')
           AND t.resolved_at > p.enabled_since
           AND t.resolved_at <= TIMESTAMPADD(MINUTE, -p.delay_minutes, #{now})

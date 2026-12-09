@@ -88,10 +88,16 @@ class TicketCallbackServiceTest {
     @Test
     void rejectsDuplicateAndBlacklistedRequestsWithoutCreatingMembers() {
         prepare();
-        when(members.selectOne(any())).thenReturn(new OutboundMember(), null);
-        when(blacklist.check(7L, "13800138000")).thenReturn(new OutboundBlacklistMatch());
+        OutboundMember existing = new OutboundMember();
+        existing.setId(99L);
+        when(members.selectOne(any())).thenReturn(existing);
         var request = new TicketCallbackService.Request(7L, "13800138000", true);
-        assertThatThrownBy(() -> service.enqueue(1L, request)).isInstanceOf(ServiceException.class).hasMessageContaining("已有");
+        // 已回访：静默幂等，不抛错、不插新名单
+        assertThat(service.enqueue(1L, request)).isEqualTo(99L);
+        verify(members, never()).insert(any(OutboundMember.class));
+
+        when(members.selectOne(any())).thenReturn(null);
+        when(blacklist.check(7L, "13800138000")).thenReturn(new OutboundBlacklistMatch());
         assertThatThrownBy(() -> service.enqueue(1L, request)).isInstanceOf(ServiceException.class).hasMessageContaining("黑名单");
         verify(members, never()).insert(any(OutboundMember.class));
     }

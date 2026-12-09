@@ -5,11 +5,9 @@
 
     <!-- 工单列表查询：排序与节点筛选均在 XML，不在 Java 拼 SQL。 节点文案由 WaterDispatchStatuses 传入。 -->
 
+    <!-- 列表默认最新在上；紧急/逾期仍靠行样式与筛选体现，不抢创建时间排序 -->
     <sql id="ticketListOrderBy">
-        ORDER BY CASE WHEN ticket_status IN ('OPEN', 'PROCESSING') THEN 0 ELSE 1 END,
-                 urgency_weight DESC,
-                 CASE deadline_status WHEN 'OVERDUE' THEN 0 WHEN 'DUE_SOON' THEN 1 ELSE 2 END,
-                 create_time DESC
+        ORDER BY create_time DESC, id DESC
     </sql>
 
     <select id="selectDataScopePageOrdered" resultType="org.dromara.customer.ticket.domain.Ticket">
