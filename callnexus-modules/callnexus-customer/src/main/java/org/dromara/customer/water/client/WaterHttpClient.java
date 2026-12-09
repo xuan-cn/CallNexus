@@ -23,7 +23,17 @@ import java.util.stream.Collectors;
 @Component
 public class WaterHttpClient {
 
-    private final ConcurrentHashMap<String, String> tokenCache = new ConcurrentHashMap<>();
+    /** Default token TTL when login response has no expiresIn (30 minutes). */
+    private static final long DEFAULT_TOKEN_TTL_MS = 30L * 60L * 1000L;
+    /** Refresh skew so near-expiry tokens are treated as expired. */
+    private static final long TOKEN_REFRESH_SKEW_MS = 60L * 1000L;
+
+    private final ConcurrentHashMap<String, CachedToken> tokenCache = new ConcurrentHashMap<>();
+
+    /** Drop cached PASSWORD_LOGIN tokens (e.g. after platform auth config changes). */
+    public void clearTokenCache() {
+        tokenCache.clear();
+    }
 
     public WaterDtos.AccountByPhoneResult accountByPhone(WaterIntegrationConfig config, String phone) {
         return adaptAccountByPhone(getRaw(config, "accountByPhone", Map.of("phone", phone)), phone);
@@ -59,7 +69,7 @@ public class WaterHttpClient {
         try {
             List<WaterDtos.PaymentItem> items = adaptPayments(getRaw(config, "pay", params));
             result.setItems(items);
-            result.setResponseCode("OK");
+            result.setResponseCode("\u6210\u529f");
             result.setMessage(items.isEmpty() ? "empty" : ("count=" + items.size()));
         } catch (Exception e) {
             result.setResponseCode("ERROR");
@@ -125,26 +135,44 @@ public class WaterHttpClient {
     }
 
     private String getRaw(WaterIntegrationConfig config, String apiKey, Map<String, String> params) {
-        ResolvedTarget target = resolveTarget(config, apiKey);
-        String url = buildUrl(target, apiKey, params, config);
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-            .uri(URI.create(url))
-            .timeout(Duration.ofMillis(target.timeoutMs()))
-            .GET();
-        applyAuth(builder, target);
-        return send(builder.build(), target.timeoutMs());
+        return exchange(config, apiKey, params, null);
     }
 
     private <T> T post(WaterIntegrationConfig config, String apiKey, Object body, Class<T> type) {
+        return JsonUtils.parseObject(exchange(config, apiKey, Map.of(), body), type);
+    }
+
+    /**
+     * Authenticated exchange. For PASSWORD_LOGIN (without static authSecret):
+     * on HTTP 401 clear token cache, re-login, and retry the business request once.
+     */
+    private String exchange(WaterIntegrationConfig config, String apiKey, Map<String, String> params, Object body) {
         ResolvedTarget target = resolveTarget(config, apiKey);
-        String url = buildUrl(target, apiKey, Map.of(), config);
+        try {
+            return doExchange(config, apiKey, params, body, target);
+        } catch (ServiceException ex) {
+            if (!isUnauthorized(ex) || !canRefreshPasswordLogin(target)) {
+                throw ex;
+            }
+            invalidateCachedToken(target);
+            return doExchange(config, apiKey, params, body, target);
+        }
+    }
+
+    private String doExchange(WaterIntegrationConfig config, String apiKey, Map<String, String> params,
+                              Object body, ResolvedTarget target) {
+        String url = buildUrl(target, apiKey, params == null ? Map.of() : params, config);
         HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(url))
-            .timeout(Duration.ofMillis(target.timeoutMs()))
-            .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8));
+            .timeout(Duration.ofMillis(target.timeoutMs()));
+        if (body == null) {
+            builder.GET();
+        } else {
+            builder.header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8));
+        }
         applyAuth(builder, target);
-        return JsonUtils.parseObject(send(builder.build(), target.timeoutMs()), type);
+        return send(builder.build(), target.timeoutMs());
     }
 
     private String send(HttpRequest request, int timeoutMs) {
@@ -161,8 +189,43 @@ public class WaterHttpClient {
         } catch (ServiceException e) {
             throw e;
         } catch (Exception e) {
-            throw new ServiceException("customer api failed: " + e.getMessage());
+            String detail = e.getMessage();
+            if (detail == null || detail.isBlank()) {
+                detail = e.getClass().getSimpleName();
+            }
+            throw new ServiceException("customer api failed: " + detail);
         }
+    }
+
+    /**
+     * Whether REAL mode can actually call remote for this endpoint
+     * (has absolute baseUrl and not the placeholder example.com).
+     */
+    public boolean isRemoteReady(WaterIntegrationConfig config, String apiKey) {
+        if (config == null || apiKey == null || apiKey.isBlank()) {
+            return false;
+        }
+        ResolvedTarget target = resolveTarget(config, apiKey);
+        String path = pathOf(config, apiKey);
+        if (path != null && (path.startsWith("http://") || path.startsWith("https://"))) {
+            return !path.contains("example.com");
+        }
+        String base = target.baseUrl() == null ? "" : target.baseUrl().trim();
+        return !base.isEmpty() && !base.contains("example.com");
+    }
+
+    private boolean canRefreshPasswordLogin(ResolvedTarget target) {
+        return isPasswordLogin(target) && !hasText(target.authSecret());
+    }
+
+    private boolean isPasswordLogin(ResolvedTarget target) {
+        String type = target.authType() == null ? "NONE" : target.authType().trim().toUpperCase();
+        return "PASSWORD_LOGIN".equals(type);
+    }
+
+    private boolean isUnauthorized(ServiceException ex) {
+        String message = ex.getMessage();
+        return message != null && message.startsWith("HTTP 401");
     }
 
     private String unwrapData(String body) {
@@ -207,11 +270,24 @@ public class WaterHttpClient {
         }
     }
 
+    private String tokenCacheKey(ResolvedTarget target) {
+        // include password so credential rotation naturally misses the old entry
+        return nvl(target.baseUrl()) + "|" + nvl(target.username()) + "|" + nvl(target.password())
+            + "|" + nvl(target.tokenUrl());
+    }
+
+    private void invalidateCachedToken(ResolvedTarget target) {
+        tokenCache.remove(tokenCacheKey(target));
+    }
+
     private String obtainAccessToken(ResolvedTarget target) {
-        String cacheKey = nvl(target.baseUrl()) + "|" + nvl(target.username()) + "|" + nvl(target.tokenUrl());
-        String cached = tokenCache.get(cacheKey);
-        if (hasText(cached)) {
-            return cached;
+        String cacheKey = tokenCacheKey(target);
+        CachedToken cached = tokenCache.get(cacheKey);
+        if (cached != null && cached.usable()) {
+            return cached.token();
+        }
+        if (cached != null) {
+            tokenCache.remove(cacheKey, cached);
         }
         String tokenUrl = resolveTokenUrl(target);
         if (tokenUrl == null) {
@@ -227,16 +303,78 @@ public class WaterHttpClient {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8))
                 .build();
-            String raw = send(request, target.timeoutMs());
+            // login response kept raw so top-level expiresIn is not lost by unwrapData
+            String raw = sendRaw(request, target.timeoutMs());
             String token = extractToken(raw);
+            if (!hasText(token)) {
+                token = extractToken(unwrapData(raw));
+            }
             if (hasText(token)) {
-                tokenCache.put(cacheKey, token);
+                long expireAt = System.currentTimeMillis() + resolveTokenTtlMs(raw) - TOKEN_REFRESH_SKEW_MS;
+                if (expireAt <= System.currentTimeMillis()) {
+                    expireAt = System.currentTimeMillis() + TOKEN_REFRESH_SKEW_MS;
+                }
+                tokenCache.put(cacheKey, new CachedToken(token, expireAt));
             }
             return token;
         } catch (ServiceException e) {
             throw e;
         } catch (Exception e) {
             throw new ServiceException("login failed: " + e.getMessage());
+        }
+    }
+
+    private String sendRaw(HttpRequest request, int timeoutMs) {
+        try {
+            HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(timeoutMs))
+                .version(HttpClient.Version.HTTP_1_1)
+                .build();
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                return response.body() == null ? "" : response.body();
+            }
+            throw new ServiceException("HTTP " + response.statusCode() + ": " + abbreviate(response.body()));
+        } catch (ServiceException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ServiceException("login failed: " + e.getMessage());
+        }
+    }
+
+    private long resolveTokenTtlMs(String raw) {
+        Long seconds = extractExpiresInSeconds(raw);
+        if (seconds == null || seconds <= 0) {
+            return DEFAULT_TOKEN_TTL_MS;
+        }
+        return seconds * 1000L;
+    }
+
+    private Long extractExpiresInSeconds(String raw) {
+        if (!hasText(raw)) {
+            return null;
+        }
+        try {
+            Object parsed = JsonUtils.parseObject(raw, Object.class);
+            if (!(parsed instanceof Map<?, ?> map)) {
+                return null;
+            }
+            Object value = firstNonBlank(map.get("expiresIn"), map.get("expires_in"), map.get("expireIn"), map.get("expiration"));
+            if (value == null && map.get("data") instanceof Map<?, ?> dataMap) {
+                value = firstNonBlank(dataMap.get("expiresIn"), dataMap.get("expires_in"),
+                    dataMap.get("expireIn"), dataMap.get("expiration"));
+            }
+            if (value == null) {
+                return null;
+            }
+            long num = Long.parseLong(String.valueOf(value).trim());
+            // treat large values as milliseconds
+            if (num > 10_000_000L) {
+                return Math.max(1L, num / 1000L);
+            }
+            return num;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -278,6 +416,12 @@ public class WaterHttpClient {
             return raw.trim();
         }
         return null;
+    }
+
+    private record CachedToken(String token, long expireAtEpochMs) {
+        boolean usable() {
+            return token != null && !token.isBlank() && System.currentTimeMillis() < expireAtEpochMs;
+        }
     }
 
     private Object firstNonBlank(Object... values) {

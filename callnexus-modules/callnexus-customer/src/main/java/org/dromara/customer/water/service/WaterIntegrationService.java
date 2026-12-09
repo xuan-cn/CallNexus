@@ -119,6 +119,7 @@ public class WaterIntegrationService {
             : sanitizeForceHumanRules(request.getForceHumanRules());
         config.setForceHumanRulesJson(JsonUtils.toJsonString(rules));
         configMapper.updateById(config);
+        httpClient.clearTokenCache();
         return toView(config);
     }
 
@@ -135,6 +136,7 @@ public class WaterIntegrationService {
         config.setPlatformsJson(JsonUtils.toJsonString(WaterDefaults.platforms()));
         config.setForceHumanRulesJson(JsonUtils.toJsonString(WaterDefaults.forceHumanRules()));
         configMapper.updateById(config);
+        httpClient.clearTokenCache();
         return toView(config);
     }
 
@@ -278,9 +280,10 @@ public class WaterIntegrationService {
         long start = System.currentTimeMillis();
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "accountByPhone");
-        WaterDtos.AccountByPhoneResult result = isMock(config)
-            ? mockClient.accountByPhone(phone)
-            : httpClient.accountByPhone(config, phone);
+        WaterDtos.AccountByPhoneResult result = softQuery(
+            config, "accountByPhone",
+            () -> mockClient.accountByPhone(phone),
+            () -> httpClient.accountByPhone(config, phone));
         writeQueryLog("accountByPhone", phone, result.getAccountNo(),
             ctx, result.getAccountNo() != null ? "HIT" : "MISS",
             result.getAccountNo() != null, (int) (System.currentTimeMillis() - start), result);
@@ -291,9 +294,10 @@ public class WaterIntegrationService {
         long start = System.currentTimeMillis();
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "accountProfile");
-        WaterDtos.AccountProfile result = isMock(config)
-            ? mockClient.accountProfile(accountNo)
-            : httpClient.accountProfile(config, accountNo);
+        WaterDtos.AccountProfile result = softQuery(
+            config, "accountProfile",
+            () -> mockClient.accountProfile(accountNo),
+            () -> httpClient.accountProfile(config, accountNo));
         writeQueryLog("accountProfile", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, "OK", true, (int) (System.currentTimeMillis() - start), result);
         return result;
@@ -303,9 +307,10 @@ public class WaterIntegrationService {
         long start = System.currentTimeMillis();
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "billing");
-        WaterDtos.BillingResult result = isMock(config)
-            ? mockClient.billing(accountNo)
-            : httpClient.billing(config, accountNo, channel);
+        WaterDtos.BillingResult result = softQuery(
+            config, "billing",
+            () -> mockClient.billing(accountNo),
+            () -> httpClient.billing(config, accountNo, channel));
         writeQueryLog("billing", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
             (int) (System.currentTimeMillis() - start), Map.of(
@@ -320,9 +325,10 @@ public class WaterIntegrationService {
         long start = System.currentTimeMillis();
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "pay");
-        WaterDtos.PayResult result = isMock(config)
-            ? mockClient.pay(accountNo)
-            : httpClient.pay(config, accountNo);
+        WaterDtos.PayResult result = softQuery(
+            config, "pay",
+            () -> mockClient.pay(accountNo),
+            () -> httpClient.pay(config, accountNo));
         writeQueryLog("pay", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
             (int) (System.currentTimeMillis() - start),
@@ -335,9 +341,10 @@ public class WaterIntegrationService {
         long start = System.currentTimeMillis();
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "waterBill");
-        WaterDtos.WaterUsageResult result = isMock(config)
-            ? mockClient.waterBill(accountNo)
-            : httpClient.waterBill(config, accountNo);
+        WaterDtos.WaterUsageResult result = softQuery(
+            config, "waterBill",
+            () -> mockClient.waterBill(accountNo),
+            () -> httpClient.waterBill(config, accountNo));
         writeQueryLog("waterBill", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
             (int) (System.currentTimeMillis() - start),
@@ -356,9 +363,10 @@ public class WaterIntegrationService {
         }
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "outage");
-        WaterDtos.OutageResult result = isMock(config)
-            ? mockClient.outage(accountNo)
-            : httpClient.outage(config, accountNo);
+        WaterDtos.OutageResult result = softQuery(
+            config, "outage",
+            () -> mockClient.outage(accountNo),
+            () -> httpClient.outage(config, accountNo));
         writeQueryLog("outage", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, Boolean.TRUE.equals(result.getHasOutage()) ? "HAS_OUTAGE" : "NO_OUTAGE",
             true, (int) (System.currentTimeMillis() - start),
@@ -369,7 +377,10 @@ public class WaterIntegrationService {
     public List<WaterDtos.DepartmentNode> departments() {
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "departments");
-        return isMock(config) ? mockClient.departments() : httpClient.departments(config);
+        return softQuery(
+            config, "departments",
+            mockClient::departments,
+            () -> httpClient.departments(config));
     }
 
     /** 平台传业务参数，客户回推荐转办部门 */
@@ -377,7 +388,10 @@ public class WaterIntegrationService {
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "departmentSuggest");
         WaterDtos.DepartmentSuggestRequest payload = request == null ? new WaterDtos.DepartmentSuggestRequest() : request;
-        return isMock(config) ? mockClient.suggestDepartment(payload) : httpClient.suggestDepartment(config, payload);
+        return softQuery(
+            config, "departmentSuggest",
+            () -> mockClient.suggestDepartment(payload),
+            () -> httpClient.suggestDepartment(config, payload));
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -643,10 +657,24 @@ public class WaterIntegrationService {
                 return null;
             }
         }
-        WaterDtos.DispatchStatusView remote = isMock(config)
-            ? (local != null ? toDispatchView(local) : mockClient.ticketStatus(ticketNo, ext))
-            : httpClient.ticketStatus(config, ticketNo, ext);
-        return persistDispatchFromRemote(remote, false);
+        if (isMock(config)) {
+            WaterDtos.DispatchStatusView remote = local != null
+                ? toDispatchView(local)
+                : mockClient.ticketStatus(ticketNo, ext);
+            return persistDispatchFromRemote(remote, false);
+        }
+        // 占位地址 / 未配 baseUrl：不打远端，静默回本地，避免处理页弹 customer api failed
+        if (!httpClient.isRemoteReady(config, "ticketStatus")) {
+            return local == null ? null : toDispatchView(local);
+        }
+        try {
+            WaterDtos.DispatchStatusView remote = httpClient.ticketStatus(config, ticketNo, ext);
+            return persistDispatchFromRemote(remote, false);
+        } catch (Exception ex) {
+            log.warn("二级工单状态查询失败，回退本地: ticketNo={}, err={}",
+                ticketNo, ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            return local == null ? null : toDispatchView(local);
+        }
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -1324,6 +1352,25 @@ public class WaterIntegrationService {
 
     private boolean isMock(WaterIntegrationConfig config) {
         return config.getMode() != null && "MOCK".equalsIgnoreCase(config.getMode());
+    }
+
+    /**
+     * 营收/客户查询软降级：MOCK、占位地址、或远端 ConnectException 时回落本地 mock，
+     * 避免坐席页连环弹 customer api failed。
+     */
+    private <T> T softQuery(WaterIntegrationConfig config, String apiKey,
+                            java.util.function.Supplier<T> mockCall,
+                            java.util.function.Supplier<T> remoteCall) {
+        if (isMock(config) || !httpClient.isRemoteReady(config, apiKey)) {
+            return mockCall.get();
+        }
+        try {
+            return remoteCall.get();
+        } catch (Exception ex) {
+            log.warn("客户侧查询失败，回落本地 mock: api={}, err={}",
+                apiKey, ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            return mockCall.get();
+        }
     }
 
     private String first(String preferred, String fallback) {

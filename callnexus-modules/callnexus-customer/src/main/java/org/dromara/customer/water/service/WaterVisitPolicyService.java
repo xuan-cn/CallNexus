@@ -10,6 +10,8 @@ import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.domain.Ticket;
+import org.dromara.customer.ticket.domain.TicketUrgencyLevel;
+import org.dromara.customer.ticket.mapper.TicketUrgencyLevelMapper;
 import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.domain.WaterVisitJudgeFields;
@@ -23,7 +25,12 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -34,11 +41,14 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class WaterVisitPolicyService {
 
+    private static final List<String> DEFAULT_FORMAL_URGENCY = List.of("URGENT");
+
     private final WaterVisitPolicyMapper policyMapper;
     private final WaterTicketDispatchMapper dispatchMapper;
     private final WaterVisitLexicon lexicon;
     private final WaterVisitLlmJudgeService llmJudge;
     private final AiAgentMapper aiAgentMapper;
+    private final TicketUrgencyLevelMapper urgencyLevelMapper;
 
     public WaterVisitPolicyDtos.PolicyView getPolicy() {
         return toView(requireOrCreate());
@@ -67,6 +77,11 @@ public class WaterVisitPolicyService {
         entity.setJudgeField(judgeFields.get(0));
         entity.setSimpleDefaultCallback(Boolean.TRUE.equals(request.getSimpleDefaultCallback()));
         entity.setRequireVisitBeforeClose(Boolean.TRUE.equals(request.getRequireVisitBeforeClose()));
+        List<String> formalUrgencyCodes = normalizeFormalUrgencyCodes(request.getFormalUrgencyCodes());
+        if (aiEnabled && formalUrgencyCodes.isEmpty()) {
+            throw new ServiceException("开启智能体回访时请至少选择一个正式单紧急程度");
+        }
+        entity.setFormalUrgencyCodesJson(JsonUtils.toJsonString(formalUrgencyCodes));
         List<WaterVisitPolicyDtos.ConditionItem> cleaned = normalizeConditions(request.getConditions());
         entity.setConditionsJson(JsonUtils.toJsonString(cleaned));
         policyMapper.updateById(entity);
@@ -90,6 +105,11 @@ public class WaterVisitPolicyService {
             view.setReason("\u667a\u80fd\u4f53\u56de\u8bbf\u672a\u5f00\u542f\uff0c\u5148\u7531\u4eba\u5de5\u5224\u65ad");
             return view;
         }
+        if (WaterVisitSupport.isFormalTicket(ticket) && !allowsFormalAiVisit(ticket, policy)) {
+            view.setChannel("MANUAL");
+            view.setReason("\u5f53\u524d\u7d27\u6025\u7a0b\u5ea6\u672a\u7eb3\u5165\u667a\u80fd\u4f53\u56de\u8bbf\u8303\u56f4\uff0c\u8d70\u4eba\u5de5");
+            return view;
+        }
         if (policy.getAiAgentId() == null) {
             view.setChannel("MANUAL");
             view.setReason("\u672a\u9009\u62e9\u5206\u6d41\u5224\u5b9a\u7528\u667a\u80fd\u4f53\uff0c\u5148\u4eba\u5de5");
@@ -103,6 +123,11 @@ public class WaterVisitPolicyService {
         }
         WaterTicketDispatch effective = dispatch != null ? dispatch : findDispatch(ticket);
         return llmJudge.judge(ticket, effective, conditions, policy.getAiAgentId(), currentJudgeFields(policy));
+    }
+
+    /** 正式单紧急程度是否允许进入智能体回访 */
+    public boolean allowsFormalAiVisit(Ticket ticket) {
+        return allowsFormalAiVisit(ticket, requireOrCreate());
     }
 
     public List<String> currentJudgeFields() {
@@ -183,6 +208,7 @@ public class WaterVisitPolicyService {
         created.setJudgeFieldsJson(JsonUtils.toJsonString(List.of(WaterVisitJudgeFields.DEFAULT)));
         created.setSimpleDefaultCallback(false);
         created.setRequireVisitBeforeClose(false);
+        created.setFormalUrgencyCodesJson(JsonUtils.toJsonString(DEFAULT_FORMAL_URGENCY));
         created.setConditionsJson(JsonUtils.toJsonString(defaultConditions()));
         policyMapper.insert(created);
         return created;
@@ -203,8 +229,130 @@ public class WaterVisitPolicyService {
         view.setJudgeFieldOptions(WaterVisitJudgeFields.options());
         view.setSimpleDefaultCallback(Boolean.TRUE.equals(entity.getSimpleDefaultCallback()));
         view.setRequireVisitBeforeClose(Boolean.TRUE.equals(entity.getRequireVisitBeforeClose()));
+        List<Map<String, String>> urgencyOptions = formalUrgencyOptions();
+        view.setFormalUrgencyOptions(urgencyOptions);
+        view.setFormalUrgencyCodes(normalizeFormalUrgencyCodes(readFormalUrgencyCodes(entity.getFormalUrgencyCodesJson())));
+        if (view.getFormalUrgencyCodes().isEmpty() && !urgencyOptions.isEmpty()) {
+            view.setFormalUrgencyCodes(new ArrayList<>(DEFAULT_FORMAL_URGENCY));
+        }
         view.setSampleConditions(lexicon.sampleConditionTexts());
         return view;
+    }
+
+    private boolean allowsFormalAiVisit(Ticket ticket, WaterVisitPolicy policy) {
+        if (ticket == null || !WaterVisitSupport.isFormalTicket(ticket)) {
+            return true;
+        }
+        List<String> allowed = normalizeFormalUrgencyCodes(readFormalUrgencyCodes(
+            policy == null ? null : policy.getFormalUrgencyCodesJson()));
+        if (allowed.isEmpty()) {
+            allowed = new ArrayList<>(DEFAULT_FORMAL_URGENCY);
+        }
+        Set<String> codes = new LinkedHashSet<>(allowed);
+        String code = ticket.getUrgencyCode() == null ? "" : ticket.getUrgencyCode().trim().toUpperCase(Locale.ROOT);
+        if (StringUtils.hasText(code) && codes.contains(code)) {
+            return true;
+        }
+        String name = ticket.getUrgencyName() == null ? "" : ticket.getUrgencyName().trim();
+        if (!StringUtils.hasText(name)) {
+            return false;
+        }
+        for (Map<String, String> opt : formalUrgencyOptions()) {
+            if (codes.contains(opt.get("value")) && name.equals(opt.get("label"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<String> normalizeFormalUrgencyCodes(List<String> raw) {
+        Set<String> allowed = new LinkedHashSet<>();
+        for (Map<String, String> opt : formalUrgencyOptions()) {
+            if (opt.get("value") != null) {
+                allowed.add(opt.get("value"));
+            }
+        }
+        if (allowed.isEmpty()) {
+            allowed.addAll(DEFAULT_FORMAL_URGENCY);
+        }
+        LinkedHashSet<String> next = new LinkedHashSet<>();
+        if (raw != null) {
+            for (String item : raw) {
+                if (!StringUtils.hasText(item)) {
+                    continue;
+                }
+                String code = item.trim().toUpperCase(Locale.ROOT);
+                if (allowed.contains(code)) {
+                    next.add(code);
+                }
+            }
+        }
+        return new ArrayList<>(next);
+    }
+
+    private List<String> readFormalUrgencyCodes(String json) {
+        if (!StringUtils.hasText(json)) {
+            return new ArrayList<>();
+        }
+        try {
+            List<String> list = JsonUtils.parseObject(json, new TypeReference<>() {
+            });
+            return list == null ? new ArrayList<>() : list;
+        } catch (Exception ignored) {
+            return new ArrayList<>();
+        }
+    }
+
+    private List<Map<String, String>> formalUrgencyOptions() {
+        List<TicketUrgencyLevel> levels = urgencyLevelMapper.selectList(new LambdaQueryWrapper<TicketUrgencyLevel>()
+            .eq(TicketUrgencyLevel::getEnabled, true)
+            .orderByAsc(TicketUrgencyLevel::getSortOrder)
+            .orderByDesc(TicketUrgencyLevel::getPriorityWeight));
+        List<Map<String, String>> options = new ArrayList<>();
+        if (levels == null || levels.isEmpty()) {
+            Map<String, String> urgent = new LinkedHashMap<>();
+            urgent.put("value", "URGENT");
+            urgent.put("label", "\u7d27\u6025");
+            urgent.put("color", "#E6A23C");
+            options.add(urgent);
+            Map<String, String> critical = new LinkedHashMap<>();
+            critical.put("value", "CRITICAL");
+            critical.put("label", "\u975e\u5e38\u7d27\u6025");
+            critical.put("color", "#F56C6C");
+            options.add(critical);
+            return options;
+        }
+        for (TicketUrgencyLevel level : levels) {
+            if (level == null || !StringUtils.hasText(level.getLevelCode())) {
+                continue;
+            }
+            String code = level.getLevelCode().trim().toUpperCase(Locale.ROOT);
+            String name = StringUtils.hasText(level.getLevelName()) ? level.getLevelName().trim() : code;
+            // 正式单智能回访只暴露「紧急 / 非常紧急」类，普通/较急不参与
+            boolean formalEligible = "URGENT".equals(code) || "CRITICAL".equals(code)
+                || name.contains("\u975e\u5e38\u7d27\u6025") || "\u7d27\u6025".equals(name) || name.contains("\u7279\u6025");
+            if (!formalEligible) {
+                continue;
+            }
+            Map<String, String> row = new LinkedHashMap<>();
+            row.put("value", code);
+            row.put("label", name);
+            row.put("color", StringUtils.hasText(level.getTagColor()) ? level.getTagColor() : "#909399");
+            options.add(row);
+        }
+        if (options.isEmpty()) {
+            Map<String, String> urgent = new LinkedHashMap<>();
+            urgent.put("value", "URGENT");
+            urgent.put("label", "\u7d27\u6025");
+            urgent.put("color", "#E6A23C");
+            options.add(urgent);
+            Map<String, String> critical = new LinkedHashMap<>();
+            critical.put("value", "CRITICAL");
+            critical.put("label", "\u975e\u5e38\u7d27\u6025");
+            critical.put("color", "#F56C6C");
+            options.add(critical);
+        }
+        return options;
     }
 
     private List<String> resolveJudgeFields(List<String> judgeFields, String legacyField) {

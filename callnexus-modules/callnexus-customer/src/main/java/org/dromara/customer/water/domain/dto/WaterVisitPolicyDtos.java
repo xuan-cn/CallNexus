@@ -37,6 +37,10 @@ public final class WaterVisitPolicyDtos {
         private List<Map<String, String>> judgeFieldOptions = new ArrayList<>();
         private Boolean simpleDefaultCallback;
         private Boolean requireVisitBeforeClose;
+        /** 正式单可走智能体回访的紧急程度编码（多选） */
+        private List<String> formalUrgencyCodes = new ArrayList<>();
+        /** 可选紧急程度 [{value,label,color}] */
+        private List<Map<String, String>> formalUrgencyOptions = new ArrayList<>();
         /** 字典 water_visit_sample_condition，供页面快捷芯片 */
         private List<String> sampleConditions = new ArrayList<>();
     }
@@ -57,6 +61,8 @@ public final class WaterVisitPolicyDtos {
         private List<String> judgeFields;
         private Boolean simpleDefaultCallback;
         private Boolean requireVisitBeforeClose;
+        /** 正式单可走智能体回访的紧急程度编码（多选） */
+        private List<String> formalUrgencyCodes;
     }
 
     @Data

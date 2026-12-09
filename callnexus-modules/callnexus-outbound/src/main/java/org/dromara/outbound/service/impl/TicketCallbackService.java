@@ -105,13 +105,19 @@ public class TicketCallbackService {
         // 业务：先回访、回访完成后再办结，不要求工单已办结
         Policy policy = policy(ticket.getTemplateId());
         if (policy != null && "OFF".equals(policy.mode())) throw new ServiceException("该工单模板已关闭回访");
-        if (existingCallback(ticketId, null)) {
-            throw new ServiceException("该工单已有待拨或进行中的回访");
-        }
         if (!request.confirmed()) throw new ServiceException("请先确认该号码可用于本工单回访");
         String phone = phones.normalize(request.phone());
         if (candidates(readable).stream().noneMatch(item -> item.phone().equals(phone))) {
             throw new ServiceException("该号码不在当前工单的可选号码中，请刷新后重试");
+        }
+        // 已回访/进行中：静默幂等返回，不向前端抛错
+        OutboundMember inFlight = findInFlightCallback(ticketId);
+        if (inFlight != null) {
+            return inFlight.getId();
+        }
+        OutboundMember samePhone = findSamePhoneCallback(ticketId, phone);
+        if (samePhone != null) {
+            return samePhone.getId();
         }
         OutboundTask task = lockTask(request.taskId());
         if (task == null) {
@@ -261,26 +267,80 @@ public class TicketCallbackService {
         if (current == null || !phone.equals(current.phone())) {
             policies.saveContact(tenant, ticketId, new Contact(phone, UUID.randomUUID().toString()));
         }
-        if (existingCallback(ticketId, cycle(ticket))) {
+        // 已回访/进行中：直接过滤，不抛错、不插新名单
+        if (findInFlightCallback(ticketId) != null || existingCallback(ticketId, cycle(ticket))) {
+            return;
+        }
+        OutboundMember samePhone = findSamePhoneCallback(ticketId, phone);
+        if (samePhone != null) {
+            // 已成功回访过：静默跳过
+            if (alreadyVisitedSuccessfully(ticket, samePhone)) {
+                return;
+            }
+            // 自动入队不重呼；继续回访仅在失败时复用原名单
+            if (soft) {
+                return;
+            }
+            Policy policy = policy(ticket.getTemplateId());
+            OutboundTask task = resolveCallbackTask(policy, soft);
+            if (task == null) {
+                return;
+            }
+            requeueSamePhoneCallback(samePhone, task, ticket);
             return;
         }
         Policy policy = policy(ticket.getTemplateId());
+        OutboundTask task = resolveCallbackTask(policy, soft);
+        if (task == null) {
+            return;
+        }
+        insertMember(ticket, task, phone, null, null, blacklist.check(task.getId(), phone) != null);
+    }
+
+    private OutboundTask resolveCallbackTask(Policy policy, boolean soft) {
         OutboundTask task = null;
         if (policy != null && policy.taskId() != null) {
             task = lockTask(policy.taskId());
             if (task == null) {
-                if (soft) return;
+                if (soft) return null;
                 throw new ServiceException("回访策略绑定的外呼任务不可用，请在回访策略中重新选择");
             }
-        } else {
-            OutboundTask candidate = firstEligibleTask();
-            task = candidate == null ? null : lockTask(candidate.getId());
+            return task;
         }
+        OutboundTask candidate = firstEligibleTask();
+        task = candidate == null ? null : lockTask(candidate.getId());
         if (task == null) {
-            if (soft) return;
+            if (soft) return null;
             throw new ServiceException("未配置可用的智能体外呼任务，请先在回访策略中绑定外呼任务");
         }
-        insertMember(ticket, task, phone, null, null, blacklist.check(task.getId(), phone) != null);
+        return task;
+    }
+
+    /** 同工单同号失败/已完成后继续回访：重置名单为待拨，不新增重复行 */
+    private void requeueSamePhoneCallback(OutboundMember member, OutboundTask task, Ticket ticket) {
+        members.update(null, new LambdaUpdateWrapper<OutboundMember>()
+            .eq(OutboundMember::getId, member.getId())
+            .set(OutboundMember::getTaskId, task.getId())
+            .set(OutboundMember::getStatus, "PENDING")
+            .set(OutboundMember::getResultCode, null)
+            .set(OutboundMember::getResultRemark, null)
+            .set(OutboundMember::getCompletionReason, null)
+            .set(OutboundMember::getCompletedAt, null)
+            .set(OutboundMember::getBusinessCallId, null)
+            .set(OutboundMember::getNextFollowUpAt, null)
+            .set(OutboundMember::getScheduleKey, null)
+            .set(OutboundMember::getScheduledAt, null)
+            .set(OutboundMember::getLeaseExpiresAt, null)
+            .set(OutboundMember::getCallbackResolvedAt, cycle(ticket)));
+        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getVisitMode, "AI")
+            .set(Ticket::getVisitStatus, "PENDING"));
+        if (!"RUNNING".equals(task.getStatus())) {
+            tasks.update(null, new LambdaUpdateWrapper<OutboundTask>().eq(OutboundTask::getId, task.getId())
+                .set(OutboundTask::getStatus, "RUNNING")
+                .set(task.getExecutionStartedAt() == null, OutboundTask::getExecutionStartedAt, LocalDateTime.now()));
+        }
     }
 
     /** 优先表单回访电话，其次客户/来电等候选号码。 */
@@ -556,6 +616,37 @@ public class TicketCallbackService {
             q.in(OutboundMember::getStatus, ACTIVE);
             if (cycle != null) q.or().eq(OutboundMember::getCallbackResolvedAt, cycle);
         }).last("LIMIT 1 FOR UPDATE")) != null;
+    }
+
+    private OutboundMember findInFlightCallback(Long ticketId) {
+        return members.selectOne(callbacks(ticketId)
+            .in(OutboundMember::getStatus, ACTIVE)
+            .orderByDesc(OutboundMember::getId)
+            .last("LIMIT 1 FOR UPDATE"));
+    }
+
+    /** 同工单同号已有回访名单（含已完成），用于防重复入队 */
+    private OutboundMember findSamePhoneCallback(Long ticketId, String phone) {
+        if (!phones.isValid(phone)) {
+            return null;
+        }
+        return members.selectOne(callbacks(ticketId)
+            .eq(OutboundMember::getPhoneNumber, phone)
+            .notIn(OutboundMember::getStatus, "SKIPPED")
+            .orderByDesc(OutboundMember::getId)
+            .last("LIMIT 1 FOR UPDATE"));
+    }
+
+    /** 工单回访已成功结束，或名单已是工单回访结果完成 */
+    private boolean alreadyVisitedSuccessfully(Ticket ticket, OutboundMember member) {
+        String visitStatus = blankTo(ticket.getVisitStatus(), "").toUpperCase();
+        if ("DONE".equals(visitStatus)) {
+            return true;
+        }
+        String code = member.getResultCode();
+        return code != null && code.startsWith("TICKET_")
+            && !"TICKET_UNCLEAR".equals(code)
+            && "COMPLETED".equals(member.getStatus());
     }
 
     private LocalDateTime cycle(Ticket ticket) {
