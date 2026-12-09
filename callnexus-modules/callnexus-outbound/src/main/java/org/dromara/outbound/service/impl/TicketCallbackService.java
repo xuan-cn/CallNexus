@@ -23,6 +23,8 @@ import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
 import org.dromara.customer.ticket.service.TicketProcessService;
+import org.dromara.customer.water.service.WaterVisitPolicyService;
+import org.dromara.customer.water.support.WaterVisitSupport;
 import org.dromara.outbound.domain.OutboundMember;
 import org.dromara.outbound.domain.OutboundTask;
 import org.dromara.outbound.domain.OutboundTaskSource;
@@ -36,6 +38,7 @@ import org.dromara.outbound.service.OutboundBlacklistChecker;
 import org.dromara.outbound.service.PhoneNumberNormalizer;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -71,6 +74,7 @@ public class TicketCallbackService {
     private final TicketCallbackPolicyMapper policies;
     private final DynamicFormSubmissionService formData;
     private final CallSessionMapper calls;
+    private final WaterVisitPolicyService waterVisitPolicyService;
 
     public Options options(Long ticketId) {
         TicketResponse ticket = tickets.get(ticketId);
@@ -213,13 +217,11 @@ public class TicketCallbackService {
     @Transactional(rollbackFor = Exception.class)
     public void enqueueAutomatic(Long ticketId, LocalDateTime now) {
         Ticket ticket = lockTicket(ticketId);
-        if (ticket == null || !resolved(ticket.getTicketStatus()) || ticket.getResolvedAt() == null) return;
-        if (isConsultationTicket(ticket) && !"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
-            return;
-        }
+        // 简易自动回访：不按工单状态/回访方式卡入队，只看办结时间窗 + 已登记号码
+        if (ticket == null || ticket.getResolvedAt() == null) return;
         LocalDateTime cycle = cycle(ticket);
         Policy policy = policy(ticket.getTemplateId());
-        if (policy == null || !isAutoEnqueueMode(policy.mode()) || !cycle.isAfter(policy.enabledSince())
+        if (policy == null || !isAutoEnqueueMode(policy.mode()) || cycle == null || !cycle.isAfter(policy.enabledSince())
             || now.isBefore(cycle.plusMinutes(policy.delayMinutes())) || !now.isBefore(cycle.plusMinutes(policy.expiryMinutes()))
             || existingCallback(ticketId, cycle)) return;
         Contact contact = policies.contact(TenantHelper.getTenantId(), ticketId);
@@ -238,7 +240,7 @@ public class TicketCallbackService {
      */
     @Transactional(rollbackFor = Exception.class)
     public void armSimpleAiCallback(Long ticketId) {
-        armAiVisitCallback(ticketId, false);
+        armAiVisitCallback(ticketId, true);
     }
 
     /**
@@ -253,6 +255,8 @@ public class TicketCallbackService {
             if (soft) return;
             throw new ServiceException("工单不存在");
         }
+        // 简易单开了自动回访但创建时落成「暂不回访」：这里补成智能体，便于已办结单补登
+        promoteSimpleAutoVisitIfNeeded(ticket);
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
             return;
         }
@@ -299,6 +303,117 @@ public class TicketCallbackService {
             return;
         }
         insertMember(ticket, task, phone, null, null, blacklist.check(task.getId(), phone) != null);
+    }
+
+    /**
+     * 调度纠偏：开关开启时，把简易单统一成「已办结 + 智能体回访 / 待回访」并登记号码；
+     * 入队仍只按办结后等待/有效期扫单，不再用工单状态、回访方式卡回访。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public int reconcileSimpleAutoCallbacks(LocalDateTime now) {
+        if (!waterVisitPolicyService.simpleDefaultCallback()) {
+            return 0;
+        }
+        List<Ticket> tickets = ticketMapper.selectList(new LambdaQueryWrapper<Ticket>()
+            .and(w -> w.in(Ticket::getTicketKind, "simple", "feedback")
+                .or()
+                .isNull(Ticket::getTicketKind)
+                .or()
+                .eq(Ticket::getTicketKind, ""))
+            .and(w -> w.in(Ticket::getTicketStatus, TicketStatus.OPEN, TicketStatus.PROCESSING)
+                .or().isNull(Ticket::getVisitMode)
+                .or().eq(Ticket::getVisitMode, "")
+                .or().eq(Ticket::getVisitMode, "NONE")
+                .or().eq(Ticket::getVisitMode, "none")
+                .or(q -> q.eq(Ticket::getVisitMode, "AI")
+                    .and(s -> s.isNull(Ticket::getVisitStatus)
+                        .or().eq(Ticket::getVisitStatus, "")
+                        .or().eq(Ticket::getVisitStatus, "NONE")
+                        .or().eq(Ticket::getVisitStatus, "none")))
+                .or().isNull(Ticket::getResolvedAt))
+            .in(Ticket::getTicketStatus, TicketStatus.OPEN, TicketStatus.PROCESSING, TicketStatus.RESOLVED, TicketStatus.CLOSED)
+            .orderByDesc(Ticket::getId)
+            .last("LIMIT 200"));
+        int fixed = 0;
+        for (Ticket row : tickets) {
+            if (row == null || "formal".equalsIgnoreCase(blankTo(row.getTicketKind(), ""))) {
+                continue;
+            }
+            Ticket ticket = lockTicket(row.getId());
+            if (ticket == null || "formal".equalsIgnoreCase(blankTo(ticket.getTicketKind(), ""))) {
+                continue;
+            }
+            boolean changed = false;
+            if (WaterVisitSupport.isVisitUnset(ticket.getVisitMode())) {
+                promoteSimpleAutoVisitIfNeeded(ticket);
+                changed = "AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"));
+            } else if ("AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+                String vs = blankTo(ticket.getVisitStatus(), "NONE").toUpperCase();
+                if ("NONE".equals(vs) || vs.isBlank()) {
+                    ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+                        .eq(Ticket::getId, ticket.getId())
+                        .set(Ticket::getVisitStatus, "PENDING"));
+                    ticket.setVisitStatus("PENDING");
+                    changed = true;
+                }
+            } else if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+                // 其它回访方式不强制改，避免覆盖人工回访
+                continue;
+            }
+            if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+                continue;
+            }
+            if (!resolved(ticket.getTicketStatus()) || ticket.getResolvedAt() == null) {
+                java.util.Date resolvedAt = ticket.getResolvedAt() != null
+                    ? ticket.getResolvedAt()
+                    : java.util.Date.from(now.atZone(ZoneId.systemDefault()).toInstant());
+                ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+                    .eq(Ticket::getId, ticket.getId())
+                    .set(Ticket::getTicketStatus, TicketStatus.RESOLVED)
+                    .set(Ticket::getResolvedAt, resolvedAt)
+                    .set(Ticket::getVisitMode, "AI")
+                    .set(Ticket::getVisitStatus, "PENDING"));
+                ticket.setTicketStatus(TicketStatus.RESOLVED);
+                ticket.setResolvedAt(resolvedAt);
+                ticket.setVisitMode("AI");
+                ticket.setVisitStatus("PENDING");
+                changed = true;
+            }
+            if (!changed) {
+                continue;
+            }
+            fixed++;
+            try {
+                prepareScheduledCallback(ticket, true);
+            } catch (RuntimeException ignored) {
+                // 无号码时先改状态，号码补齐后由 dueTickets 按等待/有效期入队
+            }
+        }
+        return fixed;
+    }
+
+    /** 策略已开简易自动回访时，把简易单「暂不回访」提升为智能体待回访 */
+    private void promoteSimpleAutoVisitIfNeeded(Ticket ticket) {
+        if (ticket == null || "formal".equalsIgnoreCase(blankTo(ticket.getTicketKind(), ""))) {
+            return;
+        }
+        if (!WaterVisitSupport.isVisitUnset(ticket.getVisitMode())) {
+            return;
+        }
+        if (!waterVisitPolicyService.simpleDefaultCallback()) {
+            return;
+        }
+        LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getVisitMode, "AI")
+            .set(Ticket::getVisitStatus, "PENDING");
+        if (!StringUtils.hasText(ticket.getTicketKind())) {
+            update.set(Ticket::getTicketKind, "simple");
+            ticket.setTicketKind("simple");
+        }
+        ticketMapper.update(null, update);
+        ticket.setVisitMode("AI");
+        ticket.setVisitStatus("PENDING");
     }
 
     /** 简易自动回访：登记号码 + 待回访，真正入队交给调度轮询。 */

@@ -20,6 +20,10 @@ public class TicketResponse {
     private Long customerId;
     private String callerNumber;
     private String sourceCallId;
+    /** AI_AUTO / AI_GUIDED / AI_REVIEW / AI_WORKFLOW 等；人工建单可为空 */
+    private String sourceType;
+    private Long sourceDraftId;
+    private Long aiAgentId;
     private Long templateId;
     private String ticketKind;
     private String bizCategory;

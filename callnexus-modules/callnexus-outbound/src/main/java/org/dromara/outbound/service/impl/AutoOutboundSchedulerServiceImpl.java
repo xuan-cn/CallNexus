@@ -68,6 +68,14 @@ public class AutoOutboundSchedulerServiceImpl implements AutoOutboundSchedulerSe
         List<String> callbackTenants = licenseGate.denialForOutbound(false) == null ? callbackPolicies.automaticTenants() : List.of();
         for (String tenantId : callbackTenants) {
             TenantHelper.dynamic(tenantId, () -> {
+                try {
+                    int fixed = callbacks.reconcileSimpleAutoCallbacks(now);
+                    if (fixed > 0) {
+                        log.info("简易自动回访状态纠偏，tenantId={}，fixed={}", tenantId, fixed);
+                    }
+                } catch (RuntimeException exception) {
+                    log.warn("简易自动回访状态纠偏失败，tenantId={}", tenantId, exception);
+                }
                 for (Long ticketId : callbackPolicies.dueTickets(tenantId, now)) {
                     try {
                         callbacks.enqueueAutomatic(ticketId, now);
