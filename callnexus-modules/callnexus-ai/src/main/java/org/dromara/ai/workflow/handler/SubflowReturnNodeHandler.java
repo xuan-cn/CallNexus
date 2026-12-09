@@ -23,8 +23,9 @@ public class SubflowReturnNodeHandler implements AiWorkflowNodeHandler {
     public static final String RESULT_KEY = "workflow.subflowResult";
     public static final String WAIT_STATUS = "WAITING_SUBFLOW_INPUT";
     public static final String WAIT_TYPE = "SUBFLOW_INPUT";
-    public static final Set<String> RESUME_NODE_TYPES = Set.of("CONDITION", "SET_VARIABLE");
-    public static final Set<String> SUPPORTED_NODES = Set.of("START", "CONDITION", "SET_VARIABLE", "DTMF_CAPTURE", SpokenDigitCapture.TYPE, TYPE);
+    public static final Set<String> RESUME_NODE_TYPES = Set.of("CONDITION", "SET_VARIABLE", BusinessServiceNodeHandler.TYPE);
+    public static final Set<String> SUPPORTED_NODES = Set.of("START", "CONDITION", "SET_VARIABLE", "DTMF_CAPTURE",
+        SpokenDigitCapture.TYPE, BusinessServiceNodeHandler.TYPE, TYPE);
     private static final Set<String> STATUSES = Set.of("SUCCESS", "NOT_FOUND", "TEMP_FAILURE", "HANDOFF_REQUIRED", "NEEDS_INPUT");
     private final AiWorkflowTemplateResolver resolver;
 

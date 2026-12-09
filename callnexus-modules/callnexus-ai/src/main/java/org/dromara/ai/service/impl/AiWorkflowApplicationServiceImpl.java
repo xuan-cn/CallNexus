@@ -1,5 +1,7 @@
 package org.dromara.ai.service.impl;
 
+import org.dromara.ai.workflow.handler.BusinessServiceNodeHandler;
+
 import org.dromara.ai.workflow.handler.DtmfCaptureNodeHandler;
 import org.dromara.ai.workflow.handler.SpokenDigitCapture;
 import org.dromara.ai.workflow.handler.SubflowReturnNodeHandler;
@@ -60,7 +62,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
         "START", "END", "WAIT_INPUT", DtmfCaptureNodeHandler.TYPE, SpokenDigitCapture.TYPE, SubflowReturnNodeHandler.TYPE, "SET_VARIABLE", "CONDITION", "LOOP_LIMIT", "TEMPLATE_REPLY", "DIALOGUE_STEP",
         "KNOWLEDGE_QUERY", "MODEL_REPLY", "INTENT_ROUTE", "SLOT_EXTRACT", "CONFIRM",
         "CUSTOMER_QUERY", "CUSTOMER_UPDATE", "FOLLOW_UP_CREATE", "TICKET_DRAFT_CREATE",
-        "TICKET_CREATE", "TICKET_DRAFT_PREPARE", "AUTO_OUTBOUND_WRITEBACK", "DO_NOT_CALL_ADD", "HTTP_REQUEST",
+        "TICKET_CREATE", "TICKET_DRAFT_PREPARE", "AUTO_OUTBOUND_WRITEBACK", "DO_NOT_CALL_ADD", "HTTP_REQUEST", BusinessServiceNodeHandler.TYPE,
         "TRANSFER_QUEUE", "TRANSFER_EXTENSION", "TRANSFER_IVR", "PLAY_MEDIA", "HANGUP"
     );
     private static final Set<String> TERMINAL_TYPES = Set.of(
@@ -92,6 +94,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
     private final AiAgentMapper agentMapper;
     private final MediaAssetMapper mediaAssetMapper;
     private final LicenseResourceQuota licenseQuota;
+    private final BusinessServiceNodeHandler businessServices;
 
     @Override
     public List<AiWorkflowMediaOptionResponse> mediaOptions() {
@@ -445,6 +448,14 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             if (SubflowReturnNodeHandler.SCENE.equals(scene) && !SubflowReturnNodeHandler.SUPPORTED_NODES.contains(type)) {
                 result.getErrors().add("当前业务子流程不支持该节点：" + id);
             }
+            if (BusinessServiceNodeHandler.TYPE.equals(type)) {
+                if (!SubflowReturnNodeHandler.SCENE.equals(scene)) result.getErrors().add("业务服务节点仅可用于业务子流程：" + id);
+                try {
+                    businessServices.validate(config, customTextVariableKeys);
+                } catch (ServiceException exception) {
+                    result.getErrors().add(exception.getMessage() + "：" + id);
+                }
+            }
             if (SubflowReturnNodeHandler.TYPE.equals(type)) {
                 if (!SubflowReturnNodeHandler.SCENE.equals(scene)) result.getErrors().add("返回主对话仅可用于业务子流程：" + id);
                 try {
@@ -497,6 +508,9 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
                 result.getErrors().add("返回主对话不能连接后续节点：" + source);
             }
             String condition = edge.path("condition").asText("").trim();
+            if (BusinessServiceNodeHandler.TYPE.equals(sourceType) && !BusinessServiceNodeHandler.BRANCHES.contains(condition)) {
+                result.getErrors().add("业务服务连线必须选择一个有效结果：" + source);
+            }
             if ((DtmfCaptureNodeHandler.TYPE.equals(sourceType) || SpokenDigitCapture.TYPE.equals(sourceType))
                 && !DtmfCaptureNodeHandler.BRANCHES.contains(condition)) {
                 result.getErrors().add("按键采集只能连接采集成功或采集超时出口：" + source);
@@ -538,8 +552,12 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
                 String resumeId = config.path("resumeNodeId").asText();
                 if ("NEEDS_INPUT".equals(config.path("returnStatus").asText()) && !resumeId.isBlank()
                     && (!nodes.containsKey(resumeId) || !SubflowReturnNodeHandler.RESUME_NODE_TYPES.contains(nodes.get(resumeId).path("type").asText()))) {
-                    result.getErrors().add("续跑节点必须选择本流程的条件判断或记录流程信息节点：" + entry.getKey());
+                    result.getErrors().add("续跑节点必须选择本流程的条件判断、记录流程信息或业务服务节点：" + entry.getKey());
                 }
+            }
+            if (BusinessServiceNodeHandler.TYPE.equals(type)
+                && !conditions.getOrDefault(entry.getKey(), Set.of()).containsAll(BusinessServiceNodeHandler.BRANCHES)) {
+                result.getErrors().add("业务服务需要连接成功、未查到、缺参和失败四个出口：" + entry.getKey());
             }
             if ((DtmfCaptureNodeHandler.TYPE.equals(type) || SpokenDigitCapture.TYPE.equals(type))
                 && !conditions.getOrDefault(entry.getKey(), Set.of()).containsAll(DtmfCaptureNodeHandler.BRANCHES)) {

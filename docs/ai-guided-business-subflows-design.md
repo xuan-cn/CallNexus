@@ -149,3 +149,14 @@ P2 语音接入：开启「对话办事」的助手在 UniMRCP 呼入或无人�
 首批时延改造：已建立的电话会话复用通道上下文；明确的固定办事指南和简短应答在无待处理业务时不做子流程匹配；固定开场白首次成功流式合成后短期复用 PCM，冷启动和缓存失效时仍正常合成。开场白新增「收到首个 AI 事件到首段音频就绪」打点，不包含拨号、运营商接通和电话侧实际出声。实拨验收须分别记录冷缓存、热缓存和普通问答，不以缓存命中替代端到端指标。
 
 电话启动新能力由主助手一次决策，输入包含当前登记状态、模板缺项、上一轮已播问答和已启用的能力。只有显式的 `START_CAPABILITY`、合法绑定及本轮请求依据才执行；能力参数必须来自本轮原话。补字段不等于启动能力。已有子流程等待补参时只推进原执行；明确切换则先取消，再把原话交回主助手。网页联调保持原入口，无新增迁移。
+
+### 本地业务查询后端契约
+
+- `GET /api/v1/ai-workflows/business-service-options` 返回只读业务服务目录，需要流程编辑权限。后端通过实现 `AiWorkflowBusinessService` 注册服务，不开放类名、URL 或通用执行接口。
+- 业务子流程节点类型 `BUSINESS_SERVICE`。示例配置：`{"serviceCode":"query_outage_notice","inputs":{"accountNo":"workflow.custom_account"},"outputs":{"announcement":"workflow.custom_announcement"}}`。变量先声明为文本，输入输出不能共用变量；配置 `SUCCESS`、`NOT_FOUND`、`NEEDS_INPUT`、`TEMP_FAILURE` 四条出口。
+- 成功出口的「返回主对话」结果说明可使用 `{{workflow.custom_announcement}}`；没匹配只说明未查到相关公开公告。缺参出口填写户号变量并把续跑点设回查询节点。网页模拟与真实电话先检查必需入参，缺项均走 `NEEDS_INPUT`；网页模拟在参数齐全后走 `TEMP_FAILURE`，不查询真实数据。真实电话使用绑定的已发布子流程。
+- `query_outage_notice` 按户号精确匹配当前租户的影响清单，只读当前有效、公开且已发布的公告，不回退到第三方或无明确受影响户的公告。
+- `query_outage_notice_by_location` 使用文本输入 `location`、文本输出 `announcement`。后台也可用有停水查询权限的 `GET /api/v1/water/outage-notices/public-by-location?location=地点名` 查同一份本地数据。
+- `cc_water_outage_location` 保存公告与地点的关联。后续 GIS 适配层应写入租户、公告 ID、稳定地点标识 `location_key` 和精确查询名 `lookup_name`；同一标准地点可保存简称和带片区的全称，两者使用同一地点标识。不解析公告正文、不调用 GIS 或第三方。没有地点关联的公告不参加地点查询。
+- 多个不同地点都匹配时走 `NEEDS_INPUT`，建议返回主对话询问所在片区，将带片区的完整地点名填回原变量再查。同一地点有多条生效公开公告，当前只取最新一条。不返回欠费停供记录。
+- 流程设计器在「业务子流程」中提供「调用业务服务」节点，选中服务后按目录配置文本变量映射，连线或树形视图可配置四个出口。停水管理页面独立维护。

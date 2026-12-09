@@ -109,7 +109,7 @@ public class AiTicketDraftGenerator {
         var evidence = new ArrayList<>(output.evidence());
         if (classificationFields != null) {
             var outcome = sampleClassification.classify(contextProvider, policy.getTicketTemplateId(), template,
-                classificationFields, agent, output.summary(), callerNumber);
+                classificationFields, output.summary(), callerNumber);
             validated = sampleLabels(template, validated, outcome);
             evidence.add(outcome.evidence());
         }
@@ -176,13 +176,12 @@ public class AiTicketDraftGenerator {
         var template = context.load(draft.getTicketTemplateId(), null);
         var fields = sampleClassification.fields(context, draft.getTicketTemplateId(), template);
         if (fields == null) throw new SkipGenerationException("当前模板未启用样本分类");
-        var agent = require(agentMapper.selectById(draft.getAiAgentId()), "AI 助手不存在");
         String summary = draft.getSummary();
         if (summary != null) {
             int note = summary.lastIndexOf("\n\n客户");
             if (note >= 0) summary = summary.substring(0, note);
         }
-        var outcome = sampleClassification.classify(context, draft.getTicketTemplateId(), template, fields, agent,
+        var outcome = sampleClassification.classify(context, draft.getTicketTemplateId(), template, fields,
             summary, draft.getCallerNumber());
         var labeled = sampleLabels(template, new ValidatedOutput(readMap(draft.getFormDataJson()),
             readList(draft.getMissingFieldsJson()), draft.getConfidence()), outcome);

@@ -41,7 +41,8 @@ class AiWorkflowApplicationServiceTest {
     private final MediaAssetMapper mediaAssetMapper = mock(MediaAssetMapper.class);
     private final AiWorkflowApplicationService service = new AiWorkflowApplicationServiceImpl(
         workflowMapper, versionMapper, bindingMapper, agentMapper, mediaAssetMapper,
-        mock(org.dromara.license.LicenseResourceQuota.class));
+        mock(org.dromara.license.LicenseResourceQuota.class),
+        new org.dromara.ai.workflow.handler.BusinessServiceNodeHandler(java.util.List.of()));
 
     @Test
     void subflowReturnRequiresSubflowSceneAndDeclaredMissingField() {

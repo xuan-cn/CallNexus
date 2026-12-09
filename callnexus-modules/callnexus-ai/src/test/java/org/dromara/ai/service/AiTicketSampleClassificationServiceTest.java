@@ -1,6 +1,5 @@
 package org.dromara.ai.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.dromara.ai.service.AiTicketBusinessContextProvider.ClassificationFields;
 import org.dromara.ai.service.AiTicketBusinessContextProvider.ClassificationSample;
 import org.dromara.ai.service.model.AiTicketTemplateContext;
@@ -28,25 +27,24 @@ class AiTicketSampleClassificationServiceTest {
     void ranksDistinctLegalPairsAndIgnoresOldTemplateMappings() {
         var samples = List.of(sample("0", "complaint", "leak", 0.99),
             sample("1", "repair", "leak", 0.90), sample("2", "repair", "leak", 0.94),
-            sample("3", "complaint", "service", 0.75), sample("4", "repair", "leak", 0.49));
+            sample("3", "complaint", "service", 0.59), sample("4", "repair", "leak", 0.49),
+            sample("5", "repair", "leak", Double.NaN), sample("6", "repair", "leak", 1.01));
         assertEquals(List.of("2", "3"), AiTicketSampleClassificationService.relevantCases(samples, category, topic)
             .stream().map(ClassificationSample::id).toList());
     }
 
     @Test
-    void onlyKnownSampleAndVerbatimCurrentEvidenceCanPopulateFields() throws Exception {
-        var choices = Map.of("1", sample("90", "repair", "leak", 0.91));
-        var mapper = new ObjectMapper();
-        var accepted = AiTicketSampleClassificationService.decision(
-            mapper.readTree("{\"ref\":\"1\",\"quote\":\"表井持续漏水\"}"), "用户说表井持续漏水", fields, category, topic, choices);
+    void prefillsTopPairAndKeepsLowSimilarityCandidatesVisible() {
+        var cases = AiTicketSampleClassificationService.relevantCases(
+            List.of(sample("91", "complaint", "service", 0.54), sample("90", "repair", "leak", 0.62)), category, topic);
+        var accepted = AiTicketSampleClassificationService.recommendation("用户说表井持续漏水", fields, category, topic, cases);
         assertEquals(Map.of("kind", "repair", "subject", "leak"), accepted.values());
         assertEquals("XLSX:90", accepted.evidence().get("sampleSource"));
-        var badQuote = AiTicketSampleClassificationService.decision(
-            mapper.readTree("{\"ref\":\"1\",\"quote\":\"道路冒水\"}"), "用户说表井持续漏水", fields, category, topic, choices);
-        assertTrue(badQuote.values().isEmpty());
-        var inventedRef = AiTicketSampleClassificationService.decision(
-            mapper.readTree("{\"ref\":\"9\",\"quote\":\"表井持续漏水\"}"), "用户说表井持续漏水", fields, category, topic, choices);
-        assertTrue(inventedRef.values().isEmpty());
+        assertEquals(true, accepted.evidence().get("lowSimilarity"));
+        assertEquals("用户说表井持续漏水", accepted.evidence().get("quote"));
+        var candidates = (List<?>) accepted.evidence().get("candidates");
+        assertEquals(2, candidates.size());
+        assertEquals("XLSX:91", ((Map<?, ?>) candidates.get(1)).get("sampleSource"));
     }
 
     @Test

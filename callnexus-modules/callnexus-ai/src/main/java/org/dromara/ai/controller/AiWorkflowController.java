@@ -18,6 +18,8 @@ import org.dromara.ai.domain.response.AiWorkflowTestExecutionResponse;
 import org.dromara.ai.domain.response.AiWorkflowMediaOptionResponse;
 import org.dromara.ai.service.AiWorkflowApplicationService;
 import org.dromara.ai.service.AiWorkflowRuntimeService;
+import org.dromara.ai.workflow.AiWorkflowBusinessService;
+import org.dromara.ai.workflow.handler.BusinessServiceNodeHandler;
 import org.dromara.common.core.domain.R;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -39,6 +41,13 @@ public class AiWorkflowController {
 
     private final AiWorkflowApplicationService service;
     private final AiWorkflowRuntimeService runtimeService;
+    private final BusinessServiceNodeHandler businessServices;
+
+    @GetMapping("/business-service-options")
+    @SaCheckPermission("callcenter:ai-workflow:edit")
+    public R<List<AiWorkflowBusinessService.Descriptor>> businessServiceOptions() {
+        return R.ok(businessServices.options());
+    }
 
     @GetMapping
     @SaCheckPermission("callcenter:ai-workflow:list")

@@ -6,13 +6,17 @@ import cn.dev33.satoken.annotation.SaMode;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.dromara.ai.workflow.AiWorkflowBusinessService.Result;
 import org.dromara.common.core.domain.R;
 import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
 import org.dromara.customer.water.domain.dto.WaterOutageDtos;
+import org.dromara.customer.water.service.WaterOutageLocationBusinessService;
 import org.dromara.customer.water.service.WaterOutageService;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+
+import java.util.Map;
 
 @SaCheckLogin
 @RestController
@@ -21,6 +25,13 @@ import org.springframework.web.multipart.MultipartFile;
 public class WaterOutageController {
 
     private final WaterOutageService waterOutageService;
+    private final WaterOutageLocationBusinessService locationLookup;
+
+    @GetMapping("/public-by-location")
+    @SaCheckPermission(value = {"callcenter:water-outage:query", "callcenter:water:view", "callcenter:water:biz-config"}, mode = SaMode.OR)
+    public R<Result> publicByLocation(@RequestParam String location) {
+        return R.ok(locationLookup.query(Map.of("location", location)));
+    }
 
     @GetMapping
     @SaCheckPermission(value = {"callcenter:water-outage:query", "callcenter:water:view", "callcenter:water:biz-config"}, mode = SaMode.OR)
