@@ -1,10 +1,12 @@
 package org.dromara.ai.workflow.handler;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.dromara.ai.workflow.AiDialogueUnderstandingService;
 import org.dromara.common.core.exception.ServiceException;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 public final class SpokenDigitCapture {
@@ -16,6 +18,8 @@ public final class SpokenDigitCapture {
     private static final Set<String> YES = Set.of("对", "对的", "确认", "正确", "是", "是的", "没错", "没问题");
     private static final Pattern AFFIRMATIONS = Pattern.compile("(?:对的?|是的?|确认|正确|没错|没问题)+");
     private static final Pattern CORRECTION = Pattern.compile("不对|不是|不正确|不确认|不确定|没听清|错了|有误|重说|更正|改成|最后一位");
+    private static final Pattern FILLER_ONLY = Pattern.compile("(?:嗯|啊|哦|呃|额|唔|好|好的)+");
+    private static final double MIN_SEMANTIC_CONFIDENCE = 0.90;
     private static final Set<String> NO = Set.of("不对", "错了", "不是", "有误", "重说", "说错了");
     private static final Set<String> FILLERS = Set.of("嗯", "啊", "哦", "好", "好的");
     private static final Pattern NUMBER_FILLERS = Pattern.compile("等(?:我)?一(?:下|会儿?)|稍等一(?:下|会儿?)|我说一遍|我再说一遍");
@@ -29,7 +33,7 @@ public final class SpokenDigitCapture {
     public record Result(State state, String branch, String digits, String prompt) {}
 
     public static String firstPrompt(int length) {
-        return "请说出" + length + "位数字，可以分段说。";
+        return "好的，请说出您的" + length + "位户号，可以分段说。";
     }
 
     public static Result accept(State state, int length, String utterance) {
@@ -74,6 +78,11 @@ public final class SpokenDigitCapture {
     }
 
     public static Result accept(State state, int length, String utterance, String confirmationTemplate, Set<String> extraConfirmations) {
+        return accept(state, length, utterance, confirmationTemplate, extraConfirmations, ignored -> false);
+    }
+
+    public static Result accept(State state, int length, String utterance, String confirmationTemplate,
+                                Set<String> extraConfirmations, Predicate<String> semanticConfirmation) {
         String normalized = normalize(utterance);
         String confirmed = state.confirmed();
         String pending = state.pending();
@@ -85,6 +94,9 @@ public final class SpokenDigitCapture {
             }
             if (NO.contains(normalized)) {
                 return retry(new State("", "", state.retries()), "请重新说完整数字，可以分段说。");
+            }
+            if (semanticEligible(utterance, normalized) && semanticConfirmation.test(utterance.strip())) {
+                return new Result(state, "SUCCESS", confirmed + pending, null);
             }
             return retry(state, confirmPrompt(confirmed + pending, confirmationTemplate));
         }
@@ -101,6 +113,18 @@ public final class SpokenDigitCapture {
         }
         return new Result(new State(accumulated, digits, 0), null, null,
             accumulated.length() + digits.length() == length ? confirmPrompt(accumulated + digits, confirmationTemplate) : "您继续。");
+    }
+
+    private static boolean semanticEligible(String utterance, String normalized) {
+        return !normalized.isEmpty() && utterance.strip().length() <= 200
+            && !FILLER_ONLY.matcher(normalized).matches() && !CORRECTION.matcher(normalized).find()
+            && !utterance.contains("?") && !utterance.contains("？") && extractDigits(normalized).isEmpty();
+    }
+
+    public static boolean explicitlyConfirmed(String input, AiDialogueUnderstandingService.Decision decision) {
+        return decision != null && "CONFIRM".equals(decision.kind()) && Double.isFinite(decision.confidence())
+            && decision.confidence() >= MIN_SEMANTIC_CONFIDENCE && decision.confidence() <= 1
+            && decision.evidence() != null && !decision.evidence().isBlank() && input.contains(decision.evidence());
     }
 
     private static String normalize(String utterance) {

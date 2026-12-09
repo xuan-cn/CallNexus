@@ -39,6 +39,7 @@ import org.dromara.ai.workflow.AiWorkflowNodeHandlerRegistry;
 import org.dromara.ai.workflow.AiWorkflowNodeResult;
 import org.dromara.ai.workflow.AiWorkflowConversationRules;
 import org.dromara.ai.workflow.AiWorkflowAnswerPolicy;
+import org.dromara.ai.workflow.AiDialogueUnderstandingService;
 import org.dromara.common.core.exception.ServiceException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -69,11 +70,17 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
     private final AiAgentWorkflowBindingMapper bindingMapper;
     private final AiWorkflowNodeHandlerRegistry handlerRegistry;
     private final org.dromara.ai.workflow.AiConversationRuleMatcher ruleMatcher;
+    private AiDialogueUnderstandingService dialogueUnderstanding;
     private org.springframework.context.ApplicationEventPublisher eventPublisher;
 
     @Override
     public void setApplicationEventPublisher(org.springframework.context.ApplicationEventPublisher eventPublisher) {
         this.eventPublisher = eventPublisher;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setDialogueUnderstanding(AiDialogueUnderstandingService dialogueUnderstanding) {
+        this.dialogueUnderstanding = dialogueUnderstanding;
     }
 
     @Override
@@ -462,10 +469,13 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         }
         var definition = definition(version);
         var node = findNode(definition, execution.getCurrentNodeId());
-        var config = DtmfCaptureNodeHandler.config(node.path("config"));
+        var nodeConfig = node.path("config");
+        var config = DtmfCaptureNodeHandler.config(nodeConfig);
         var outcome = wait.getExpiresAt().isAfter(LocalDateTime.now())
             ? SpokenDigitCapture.accept(context.spokenDigits, config.digitCount(), request.getText(),
-                SpokenDigitCapture.confirmationTemplate(node.path("config")), SpokenDigitCapture.extraConfirmations(node.path("config")))
+                SpokenDigitCapture.confirmationTemplate(nodeConfig), SpokenDigitCapture.extraConfirmations(nodeConfig),
+                utterance -> nodeConfig.path("aiConfirmationEnabled").asBoolean(false)
+                    && confirmSpokenDigits(execution, utterance))
             : new SpokenDigitCapture.Result(context.spokenDigits, "TIMEOUT", null, null);
         execution.setLastInputId(request.getInputId());
         execution.setTurnNo(execution.getTurnNo() + 1);
@@ -487,6 +497,25 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
             run(execution, version, definition, context);
         }
         return response(execution, version, context);
+    }
+
+    private boolean confirmSpokenDigits(AiWorkflowExecution execution, String utterance) {
+        if (dialogueUnderstanding == null || execution.getAiAgentId() == null) return false;
+        long started = System.nanoTime();
+        try {
+            var decision = dialogueUnderstanding.classify(execution.getAiAgentId(),
+                "只判断客户是否明确确认刚刚复述的整串数字。可理解口语、方言转写或夹杂噪声的表达，但仅有应声、"
+                    + "疑问、否定、改号、背景语音或不能确认客户本人意图时不算确认。不要猜测或改写数字。",
+                "我刚才复述的整串数字，您确认正确吗？", utterance);
+            boolean confirmed = SpokenDigitCapture.explicitlyConfirmed(utterance, decision);
+            log.info("语音数字采集 AI 确认，executionId={}，accepted={}，costMs={}",
+                execution.getExecutionId(), confirmed, (System.nanoTime() - started) / 1_000_000);
+            return confirmed;
+        } catch (RuntimeException exception) {
+            log.warn("语音数字采集 AI 确认不可用，executionId={}，errorType={}",
+                execution.getExecutionId(), exception.getClass().getSimpleName());
+            return false;
+        }
     }
 
     private void resumeDigits(AiWorkflowExecution execution, AiWorkflowVersion version, RuntimeContext context,

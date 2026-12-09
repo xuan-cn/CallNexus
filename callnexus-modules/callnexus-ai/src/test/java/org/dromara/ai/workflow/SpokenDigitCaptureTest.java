@@ -6,11 +6,41 @@ import org.dromara.common.core.exception.ServiceException;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Tag("dev")
 class SpokenDigitCaptureTest {
+    @Test
+    void usesSemanticConfirmationOnlyAfterCollectingTheWholeNumberAndMissingTheRules() {
+        var state = new SpokenDigitCapture.State("0012", "3456", 0);
+        var template = SpokenDigitCapture.confirmationTemplate(JsonNodeFactory.instance.objectNode());
+        var calls = new AtomicInteger();
+        java.util.function.Predicate<String> classify = text -> {
+            calls.incrementAndGet();
+            return SpokenDigitCapture.explicitlyConfirmed(text,
+                new AiDialogueUnderstandingService.Decision("CONFIRM", .94, "就这个号"));
+        };
+        for (String text : new String[]{"嗯，嗯", "不对", "对，但最后一位是九", "号码是00123457", "对不对？"}) {
+            assertThat(SpokenDigitCapture.accept(state, 8, text, template, Set.of(), classify).digits()).isNull();
+        }
+        var partial = new SpokenDigitCapture.State("", "0012", 0);
+        assertThat(SpokenDigitCapture.accept(partial, 8, "就这个号", template, Set.of(), classify).digits()).isNull();
+        assertThat(SpokenDigitCapture.accept(state, 8, "对的", template, Set.of(), classify).digits()).isEqualTo("00123456");
+        assertThat(calls.get()).isZero();
+        assertThat(SpokenDigitCapture.accept(state, 8, "哎没问题呀，就这个号", template, Set.of(), classify).digits())
+            .isEqualTo("00123456");
+        assertThat(calls.get()).isEqualTo(1);
+        assertThat(SpokenDigitCapture.explicitlyConfirmed("就这个号",
+            new AiDialogueUnderstandingService.Decision("CONFIRM", .70, "就这个号"))).isFalse();
+        assertThat(SpokenDigitCapture.explicitlyConfirmed("就这个号",
+            new AiDialogueUnderstandingService.Decision("CONFIRM", .99, "并非原话"))).isFalse();
+        assertThat(SpokenDigitCapture.explicitlyConfirmed("就这个号",
+            new AiDialogueUnderstandingService.Decision("UNCLEAR", .99, "就这个号"))).isFalse();
+    }
     @Test
     void matchesExtraPhrasesOnlyAsAWholeAndOnlyAfterAllDigitsAreCollected() {
         var config = JsonNodeFactory.instance.objectNode().put("confirmationPhrases", "好的\n就是这个号");
