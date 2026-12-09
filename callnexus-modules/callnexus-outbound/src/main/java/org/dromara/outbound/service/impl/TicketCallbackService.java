@@ -52,8 +52,12 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class TicketCallbackService {
     public static final String SOURCE = "TICKET_CALLBACK";
-    /** 仅允许已启用/运行中任务入队，禁止草稿被悄悄拉起 */
-    private static final Set<String> ENQUEUE_STATES = Set.of("RUNNING", "COMPLETED");
+    /**
+     * 回访策略可选 / 可绑定任务状态。
+     * 允许草稿：新建智能体外呼任务默认草稿，需能在「自动外呼任务」下拉里选中；
+     * 真正入队时 {@link #insertMember} 会把非 RUNNING 任务拉起到运行中。
+     */
+    private static final Set<String> ENQUEUE_STATES = Set.of("DRAFT", "RUNNING", "COMPLETED");
     private static final Set<String> ACTIVE = Set.of("PENDING", "RETRY", "SCHEDULED", "CLAIMED", "DIALING");
     private final TicketApplicationService tickets;
     private final TicketProcessService ticketProcessService;
@@ -111,7 +115,7 @@ public class TicketCallbackService {
         }
         OutboundTask task = lockTask(request.taskId());
         if (task == null) {
-            throw new ServiceException("请选择已启用的专用 AI 自动外呼任务（草稿任务不可入队）");
+            throw new ServiceException("请选择专用 AI 自动外呼任务（智能体外呼且已绑定回访流程）");
         }
         if (blacklist.check(task.getId(), phone) != null) throw new ServiceException("号码命中外呼黑名单，未发起回访");
         return insertMember(ticket, task, phone, null, null, false);
