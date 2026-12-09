@@ -53,11 +53,10 @@ import java.util.UUID;
 public class TicketCallbackService {
     public static final String SOURCE = "TICKET_CALLBACK";
     /**
-     * 回访策略可选 / 可绑定任务状态。
-     * 允许草稿：新建智能体外呼任务默认草稿，需能在「自动外呼任务」下拉里选中；
+     * 回访策略可选 / 可绑定任务状态：与「自动外呼」列表可见任务对齐，不按状态拦选。
      * 真正入队时 {@link #insertMember} 会把非 RUNNING 任务拉起到运行中。
      */
-    private static final Set<String> ENQUEUE_STATES = Set.of("DRAFT", "RUNNING", "COMPLETED");
+    private static final Set<String> ENQUEUE_STATES = Set.of("DRAFT", "RUNNING", "PAUSED", "COMPLETED", "STOPPED");
     private static final Set<String> ACTIVE = Set.of("PENDING", "RETRY", "SCHEDULED", "CLAIMED", "DIALING");
     private final TicketApplicationService tickets;
     private final TicketProcessService ticketProcessService;
