@@ -256,8 +256,8 @@ public class TicketCallbackService {
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
             return;
         }
-        // 简易/反馈：只备号，等待/有效期由 dueTickets + enqueueAutomatic 生效
-        if (isConsultationTicket(ticket)) {
+        // 简易/反馈：办结事件(soft)只备号，等调度扫单；坐席点「继续回访」(非 soft)才即时重入队
+        if (isConsultationTicket(ticket) && soft) {
             prepareScheduledCallback(ticket, soft);
             return;
         }
