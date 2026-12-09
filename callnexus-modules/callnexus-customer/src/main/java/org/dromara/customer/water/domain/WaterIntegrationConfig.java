@@ -29,6 +29,8 @@ public class WaterIntegrationConfig extends TenantEntity {
     @ToString.Exclude
     private String callbackSecret;
     private String endpointsJson;
+    /** 多平台连接 JSON */
+    private String platformsJson;
     /** 强制转人工号码规则 JSON */
     private String forceHumanRulesJson;
     @Version

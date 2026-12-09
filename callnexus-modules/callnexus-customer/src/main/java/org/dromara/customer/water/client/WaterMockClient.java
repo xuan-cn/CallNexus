@@ -62,8 +62,43 @@ public class WaterMockClient {
         pay.setAmount("27.40");
         pay.setPaidAt("2026-10-08");
         pay.setStatus("已缴");
+        pay.setPayMode("营业厅");
+        pay.setBalanceAfter("36.50");
         result.getRecentPayments().add(pay);
         result.setResponseCode("成功");
+        return result;
+    }
+
+    public WaterDtos.PayResult pay(String accountNo) {
+        WaterDtos.PayResult result = new WaterDtos.PayResult();
+        result.setAccountNo(accountNo);
+        result.setResponseCode("成功");
+        WaterDtos.PaymentItem pay = new WaterDtos.PaymentItem();
+        pay.setPeriod("2026-09");
+        pay.setAmount("27.40");
+        pay.setPaidAt("2026-10-08 10:20:00");
+        pay.setStatus("预收");
+        pay.setPayMode("水务机构坐收");
+        pay.setBalanceAfter("36.50");
+        result.getItems().add(pay);
+        result.setMessage("共 1 条");
+        return result;
+    }
+
+    public WaterDtos.WaterUsageResult waterBill(String accountNo) {
+        WaterDtos.WaterUsageResult result = new WaterDtos.WaterUsageResult();
+        result.setAccountNo(accountNo);
+        result.setResponseCode("成功");
+        WaterDtos.WaterUsageItem item = new WaterDtos.WaterUsageItem();
+        item.setPeriod("2026-10");
+        item.setLastRead("948");
+        item.setThisRead("967");
+        item.setUsage("19");
+        item.setAmountDue("57.00");
+        item.setSettleStatus("全部结清");
+        item.setAccountName(accountProfile(accountNo).getAccountName());
+        result.getItems().add(item);
+        result.setMessage("共 1 期");
         return result;
     }
 

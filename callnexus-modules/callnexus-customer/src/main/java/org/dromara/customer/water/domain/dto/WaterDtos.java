@@ -21,6 +21,26 @@ public final class WaterDtos {
         private Boolean enabled = true;
         private String path;
         private String direction;
+        /** 独占绑定平台 code；空则回退全局 baseUrl/auth */
+        private String platformCode;
+    }
+
+    @Data
+    public static class PlatformConfig {
+        private String code;
+        private String name;
+        private Boolean enabled = true;
+        private String baseUrl;
+        private Integer timeoutMs;
+        /** NONE | BEARER | API_KEY | BASIC | PASSWORD_LOGIN */
+        private String authType;
+        private String authSecret;
+        private Boolean authSecretSet;
+        private String username;
+        private String password;
+        private Boolean passwordSet;
+        private String tokenUrl;
+        private String remark;
     }
 
     @Data
@@ -34,6 +54,7 @@ public final class WaterDtos {
         private Boolean authSecretSet;
         private String callbackSecret;
         private Boolean callbackSecretSet;
+        private List<PlatformConfig> platforms = new ArrayList<>();
         private List<EndpointConfig> endpoints = new ArrayList<>();
         /** 12345/媒体等强制转人工识别规则 */
         private List<ForceHumanRule> forceHumanRules = new ArrayList<>();
@@ -51,6 +72,7 @@ public final class WaterDtos {
         private String authType;
         private String authSecret;
         private String callbackSecret;
+        private List<PlatformConfig> platforms = new ArrayList<>();
         private List<EndpointConfig> endpoints = new ArrayList<>();
         private List<ForceHumanRule> forceHumanRules = new ArrayList<>();
     }
@@ -134,6 +156,38 @@ public final class WaterDtos {
         private String amount;
         private String paidAt;
         private String status;
+        private String payMode;
+        private String balanceAfter;
+    }
+
+    /** 缴费记录查询结果（营收 /pay） */
+    @Data
+    public static class PayResult {
+        private String accountNo;
+        private List<PaymentItem> items = new ArrayList<>();
+        private String responseCode;
+        private String message;
+    }
+
+    /** 单期用水 */
+    @Data
+    public static class WaterUsageItem {
+        private String period;
+        private String lastRead;
+        private String thisRead;
+        private String usage;
+        private String amountDue;
+        private String settleStatus;
+        private String accountName;
+    }
+
+    /** 用水信息查询结果（营收 /waterBill） */
+    @Data
+    public static class WaterUsageResult {
+        private String accountNo;
+        private List<WaterUsageItem> items = new ArrayList<>();
+        private String responseCode;
+        private String message;
     }
 
     @Data
