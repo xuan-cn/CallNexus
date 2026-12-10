@@ -267,7 +267,7 @@ public class CallRecordApplicationServiceImpl implements CallRecordApplicationSe
         session.setBusinessCallId(businessCallId);
         session.setNodeId(event.nodeId());
         session.setDirection(resolveDirection(event));
-        session.setCallerNumber(businessNumber(event, originalCaller(event)));
+        session.setCallerNumber(businessNumber(event, sessionCaller(event, session.getDirection(), null, session.getDirection())));
         session.setCalledNumber(businessNumber(event, originalCalled(event)));
         applyNumberLocations(session, tenantId);
         applyAgent(session, event);
@@ -590,9 +590,8 @@ public class CallRecordApplicationServiceImpl implements CallRecordApplicationSe
     private void applySessionMetadata(CallSession session, TelephonyEvent event) {
         boolean changed = false;
         String direction = event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_DIRECTION);
-        String caller = businessNumber(event, firstNotBlank(
-            event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_CUSTOMER_PHONE),
-            event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_ORIGINAL_CALLER)));
+        String caller = businessNumber(event, sessionCaller(event, firstNotBlank(direction, session.getDirection()),
+            session.getCallerNumber(), session.getDirection()));
         String called = businessNumber(event, event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_ORIGINAL_CALLED));
         Long customerId = parseLong(event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_CUSTOMER_ID));
         Long outboundTaskId = parseLong(event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_OUTBOUND_TASK_ID));
@@ -716,6 +715,23 @@ public class CallRecordApplicationServiceImpl implements CallRecordApplicationSe
             event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_CUSTOMER_PHONE),
             event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_ORIGINAL_CALLER));
         return StringUtils.isNotBlank(caller) ? caller : event.callerNumber();
+    }
+
+    private String sessionCaller(TelephonyEvent event, String direction, String existing, String existingDirection) {
+        String original = event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_ORIGINAL_CALLER);
+        String customer = event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_CUSTOMER_PHONE);
+        if ("OUTBOUND".equals(direction)) {
+            return outboundSessionCaller(customer, original, event.headers().get("variable_origination_caller_id_number"),
+                event.callerNumber(), originalCalled(event), "OUTBOUND".equals(existingDirection) ? existing : null);
+        }
+        return firstNotBlank(customer, original, StringUtils.isBlank(existing) ? event.callerNumber() : null);
+    }
+
+    static String outboundSessionCaller(String customer, String original, String line, String eventCaller, String destination, String existing) {
+        for (String candidate : new String[]{line, existing, original, eventCaller}) {
+            if (StringUtils.isNotBlank(candidate) && !candidate.equals(customer) && !candidate.equals(destination)) return candidate;
+        }
+        return null;
     }
 
     private String originalCalled(TelephonyEvent event) {
