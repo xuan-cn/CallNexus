@@ -650,8 +650,9 @@ public class TicketCallbackService {
     private Long insertMember(Ticket ticket, OutboundTask task, String phone, Policy policy, Contact contact, boolean blocked) {
         OutboundMember member = new OutboundMember();
         member.setTaskId(task.getId());
-        // 工单回访唯一键：任务 + 工单ID（active_callback_ticket_id）；不写 customer_id
-        member.setCustomerId(null);
+        // 唯一键看 active_callback_ticket_id（工单），不走 active_customer；
+        // customer_id 可空：有档案则带上，无档案保持 null（需库字段允许 NULL）
+        member.setCustomerId(ticket.getCustomerId());
         member.setCustomerName(ticket.getTicketNo());
         member.setPhoneNumber(phone);
         member.setPhoneLabel("工单 " + ticket.getTicketNo());

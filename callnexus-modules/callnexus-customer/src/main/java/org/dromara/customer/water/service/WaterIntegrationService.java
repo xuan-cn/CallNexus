@@ -731,7 +731,7 @@ public class WaterIntegrationService {
                 case "pay" -> pay(param(params, "accountNo", "0101028831"), null);
                 case "waterBill" -> waterBill(param(params, "accountNo", "0101028831"), null);
                 case "outage" -> outage(param(params, "accountNo", "0101028831"), null);
-                case "outageMap" -> waterOutageService.mapUrl();
+                case "outageMap", "affectedUsersGis" -> waterOutageService.mapUrl();
                 case "departments" -> departments();
                 case "departmentSuggest" -> {
                     WaterDtos.DepartmentSuggestRequest req = new WaterDtos.DepartmentSuggestRequest();
@@ -1160,6 +1160,18 @@ public class WaterIntegrationService {
             merged.setTokenUrl(item.getTokenUrl() == null ? "" : item.getTokenUrl().trim());
             merged.setRemark(item.getRemark() == null ? "" : item.getRemark().trim());
             result.add(merged);
+        }
+        // 补齐新增默认平台（如 GIS），避免老配置读不到
+        for (WaterDtos.PlatformConfig def : defaults.values()) {
+            if (def == null || !StringUtils.hasText(def.getCode()) || !seen.add(def.getCode())) {
+                continue;
+            }
+            WaterDtos.PlatformConfig old = previous.get(def.getCode());
+            if (old != null) {
+                result.add(old);
+            } else {
+                result.add(def);
+            }
         }
         if (result.isEmpty()) {
             return new ArrayList<>(WaterDefaults.platforms());

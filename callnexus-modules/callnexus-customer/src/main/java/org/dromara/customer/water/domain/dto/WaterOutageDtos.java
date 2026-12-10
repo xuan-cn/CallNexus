@@ -108,6 +108,8 @@ public final class WaterOutageDtos {
     public static class MapUrlView {
         private String mapUrl;
         private Boolean configured;
+        /** GIS=威派格受影响用户；LEGACY=二级天地图静态入口 */
+        private String source;
     }
 
     @Data

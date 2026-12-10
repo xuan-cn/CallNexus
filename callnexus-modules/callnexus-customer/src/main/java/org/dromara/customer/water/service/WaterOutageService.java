@@ -12,6 +12,7 @@ import org.dromara.common.excel.utils.ExcelUtil;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
+import org.dromara.customer.water.client.WaterGisAffectedUsersClient;
 import org.dromara.customer.water.domain.WaterIntegrationConfig;
 import org.dromara.customer.water.domain.WaterOutageAccount;
 import org.dromara.customer.water.domain.WaterOutageNotice;
@@ -50,6 +51,7 @@ public class WaterOutageService {
     private final WaterOutageNoticeMapper noticeMapper;
     private final WaterOutageAccountMapper accountMapper;
     private final WaterIntegrationConfigMapper configMapper;
+    private final WaterGisAffectedUsersClient gisAffectedUsersClient;
 
     public TableDataInfo<WaterOutageDtos.NoticeView> page(WaterOutageDtos.Query query, PageQuery pageQuery) {
         LambdaQueryWrapper<WaterOutageNotice> qw = Wrappers.lambdaQuery();
@@ -307,9 +309,19 @@ public class WaterOutageService {
 
     public WaterOutageDtos.MapUrlView mapUrl() {
         WaterOutageDtos.MapUrlView view = new WaterOutageDtos.MapUrlView();
+        if (gisAffectedUsersClient.isConfigured()) {
+            String gisUrl = gisAffectedUsersClient.buildIframeUrl();
+            if (StringUtils.isNotBlank(gisUrl)) {
+                view.setMapUrl(gisUrl);
+                view.setConfigured(true);
+                view.setSource("GIS");
+                return view;
+            }
+        }
         String url = resolveOutageMapUrl();
         view.setMapUrl(url);
         view.setConfigured(StringUtils.isNotBlank(url));
+        view.setSource(StringUtils.isNotBlank(url) ? "LEGACY" : null);
         return view;
     }
 
