@@ -310,11 +310,20 @@ public class WaterOutageService {
     public WaterOutageDtos.MapUrlView mapUrl() {
         WaterOutageDtos.MapUrlView view = new WaterOutageDtos.MapUrlView();
         if (gisAffectedUsersClient.isConfigured()) {
-            String gisUrl = gisAffectedUsersClient.buildIframeUrl();
-            if (StringUtils.isNotBlank(gisUrl)) {
-                view.setMapUrl(gisUrl);
-                view.setConfigured(true);
-                view.setSource("GIS");
+            view.setConfigured(true);
+            view.setSource("GIS");
+            try {
+                String gisUrl = gisAffectedUsersClient.buildIframeUrl();
+                if (StringUtils.isNotBlank(gisUrl)) {
+                    view.setMapUrl(gisUrl);
+                    return view;
+                }
+                view.setMessage("GIS configured but iframe URL is empty");
+                return view;
+            } catch (ServiceException ex) {
+                // Intranet GIS often unreachable from app host; keep form usable with manual scope/accounts.
+                view.setMapUrl("");
+                view.setMessage(ex.getMessage());
                 return view;
             }
         }

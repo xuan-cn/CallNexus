@@ -110,6 +110,8 @@ public final class WaterOutageDtos {
         private Boolean configured;
         /** GIS=威派格受影响用户；LEGACY=二级天地图静态入口 */
         private String source;
+        /** When configured but mapUrl empty: unreachable intranet / token error detail */
+        private String message;
     }
 
     @Data

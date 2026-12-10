@@ -35,9 +35,10 @@ public class WaterHotlineStatsController {
     public R<Map<String, Object>> report(
         @PathVariable String reportId,
         @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate beginDate,
-        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate
+        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
+        @RequestParam(required = false, defaultValue = "false") boolean lite
     ) {
-        return R.ok(waterHotlineStatsService.report(reportId, beginDate, endDate));
+        return R.ok(waterHotlineStatsService.report(reportId, beginDate, endDate, lite));
     }
 
     @GetMapping("/reports/{reportId}/export")
@@ -48,5 +49,21 @@ public class WaterHotlineStatsController {
         HttpServletResponse response
     ) throws IOException {
         waterHotlineStatsService.exportReport(reportId, beginDate, endDate, response);
+    }
+
+    /** 汇总下钻至工单清单 */
+    @GetMapping("/reports/{reportId}/drill")
+    public R<Map<String, Object>> drill(
+        @PathVariable String reportId,
+        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate beginDate,
+        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
+        @RequestParam(required = false) String metric,
+        @RequestParam(required = false) String dim,
+        @RequestParam(required = false) String dimValue,
+        @RequestParam(required = false, defaultValue = "1") Integer pageNum,
+        @RequestParam(required = false, defaultValue = "20") Integer pageSize
+    ) {
+        return R.ok(waterHotlineStatsService.drill(
+            reportId, beginDate, endDate, metric, dim, dimValue, pageNum, pageSize));
     }
 }
