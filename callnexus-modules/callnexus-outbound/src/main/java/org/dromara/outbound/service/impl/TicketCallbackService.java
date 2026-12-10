@@ -36,6 +36,7 @@ import org.dromara.outbound.mapper.TicketCallbackPolicyMapper.Policy;
 import org.dromara.outbound.mapper.TicketCallbackPolicyMapper.Contact;
 import org.dromara.outbound.service.OutboundBlacklistChecker;
 import org.dromara.outbound.service.PhoneNumberNormalizer;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -482,11 +483,12 @@ public class TicketCallbackService {
 
     /** 优先表单回访电话，其次客户/来电等候选号码。 */
     private String pickArmPhone(Ticket ticket) {
+        String fallback = phones.normalize(ticket == null ? null : ticket.getCallerNumber());
         TicketResponse readable;
         try {
             readable = tickets.get(ticket.getId());
-        } catch (ServiceException ignored) {
-            return phones.normalize(ticket.getCallerNumber());
+        } catch (RuntimeException ignored) {
+            return fallback;
         }
         List<PhoneOption> options = candidates(readable);
         for (PhoneOption item : options) {
@@ -497,7 +499,8 @@ public class TicketCallbackService {
         if (!options.isEmpty()) {
             return options.get(0).phone();
         }
-        return phones.normalize(ticket.getCallerNumber());
+        String fromReadable = phones.normalize(readable.getCallerNumber());
+        return phones.isValid(fromReadable) ? fromReadable : fallback;
     }
 
     private boolean isSimpleTicket(Ticket ticket) {
@@ -637,7 +640,23 @@ public class TicketCallbackService {
             member.setCompletedAt(LocalDateTime.now());
         }
         member.setAttemptCount(0);
-        members.insert(member);
+        try {
+            members.insert(member);
+        } catch (DuplicateKeyException duplicate) {
+            // 同任务/同工单已有名单（含回访失败后再点继续）：复用原行，避免「数据库中已存在」
+            OutboundMember existing = findSamePhoneCallback(ticket.getId(), phone);
+            if (existing == null) {
+                existing = members.selectOne(callbacks(ticket.getId())
+                    .eq(OutboundMember::getTaskId, task.getId())
+                    .orderByDesc(OutboundMember::getId)
+                    .last("LIMIT 1 FOR UPDATE"));
+            }
+            if (existing == null) {
+                throw duplicate;
+            }
+            requeueSamePhoneCallback(existing, task, ticket);
+            return existing.getId();
+        }
         // 同步工单回访状态，供回访列表展示
         ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
             .eq(Ticket::getId, ticket.getId())

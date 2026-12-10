@@ -9,6 +9,9 @@ import org.dromara.ai.mapper.AiAgentMapper;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.tenant.helper.TenantHelper;
+import org.dromara.customer.form.domain.FormBusinessType;
+import org.dromara.customer.form.domain.FormTemplate;
+import org.dromara.customer.form.mapper.FormTemplateMapper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketUrgencyLevel;
 import org.dromara.customer.ticket.mapper.TicketUrgencyLevelMapper;
@@ -49,6 +52,7 @@ public class WaterVisitPolicyService {
     private final WaterVisitLlmJudgeService llmJudge;
     private final AiAgentMapper aiAgentMapper;
     private final TicketUrgencyLevelMapper urgencyLevelMapper;
+    private final FormTemplateMapper formTemplateMapper;
 
     public WaterVisitPolicyDtos.PolicyView getPolicy() {
         return toView(requireOrCreate());
@@ -82,6 +86,7 @@ public class WaterVisitPolicyService {
             throw new ServiceException("开启智能体回访时请至少选择一个正式单紧急程度");
         }
         entity.setFormalUrgencyCodesJson(JsonUtils.toJsonString(formalUrgencyCodes));
+        entity.setIntakeTemplateId(resolveIntakeTemplateId(request.getIntakeTemplateId()));
         List<WaterVisitPolicyDtos.ConditionItem> cleaned = normalizeConditions(request.getConditions());
         entity.setConditionsJson(JsonUtils.toJsonString(cleaned));
         policyMapper.updateById(entity);
@@ -236,7 +241,25 @@ public class WaterVisitPolicyService {
             view.setFormalUrgencyCodes(new ArrayList<>(DEFAULT_FORMAL_URGENCY));
         }
         view.setSampleConditions(lexicon.sampleConditionTexts());
+        view.setIntakeTemplateId(entity.getIntakeTemplateId());
         return view;
+    }
+
+    private Long resolveIntakeTemplateId(Long templateId) {
+        if (templateId == null) {
+            return null;
+        }
+        FormTemplate template = formTemplateMapper.selectById(templateId);
+        if (template == null) {
+            throw new ServiceException("来电受理工单模板不存在");
+        }
+        if (template.getBusinessType() != FormBusinessType.TICKET) {
+            throw new ServiceException("来电受理只能选择工单模板");
+        }
+        if (!Boolean.TRUE.equals(template.getEnabled())) {
+            throw new ServiceException("请选择已启用的工单模板");
+        }
+        return template.getId();
     }
 
     private boolean allowsFormalAiVisit(Ticket ticket, WaterVisitPolicy policy) {
