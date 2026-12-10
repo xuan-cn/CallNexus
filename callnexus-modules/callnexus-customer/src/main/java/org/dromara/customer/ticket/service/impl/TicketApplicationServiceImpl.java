@@ -95,6 +95,10 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .eq(safeQuery.getUrgencyCode() != null && !safeQuery.getUrgencyCode().isBlank(), Ticket::getUrgencyCode, safeQuery.getUrgencyCode())
             .eq(safeQuery.getTemplateId() != null, Ticket::getTemplateId, safeQuery.getTemplateId())
             .eq(safeQuery.getVisitMode() != null && !safeQuery.getVisitMode().isBlank(), Ticket::getVisitMode, safeQuery.getVisitMode())
+            .eq(safeQuery.getBizCategory() != null && !safeQuery.getBizCategory().isBlank(), Ticket::getBizCategory, safeQuery.getBizCategory())
+            .eq(safeQuery.getBizTopic() != null && !safeQuery.getBizTopic().isBlank(), Ticket::getBizTopic, safeQuery.getBizTopic())
+            .like(safeQuery.getDistrict() != null && !safeQuery.getDistrict().isBlank(), Ticket::getDistrict, safeQuery.getDistrict())
+            .like(safeQuery.getAssignDeptName() != null && !safeQuery.getAssignDeptName().isBlank(), Ticket::getAssignDeptName, safeQuery.getAssignDeptName())
             .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
             .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd);
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
