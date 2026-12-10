@@ -43,6 +43,8 @@ public final class WaterVisitPolicyDtos {
         private List<Map<String, String>> formalUrgencyOptions = new ArrayList<>();
         /** 字典 water_visit_sample_condition，供页面快捷芯片 */
         private List<String> sampleConditions = new ArrayList<>();
+        /** 来电业务受理默认工单模板 */
+        private Long intakeTemplateId;
     }
 
     @Data
@@ -63,6 +65,8 @@ public final class WaterVisitPolicyDtos {
         private Boolean requireVisitBeforeClose;
         /** 正式单可走智能体回访的紧急程度编码（多选） */
         private List<String> formalUrgencyCodes;
+        /** 来电业务受理默认工单模板 */
+        private Long intakeTemplateId;
     }
 
     @Data

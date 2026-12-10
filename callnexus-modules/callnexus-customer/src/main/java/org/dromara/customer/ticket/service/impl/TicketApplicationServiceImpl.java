@@ -313,13 +313,45 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         applyCloseToDispatch(ticket, closeForm);
         appendCloseEvent(ticket, closeForm);
 
+        // 简易单：回访分流里开了「简易自动回访」时，办结补记智能体回访（创建时未带 AI 也能进调度）
+        applySimpleAutoCallbackIfNeeded(ticket);
+
         ticket.setTicketStatus(TicketStatus.RESOLVED);
         ticket.setProcessStatus(BusinessStatusEnum.FINISH.getStatus());
         Date resolvedAt = new Date();
         ticket.setResolvedAt(resolvedAt);
         ticketDeadlineService.complete(ticket, resolvedAt);
         ticketMapper.updateById(ticket);
+        // 强制落库回访字段，避免 updateById 策略漏更
+        if ("AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), ""))) {
+            ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+                .eq(Ticket::getId, ticket.getId())
+                .set(Ticket::getVisitMode, "AI")
+                .set(Ticket::getVisitStatus, blankTo(ticket.getVisitStatus(), "PENDING")));
+        }
         publishAiVisitArmIfNeeded(ticket);
+    }
+
+    /** 简易/反馈单且策略开启简易自动回访：把暂不回访补成智能体待回访 */
+    private void applySimpleAutoCallbackIfNeeded(Ticket ticket) {
+        if (ticket == null) {
+            return;
+        }
+        String kind = blankTo(ticket.getTicketKind(), "simple");
+        if ("formal".equalsIgnoreCase(kind)) {
+            return;
+        }
+        if (!WaterVisitSupport.isVisitUnset(ticket.getVisitMode())) {
+            return;
+        }
+        if (!waterVisitPolicyService.simpleDefaultCallback()) {
+            return;
+        }
+        if (!StringUtils.hasText(ticket.getTicketKind())) {
+            ticket.setTicketKind("simple");
+        }
+        ticket.setVisitMode("AI");
+        ticket.setVisitStatus("PENDING");
     }
 
     private void publishAiVisitArmIfNeeded(Ticket ticket) {
@@ -741,6 +773,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         response.setCustomerId(ticket.getCustomerId());
         response.setCallerNumber(ticket.getCallerNumber());
         response.setSourceCallId(ticket.getSourceCallId());
+        response.setSourceType(ticket.getSourceType());
+        response.setSourceDraftId(ticket.getSourceDraftId());
+        response.setAiAgentId(ticket.getAiAgentId());
         response.setTemplateId(ticket.getTemplateId());
         response.setTicketKind(ticket.getTicketKind());
         response.setBizCategory(ticket.getBizCategory());
@@ -959,6 +994,8 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (ticket.getVisitMode() == null || ticket.getVisitMode().isBlank()) {
             ticket.setVisitMode("NONE");
         }
+        // 简易自动回访开启时：创建即落智能体（前端漏传 NONE 也补上）
+        applySimpleAutoCallbackIfNeeded(ticket);
         ticket.setVisitStatus(visitStatusFromMode(ticket.getVisitMode()));
     }
 

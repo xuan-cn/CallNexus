@@ -60,15 +60,11 @@ public interface TicketCallbackPolicyMapper {
           AND f.deleted = 0 AND f.enabled = 1 AND f.business_type = 'TICKET'
           AND a.deleted = 0 AND a.task_type = 'AUTO' AND a.dial_mode = 'AGENTLESS_AI'
           AND a.target_id IS NOT NULL AND a.status IN ('DRAFT', 'RUNNING', 'PAUSED', 'COMPLETED', 'STOPPED')
-          AND t.deleted = 0 AND t.ticket_status IN ('RESOLVED', 'CLOSED')
+          AND t.deleted = 0
+          AND t.resolved_at IS NOT NULL
           AND t.resolved_at > p.enabled_since
           AND t.resolved_at <= TIMESTAMPADD(MINUTE, -p.delay_minutes, #{now})
           AND t.resolved_at > TIMESTAMPADD(MINUTE, -p.expiry_minutes, #{now})
-          AND (
-              t.ticket_kind IS NULL
-              OR LOWER(t.ticket_kind) NOT IN ('simple', 'feedback')
-              OR UPPER(IFNULL(t.visit_mode, 'NONE')) = 'AI'
-          )
           AND NOT EXISTS (
               SELECT 1 FROM cc_outbound_member m
               WHERE m.tenant_id = t.tenant_id AND m.source_type = 'TICKET_CALLBACK'

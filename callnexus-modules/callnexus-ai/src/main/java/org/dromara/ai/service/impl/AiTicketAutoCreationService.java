@@ -113,7 +113,10 @@ public class AiTicketAutoCreationService {
             downgrade(draft, reasons);
             return null;
         }
-        return complete(conversion, policy, draft, "GUIDED_AUTO", "CREATE_ONLY", kind);
+        // 咨询留简易单：直接办结，便于「简易自动回访」按办结后等待/有效期入队；
+        // 正式单仍只建单，由人工/流程继续处理。
+        String afterCreate = "simple".equals(kind) ? "RESOLVE" : "CREATE_ONLY";
+        return complete(conversion, policy, draft, "GUIDED_AUTO", afterCreate, kind);
     }
 
     static boolean allowsGuidedKind(String mode, String kind) {

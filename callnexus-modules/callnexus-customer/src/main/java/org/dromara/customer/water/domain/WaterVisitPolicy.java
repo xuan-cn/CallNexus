@@ -34,6 +34,8 @@ public class WaterVisitPolicy extends TenantEntity {
     private Boolean requireVisitBeforeClose;
     /** 可走智能体回访的正式单紧急程度编码 JSON，如 ["URGENT","CRITICAL"] */
     private String formalUrgencyCodesJson;
+    /** 来电业务受理默认工单模板（租户统一，弹屏不再逐次选择） */
+    private Long intakeTemplateId;
     @Version
     private Integer version;
     @TableLogic
