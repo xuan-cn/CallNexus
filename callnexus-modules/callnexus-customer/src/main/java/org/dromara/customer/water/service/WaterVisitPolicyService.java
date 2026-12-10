@@ -87,6 +87,7 @@ public class WaterVisitPolicyService {
         }
         entity.setFormalUrgencyCodesJson(JsonUtils.toJsonString(formalUrgencyCodes));
         entity.setIntakeTemplateId(resolveIntakeTemplateId(request.getIntakeTemplateId()));
+        entity.setSimpleReconcileDays(normalizeSimpleReconcileDays(request.getSimpleReconcileDays()));
         List<WaterVisitPolicyDtos.ConditionItem> cleaned = normalizeConditions(request.getConditions());
         entity.setConditionsJson(JsonUtils.toJsonString(cleaned));
         policyMapper.updateById(entity);
@@ -196,6 +197,11 @@ public class WaterVisitPolicyService {
         return Boolean.TRUE.equals(requireOrCreate().getSimpleDefaultCallback());
     }
 
+    /** 简易纠偏自动办结窗口（天），默认 2，范围 1~30 */
+    public int simpleReconcileDays() {
+        return normalizeSimpleReconcileDays(requireOrCreate().getSimpleReconcileDays());
+    }
+
     public boolean requireVisitBeforeClose() {
         return Boolean.TRUE.equals(requireOrCreate().getRequireVisitBeforeClose());
     }
@@ -213,10 +219,18 @@ public class WaterVisitPolicyService {
         created.setJudgeFieldsJson(JsonUtils.toJsonString(List.of(WaterVisitJudgeFields.DEFAULT)));
         created.setSimpleDefaultCallback(false);
         created.setRequireVisitBeforeClose(false);
+        created.setSimpleReconcileDays(2);
         created.setFormalUrgencyCodesJson(JsonUtils.toJsonString(DEFAULT_FORMAL_URGENCY));
         created.setConditionsJson(JsonUtils.toJsonString(defaultConditions()));
         policyMapper.insert(created);
         return created;
+    }
+
+    private int normalizeSimpleReconcileDays(Integer days) {
+        if (days == null || days < 1) {
+            return 2;
+        }
+        return Math.min(days, 30);
     }
 
     private WaterVisitPolicyDtos.PolicyView toView(WaterVisitPolicy entity) {
@@ -242,6 +256,7 @@ public class WaterVisitPolicyService {
         }
         view.setSampleConditions(lexicon.sampleConditionTexts());
         view.setIntakeTemplateId(entity.getIntakeTemplateId());
+        view.setSimpleReconcileDays(normalizeSimpleReconcileDays(entity.getSimpleReconcileDays()));
         return view;
     }
 
