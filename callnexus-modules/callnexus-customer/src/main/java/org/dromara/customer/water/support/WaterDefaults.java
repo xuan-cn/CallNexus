@@ -14,6 +14,7 @@ public final class WaterDefaults {
         list.add(revenuePlatform());
         list.add(platform("P2", "平台二", "API_KEY"));
         list.add(platform("P3", "平台三", "BEARER"));
+        list.add(gisPlatform());
         return list;
     }
 
@@ -25,7 +26,8 @@ public final class WaterDefaults {
         list.add(endpoint("pay", "缴费记录", "/pay", "平台→客户", "P1"));
         list.add(endpoint("waterBill", "用水信息", "/waterBill", "平台→客户", "P1"));
         list.add(endpoint("outage", "停水信息", "/outage", "平台→客户", null));
-        list.add(endpoint("outageMap", "计划停水地图", "", "二级天地图入口", null));
+        list.add(endpoint("outageMap", "\u8ba1\u5212\u505c\u6c34\u5730\u56fe", "", "legacy map URL fallback", null));
+        list.add(endpoint("affectedUsersGis", "affected-users GIS", "/webgis/iframe.html", "Weipigis iframe", "GIS"));
         list.add(endpoint("departments", "转办部门树", "/departments", "平台→客户", null));
         list.add(endpoint("departmentSuggest", "转办部门建议", "/departments/suggest", "平台→客户", null));
         list.add(endpoint("ticketPush", "二级工单推送", "/tickets/push", "平台→客户", null));
@@ -45,6 +47,23 @@ public final class WaterDefaults {
         item.setPassword("test");
         item.setTokenUrl("/login");
         item.setRemark("POST /login 换票；userInfo/pay/bill/waterBill");
+        return item;
+    }
+
+    /**
+     * GIS platform defaults for water-integration.
+     * remark JSON holds paths that have no dedicated columns:
+     * publicKeyPath, hashRoute.
+     */
+    private static WaterDtos.PlatformConfig gisPlatform() {
+        WaterDtos.PlatformConfig item = platform("GIS", "Weipigis GIS", "PASSWORD_LOGIN");
+        item.setBaseUrl("http://198.40.1.2:8877");
+        item.setUsername("xnzhkf");
+        item.setPassword("QVsYj@AY,WWcem7c");
+        item.setAuthSecret("d2ViZ2lzOmNpdHkxMjM0");
+        item.setTokenUrl("/main/auth/oauth/token");
+        item.setTimeoutMs(15000);
+        item.setRemark("{\"publicKeyPath\":\"/main/auth/token/issuePublicKey\",\"hashRoute\":\"/queryAffectedUsers\"}");
         return item;
     }
 
