@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
     @Test
-    void retainsOnlySuccessfulReadOnlySubflowResultsWithoutCopyingPrivateReplyIntoTicketSummary() {
+    void retainsAnsweredReadOnlyQueriesWithoutCopyingPrivateReplyIntoTicketSummary() {
         var execution = new AiWorkflowTestExecutionResponse();
         execution.setTurnNo(3);
         var trace = new AiWorkflowNodeTraceResponse();
@@ -38,6 +38,15 @@ class AiRealtimeMrcpEventServiceTest {
         assertFalse(candidate.ticketSummary().contains("33"));
         var failure = new AiBusinessSubflowPreviewService.Turn("HANDOFF_REQUIRED", reply, execution);
         assertNull(AiRealtimeMrcpEventService.subflowConsultationCandidate(failure));
+        trace.setBranchValue("NOT_FOUND");
+        var notFound = new AiBusinessSubflowPreviewService.Turn("NOT_FOUND", "暂未查到记录", execution);
+        assertTrue(AiRealtimeMrcpEventService.subflowConsultationCandidate(notFound).ticketSummary().contains("未查到匹配结果"));
+        trace.setBranchValue("TEMP_FAILURE");
+        var backToDialogue = new AiBusinessSubflowPreviewService.Turn("RETURN_TO_DIALOGUE", "暂时无法查询", execution);
+        assertTrue(AiRealtimeMrcpEventService.subflowConsultationCandidate(backToDialogue).ticketSummary().contains("查询暂未完成"));
+        assertNull(AiRealtimeMrcpEventService.subflowConsultationCandidate(failure));
+        trace.setBranchValue("NEEDS_INPUT");
+        assertNull(AiRealtimeMrcpEventService.subflowConsultationCandidate(backToDialogue));
     }
 
     @Test
@@ -90,6 +99,10 @@ class AiRealtimeMrcpEventServiceTest {
         var completed = new GuidedTurnDecision(chat, "已回答", Map.of(), "咨询事项", "用户询问办理方式", null, "simple");
         var acknowledgment = new GuidedTurnDecision(chat, "好的", Map.of(), null, null, null, null);
         assertEquals(completed, AiRealtimeMrcpEventService.retainConsultationCandidate(completed, acknowledgment));
+        assertTrue(AiRealtimeMrcpEventService.isConsultationClosing("好的。"));
+        assertFalse(AiRealtimeMrcpEventService.isConsultationClosing("好的，我要投诉。"));
+        assertEquals(completed, AiRealtimeMrcpEventService.retainConsultationCandidate(completed,
+            new GuidedTurnDecision(GuidedTurnDecision.Action.START_CAPABILITY, "", Map.of(), null, null, null, null)));
         assertNull(AiRealtimeMrcpEventService.retainConsultationCandidate(null, acknowledgment));
         assertNull(AiRealtimeMrcpEventService.retainConsultationCandidate(completed,
             new GuidedTurnDecision(GuidedTurnDecision.Action.COLLECT, "请问具体情况", Map.of(), "投诉", "用户要求投诉", null, "formal")));

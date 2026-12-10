@@ -1077,7 +1077,6 @@ public class AiRealtimeMrcpEventService {
             if (accepted) {
                 runtime.businessSubflowWait.set(next);
                 if (execution != null) {
-                    runtime.completedConsultation = null;
                     var consultation = runtime.consultationAutoCreate ? subflowConsultationCandidate(result) : null;
                     runtime.pendingConsultation = consultation == null ? null : new ConsultationTurn(turn.getSequenceNo(), consultation);
                 }
@@ -1134,6 +1133,12 @@ public class AiRealtimeMrcpEventService {
     private void processGuidedTurn(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, String text) {
         var intake = runtime.guidedDraft == null ? null : runtime.guidedDraft.intake();
         try {
+            if (runtime.completedConsultation != null && (intake == null || !intake.active()) && isConsultationClosing(text)) {
+                if (isInputTaskCurrent(runtime, generation)) {
+                    replyGuided(runtime, turn, "好的，有需要可以再联系。");
+                }
+                return;
+            }
             if (intake != null && intake.confirms(text)) {
                 log.info("AI 对话办事快捷处理，sessionId={}，turnId={}，path=CONFIRMATION",
                     runtime.entity.getId(), resolveTurnId(runtime, turn));
@@ -2250,6 +2255,8 @@ public class AiRealtimeMrcpEventService {
                 && "COMPLETED".equals(turn.getTurnState()) && turn.getPlaybackEndedAt() != null) {
                 runtime.completedConsultation = consultation.decision();
                 runtime.pendingConsultation = null;
+                log.info("咨询已答复，等待会话结束留单，businessCallId={}，turn={}，source={}",
+                    runtime.businessCallId, turn.getSequenceNo(), turn.getAnswerSource());
             }
         }
         log.info("AI UniMRCP 回合结束，sessionId={}，businessCallId={}，turn={}，totalMs={}",
@@ -2514,21 +2521,28 @@ public class AiRealtimeMrcpEventService {
     }
 
     static GuidedTurnDecision retainConsultationCandidate(GuidedTurnDecision completed, GuidedTurnDecision next) {
-        return next.action() == GuidedTurnDecision.Action.CHAT
+        return next.action() == GuidedTurnDecision.Action.START_CAPABILITY
+            || next.action() == GuidedTurnDecision.Action.CHAT
             && (StringUtils.isBlank(next.ticketKind()) || "simple".equals(next.ticketKind())) ? completed : null;
     }
 
     static GuidedTurnDecision subflowConsultationCandidate(AiBusinessSubflowPreviewService.Turn result) {
         var execution = result.execution();
-        if (!"SUCCESS".equals(result.action()) || execution == null || StringUtils.isBlank(result.reply())
-            || execution.getTraces() == null || execution.getTraces().stream().noneMatch(trace ->
-                "BUSINESS_SERVICE".equals(trace.getNodeType()) && "SUCCESS".equals(trace.getBranchValue())
-                    && Objects.equals(execution.getTurnNo(), trace.getTurnNo()))) {
-            return null;
+        if (execution == null || StringUtils.isBlank(result.reply()) || execution.getTraces() == null) return null;
+        var query = execution.getTraces().stream().filter(trace -> "BUSINESS_SERVICE".equals(trace.getNodeType())
+            && Objects.equals(execution.getTurnNo(), trace.getTurnNo())).reduce((first, last) -> last).orElse(null);
+        if (query == null) return null;
+        String branch = query.getBranchValue();
+        String outcome = null;
+        if ("SUCCESS".equals(result.action()) && "SUCCESS".equals(branch)) outcome = "系统查询成功并已答复。";
+        if ("NOT_FOUND".equals(result.action()) && "NOT_FOUND".equals(branch)) outcome = "未查到匹配结果，已告知用户。";
+        if (("RETURN_TO_DIALOGUE".equals(result.action()) || "TEMP_FAILURE".equals(result.action())) && "TEMP_FAILURE".equals(branch)) {
+            outcome = "查询暂未完成，已告知用户。";
         }
+        if (outcome == null) return null;
         String name = StringUtils.left(StringUtils.blankToDefault(result.capabilityName(), "业务查询"), 100);
         return new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT, result.reply(), Map.of(),
-            name + "咨询", "用户咨询" + name + "，系统查询成功并已答复。", null, "simple");
+            name + "咨询", "用户咨询" + name + "，" + outcome, null, "simple");
     }
 
     static boolean consultationEndAllowsRetention(String reason) {
@@ -2538,7 +2552,7 @@ public class AiRealtimeMrcpEventService {
 
     static boolean isConsultationClosing(String speech) {
         return speech != null && speech.replaceAll("[\\p{P}\\s]+", "")
-            .matches("(?:好(?:的)?|嗯)?(?:谢谢(?:你|您)?(?:了)?|再见|没有(?:了|别的问题了)|没(?:有)?其他问题了)(?:了|啊|哈|再见)?");
+            .matches("好(?:的|了)?|嗯(?:嗯)?|明白了|知道了|(?:好(?:的)?|嗯)?(?:谢谢(?:你|您)?(?:了)?|再见|没有(?:了|别的问题了)|没(?:有)?其他问题了)(?:了|啊|哈|再见)?");
     }
 
     private void retainCompletedConsultation(RuntimeSession runtime, String reason) {
