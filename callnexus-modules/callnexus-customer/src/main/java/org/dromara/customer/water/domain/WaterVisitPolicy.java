@@ -36,6 +36,8 @@ public class WaterVisitPolicy extends TenantEntity {
     private String formalUrgencyCodesJson;
     /** 来电业务受理默认工单模板（租户统一，弹屏不再逐次选择） */
     private Long intakeTemplateId;
+    /** 简易自动回访纠偏：仅自动办结近 N 天创建的未办结单 */
+    private Integer simpleReconcileDays;
     @Version
     private Integer version;
     @TableLogic

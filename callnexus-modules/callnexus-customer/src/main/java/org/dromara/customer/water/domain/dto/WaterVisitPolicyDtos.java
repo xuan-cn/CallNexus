@@ -45,6 +45,8 @@ public final class WaterVisitPolicyDtos {
         private List<String> sampleConditions = new ArrayList<>();
         /** 来电业务受理默认工单模板 */
         private Long intakeTemplateId;
+        /** 简易纠偏自动办结窗口（天） */
+        private Integer simpleReconcileDays;
     }
 
     @Data
@@ -67,6 +69,8 @@ public final class WaterVisitPolicyDtos {
         private List<String> formalUrgencyCodes;
         /** 来电业务受理默认工单模板 */
         private Long intakeTemplateId;
+        /** 简易纠偏自动办结窗口（天） */
+        private Integer simpleReconcileDays;
     }
 
     @Data

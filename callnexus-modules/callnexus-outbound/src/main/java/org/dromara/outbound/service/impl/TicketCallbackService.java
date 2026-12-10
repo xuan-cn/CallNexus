@@ -307,14 +307,17 @@ public class TicketCallbackService {
     }
 
     /**
-     * 调度纠偏：开关开启时，把简易单统一成「已办结 + 智能体回访 / 待回访」并登记号码；
-     * 入队仍只按办结后等待/有效期扫单，不再用工单状态、回访方式卡回访。
+     * 调度纠偏：开关开启时，修正近期简易单的回访方式；
+     * 已办结且仍在有效期内的才登记号码入队。不把多天前的待处理单强行办结回访。
      */
     @Transactional(rollbackFor = Exception.class)
     public int reconcileSimpleAutoCallbacks(LocalDateTime now) {
         if (!waterVisitPolicyService.simpleDefaultCallback()) {
             return 0;
         }
+        int reconcileDays = waterVisitPolicyService.simpleReconcileDays();
+        java.util.Date createdAfter = java.util.Date.from(
+            now.minusDays(reconcileDays).atZone(ZoneId.systemDefault()).toInstant());
         List<Ticket> tickets = ticketMapper.selectList(new LambdaQueryWrapper<Ticket>()
             .and(w -> w.in(Ticket::getTicketKind, "simple", "feedback")
                 .or()
@@ -333,6 +336,7 @@ public class TicketCallbackService {
                         .or().eq(Ticket::getVisitStatus, "none")))
                 .or().isNull(Ticket::getResolvedAt))
             .in(Ticket::getTicketStatus, TicketStatus.OPEN, TicketStatus.PROCESSING, TicketStatus.RESOLVED, TicketStatus.CLOSED)
+            .ge(Ticket::getCreateTime, createdAfter)
             .orderByDesc(Ticket::getId)
             .last("LIMIT 200"));
         int fixed = 0;
@@ -358,13 +362,19 @@ public class TicketCallbackService {
                     changed = true;
                 }
             } else if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
-                // 其它回访方式不强制改，避免覆盖人工回访
                 continue;
             }
             if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
                 continue;
             }
+            // 未办结：仅配置窗口内创建的单才自动办结
             if (!resolved(ticket.getTicketStatus()) || ticket.getResolvedAt() == null) {
+                if (!isRecentTicketForAutoResolve(ticket, now, reconcileDays)) {
+                    if (changed) {
+                        fixed++;
+                    }
+                    continue;
+                }
                 java.util.Date resolvedAt = ticket.getResolvedAt() != null
                     ? ticket.getResolvedAt()
                     : java.util.Date.from(now.atZone(ZoneId.systemDefault()).toInstant());
@@ -384,13 +394,31 @@ public class TicketCallbackService {
                 continue;
             }
             fixed++;
+            if (!resolved(ticket.getTicketStatus()) || ticket.getResolvedAt() == null) {
+                continue;
+            }
+            Policy policy = policy(ticket.getTemplateId());
+            LocalDateTime cycle = cycle(ticket);
+            if (policy == null || cycle == null
+                || now.isBefore(cycle.plusMinutes(policy.delayMinutes()))
+                || !now.isBefore(cycle.plusMinutes(policy.expiryMinutes()))) {
+                continue;
+            }
             try {
                 prepareScheduledCallback(ticket, true);
             } catch (RuntimeException ignored) {
-                // 无号码时先改状态，号码补齐后由 dueTickets 按等待/有效期入队
+                // 无号码时先改状态，号码补齐后由 dueTickets 入队
             }
         }
         return fixed;
+    }
+
+    private boolean isRecentTicketForAutoResolve(Ticket ticket, LocalDateTime now, int reconcileDays) {
+        if (ticket.getCreateTime() == null) {
+            return false;
+        }
+        LocalDateTime created = LocalDateTime.ofInstant(ticket.getCreateTime().toInstant(), ZoneId.systemDefault());
+        return !created.isBefore(now.minusDays(Math.max(1, reconcileDays)));
     }
 
     /** 策略已开简易自动回访时，把简易单「暂不回访」提升为智能体待回访 */
@@ -622,8 +650,8 @@ public class TicketCallbackService {
     private Long insertMember(Ticket ticket, OutboundTask task, String phone, Policy policy, Contact contact, boolean blocked) {
         OutboundMember member = new OutboundMember();
         member.setTaskId(task.getId());
-        member.setCustomerId(ticket.getCustomerId());
-        // 工单号 + 手机号成对落库，便于名单区分与回写
+        // 工单回访唯一键：任务 + 工单ID（active_callback_ticket_id）；不写 customer_id
+        member.setCustomerId(null);
         member.setCustomerName(ticket.getTicketNo());
         member.setPhoneNumber(phone);
         member.setPhoneLabel("工单 " + ticket.getTicketNo());
@@ -643,11 +671,20 @@ public class TicketCallbackService {
         try {
             members.insert(member);
         } catch (DuplicateKeyException duplicate) {
-            // 同任务/同工单已有名单（含回访失败后再点继续）：复用原行，避免「数据库中已存在」
+            // 同工单已有名单（含回访失败后再入队）：复用原行
             OutboundMember existing = findSamePhoneCallback(ticket.getId(), phone);
             if (existing == null) {
                 existing = members.selectOne(callbacks(ticket.getId())
                     .eq(OutboundMember::getTaskId, task.getId())
+                    .orderByDesc(OutboundMember::getId)
+                    .last("LIMIT 1 FOR UPDATE"));
+            }
+            if (existing == null) {
+                existing = members.selectOne(new LambdaQueryWrapper<OutboundMember>()
+                    .eq(OutboundMember::getTaskId, task.getId())
+                    .eq(OutboundMember::getPhoneNumber, phone)
+                    .eq(OutboundMember::getSourceType, SOURCE)
+                    .eq(OutboundMember::getSourceId, ticket.getId())
                     .orderByDesc(OutboundMember::getId)
                     .last("LIMIT 1 FOR UPDATE"));
             }
