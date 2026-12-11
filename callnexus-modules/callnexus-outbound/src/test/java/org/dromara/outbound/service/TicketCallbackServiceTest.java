@@ -24,6 +24,7 @@ import org.dromara.outbound.mapper.OutboundMemberMapper;
 import org.dromara.outbound.mapper.OutboundTaskMapper;
 import org.dromara.outbound.mapper.OutboundTaskSourceMapper;
 import org.dromara.outbound.mapper.TicketCallbackPolicyMapper;
+import org.dromara.customer.water.service.WaterVisitPolicyService;
 import org.dromara.outbound.service.impl.TicketCallbackService;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -58,9 +59,11 @@ class TicketCallbackServiceTest {
     private final FormTemplateApplicationService templates = mock(FormTemplateApplicationService.class);
     private final DynamicFormSubmissionService formData = mock(DynamicFormSubmissionService.class);
     private final CallSessionMapper calls = mock(CallSessionMapper.class);
+    private final WaterVisitPolicyService waterVisitPolicyService = mock(WaterVisitPolicyService.class);
     private final TicketCallbackService service = new TicketCallbackService(tickets, mock(TicketProcessService.class), ticketMapper,
         mock(CustomerApplicationService.class), templates, tasks,
-        mock(OutboundTaskSourceMapper.class), members, new PhoneNumberNormalizer(), blacklist, policies, formData, calls);
+        mock(OutboundTaskSourceMapper.class), members, new PhoneNumberNormalizer(), blacklist, policies, formData, calls,
+        waterVisitPolicyService);
 
     @BeforeAll
     static void registerCallSessionMapping() {
@@ -110,6 +113,22 @@ class TicketCallbackServiceTest {
         assertThatThrownBy(() -> service.enqueue(1L, new TicketCallbackService.Request(7L, "13900139000", true)))
             .isInstanceOf(ServiceException.class).hasMessageContaining("不在当前工单");
         verify(members, never()).insert(any(OutboundMember.class));
+    }
+
+    @Test
+    void simpleTicketArmOnlyRegistersContactAndWaitsForScheduler() {
+        LocalDateTime resolved = LocalDateTime.of(2026, 11, 12, 14, 0);
+        Ticket ticket = prepareAutomatic(resolved);
+        ticket.setTicketKind("simple");
+        ticket.setVisitMode("AI");
+        ticket.setCallerNumber("13800138000");
+        when(policies.contact(any(), eq(1L))).thenReturn(null);
+
+        service.armAiVisitCallback(1L, false);
+
+        verify(policies).saveContact(any(), eq(1L), any());
+        verify(members, never()).insert(any(OutboundMember.class));
+        verify(ticketMapper).update(any(), any());
     }
 
     @Test

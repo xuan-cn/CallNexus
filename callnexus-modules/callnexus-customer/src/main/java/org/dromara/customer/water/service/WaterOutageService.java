@@ -48,7 +48,7 @@ public class WaterOutageService {
 
     private static final DateTimeFormatter DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final ZoneId ZONE = ZoneId.systemDefault();
-    private static final Set<String> TEMPLATES = Set.of("PLANNED", "TEMPORARY", "ARREARS");
+    private static final Set<String> TEMPLATES = Set.of("PLANNED", "TEMPORARY");
     private static final Set<String> SUB_TEMPLATES = Set.of("REPAIR_VALVE", "BOOSTER_CLEAN");
     private static final Set<String> EDITABLE = Set.of("DRAFT", "ACTIVE");
 
@@ -56,6 +56,7 @@ public class WaterOutageService {
     private final WaterOutageAccountMapper accountMapper;
     private final WaterIntegrationConfigMapper configMapper;
     private final WaterGisAffectedUsersClient gisAffectedUsersClient;
+    private final WaterArrearsOutageService waterArrearsOutageService;
 
     public TableDataInfo<WaterOutageDtos.NoticeView> page(WaterOutageDtos.Query query, PageQuery pageQuery) {
         LambdaQueryWrapper<WaterOutageNotice> qw = Wrappers.lambdaQuery();
@@ -424,19 +425,26 @@ public class WaterOutageService {
         return view;
     }
 
-    /** Hotline lookup: prefer local ACTIVE ledger, else null for caller to fall through. */
+    /** Hotline lookup: arrears ledger first, then planned/temporary notices. */
     public WaterDtos.OutageResult findActiveForAccount(String accountNo) {
         if (!StringUtils.isNotBlank(accountNo)) {
             return null;
         }
         String no = accountNo.trim();
+        WaterDtos.OutageResult arrears = waterArrearsOutageService.findActiveForAccount(no);
+        if (arrears != null && Boolean.TRUE.equals(arrears.getHasOutage())) {
+            return arrears;
+        }
         List<WaterOutageAccount> hits = accountMapper.selectList(Wrappers.<WaterOutageAccount>lambdaQuery()
             .eq(WaterOutageAccount::getAccountNo, no)
             .orderByDesc(WaterOutageAccount::getId)
             .last("LIMIT 20"));
         for (WaterOutageAccount hit : hits) {
             WaterOutageNotice notice = noticeMapper.selectById(hit.getNoticeId());
-            if (notice != null && "ACTIVE".equals(notice.getStatus()) && inEffectWindow(notice)) {
+            if (notice != null
+                && !"ARREARS".equals(notice.getTemplateCode())
+                && "ACTIVE".equals(notice.getStatus())
+                && inEffectWindow(notice)) {
                 return toOutageResult(notice, no);
             }
         }
@@ -772,6 +780,9 @@ public class WaterOutageService {
     }
 
     private static String requireTemplate(String code) {
+        if ("ARREARS".equals(code == null ? null : code.trim())) {
+            throw new ServiceException("欠费停水请使用独立名单台账维护，不再通过停水通知录入");
+        }
         if (!StringUtils.isNotBlank(code) || !TEMPLATES.contains(code.trim())) {
             throw new ServiceException("\u8bf7\u9009\u62e9\u505c\u6c34\u7c7b\u578b");
         }
