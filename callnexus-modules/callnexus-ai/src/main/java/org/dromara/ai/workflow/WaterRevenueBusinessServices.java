@@ -26,15 +26,27 @@ public class WaterRevenueBusinessServices {
     }
 
     @Bean
+    AiWorkflowBusinessService waterRevenueBalance(ObjectProvider<WaterRevenueQueryService> revenue) {
+        return capability("query_revenue_balance", "查询营收余额", revenue, (service, account) -> {
+            var balance = service.queryBalance(account);
+            if (balance == null || !balance.ok()) return result(Status.TEMP_FAILURE);
+            if ("暂无账单数据".equals(balance.message())) return result(Status.NOT_FOUND);
+            BigDecimal amount = decimal(balance.balance());
+            if (amount == null) return result(Status.TEMP_FAILURE);
+            return success("营收系统显示该户当前余额" + amount.toPlainString() + "元。");
+        });
+    }
+
+    @Bean
     AiWorkflowBusinessService waterRevenueBill(ObjectProvider<WaterRevenueQueryService> revenue) {
-        return capability("query_revenue_bill", "查询营收欠费", revenue, (service, account) -> {
+        return capability("query_revenue_bill", "查询欠费停水名单", revenue, (service, account) -> {
             var bill = service.queryBill(account);
             if (bill == null || !bill.ok()) return result(Status.TEMP_FAILURE);
             if ("暂无账单数据".equals(bill.message())) return result(Status.NOT_FOUND);
             BigDecimal amount = decimal(bill.arrearsTotal());
             if (amount == null || amount.signum() < 0) return result(Status.TEMP_FAILURE);
-            if (amount.signum() == 0) return success("营收系统显示该户当前无欠费。");
-            return success("营收系统显示该户当前欠费" + amount.toPlainString() + "元。");
+            if (amount.signum() == 0) return success("该户当前未在欠费停水名单。");
+            return success("欠费停水名单显示该户欠费" + amount.toPlainString() + "元。");
         });
     }
 

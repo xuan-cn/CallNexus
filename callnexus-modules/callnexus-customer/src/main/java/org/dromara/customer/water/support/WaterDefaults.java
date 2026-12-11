@@ -22,7 +22,7 @@ public final class WaterDefaults {
         List<WaterDtos.EndpointConfig> list = new ArrayList<>();
         list.add(endpoint("accountByPhone", "手机号查户号", "/account-by-phone", "平台→客户", null));
         list.add(endpoint("accountProfile", "用户基础信息", "/userInfo", "平台→客户", "P1"));
-        list.add(endpoint("billing", "欠费信息", "/bill", "平台→客户", "P1"));
+        list.add(endpoint("billing", "余额查询", "/bill", "平台→客户", "P1"));
         list.add(endpoint("pay", "缴费记录", "/pay", "平台→客户", "P1"));
         list.add(endpoint("waterBill", "用水信息", "/waterBill", "平台→客户", "P1"));
         list.add(endpoint("outage", "停水信息", "/outage", "平台→客户", null));

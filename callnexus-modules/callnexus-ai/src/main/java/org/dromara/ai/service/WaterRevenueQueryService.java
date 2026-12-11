@@ -1,5 +1,6 @@
 package org.dromara.ai.service;
 
+import org.dromara.ai.service.model.WaterBalanceResult;
 import org.dromara.ai.service.model.WaterBillResult;
 import org.dromara.ai.service.model.WaterPayResult;
 import org.dromara.ai.service.model.WaterUsageResult;
@@ -17,7 +18,10 @@ public interface WaterRevenueQueryService {
     /** 用户基础信息 · GET /userInfo */
     WaterUserInfoResult queryUserInfo(String accountNo);
 
-    /** 欠费信息 · GET /bill */
+    /** 账户余额 · GET /bill（仅 PREPAY_AMT） */
+    WaterBalanceResult queryBalance(String accountNo);
+
+    /** 欠费停水 · 本地导入的欠费停水名单 */
     WaterBillResult queryBill(String accountNo);
 
     /** 缴费记录 · GET /pay */

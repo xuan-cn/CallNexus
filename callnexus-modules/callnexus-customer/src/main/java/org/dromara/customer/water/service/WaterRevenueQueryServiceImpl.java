@@ -2,6 +2,7 @@ package org.dromara.customer.water.service;
 
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.service.WaterRevenueQueryService;
+import org.dromara.ai.service.model.WaterBalanceResult;
 import org.dromara.ai.service.model.WaterBillResult;
 import org.dromara.ai.service.model.WaterPayResult;
 import org.dromara.ai.service.model.WaterPaymentItem;
@@ -19,7 +20,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 营收四接口封装：customer 侧对接结果适配为 AI 查询 DTO。
+ * 营收 / 本地名单查询封装：对接结果适配为 AI 查询 DTO。
+ * {@code queryBalance} 只打营收 /bill；{@code queryBill} 只查本地欠费停水导入名单。
  */
 @Service
 @RequiredArgsConstructor
@@ -59,6 +61,48 @@ public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
     }
 
     @Override
+    public WaterBalanceResult queryBalance(String accountNo) {
+        String no = trim(accountNo);
+        if (!StringUtils.hasText(no)) {
+            return new WaterBalanceResult(false, null, null, null, null, null, null,
+                "请提供户号后再查询余额。", "缺少户号");
+        }
+        try {
+            // 营收 GET /bill：只取用户余额 PREPAY_AMT
+            WaterDtos.BillingResult billing = waterIntegrationService.billing(no, "AI", null);
+            boolean empty = "暂无账单数据".equals(billing.getResponseCode());
+            boolean ok = "成功".equals(billing.getResponseCode()) || empty;
+            String balance = blankTo(billing.getBalance(), "0");
+            String summary;
+            if (empty) {
+                summary = "户号" + blankTo(billing.getAccountNo(), no) + "暂无账单数据。";
+            } else {
+                StringBuilder sb = new StringBuilder();
+                sb.append("户号").append(blankTo(billing.getAccountNo(), no));
+                if (StringUtils.hasText(billing.getAccountName())) {
+                    sb.append("，户名").append(billing.getAccountName().trim());
+                }
+                sb.append("，当前余额").append(formatAmount(balance)).append("元。");
+                summary = sb.toString();
+            }
+            return new WaterBalanceResult(
+                ok,
+                billing.getAccountNo(),
+                billing.getAccountName(),
+                billing.getAddress(),
+                balance,
+                null,
+                billing.getBillingPeriod(),
+                summary,
+                billing.getResponseCode()
+            );
+        } catch (Exception e) {
+            return new WaterBalanceResult(false, no, null, null, null, null, null,
+                "暂时查不到余额信息，请稍后再试或转人工。", e.getMessage());
+        }
+    }
+
+    @Override
     public WaterBillResult queryBill(String accountNo) {
         String no = trim(accountNo);
         if (!StringUtils.hasText(no)) {
@@ -66,7 +110,7 @@ public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
                 "请提供户号后再查询欠费。", "缺少户号", List.of());
         }
         try {
-            // 改查本地欠费停水台账 ACTIVE，不再调营收 /bill
+            // 本地欠费停水导入名单（ACTIVE），不调营收 /bill
             WaterArrearsOutageDtos.View row = waterArrearsOutageService.findActiveView(no);
             if (row == null) {
                 return new WaterBillResult(
