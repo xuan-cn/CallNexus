@@ -1,5 +1,8 @@
 package org.dromara.customer.water.service;
 
+import cn.idev.excel.FastExcel;
+import cn.idev.excel.context.AnalysisContext;
+import cn.idev.excel.event.AnalysisEventListener;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -26,6 +29,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -44,7 +48,7 @@ public class WaterOutageService {
 
     private static final DateTimeFormatter DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final ZoneId ZONE = ZoneId.systemDefault();
-    private static final Set<String> TEMPLATES = Set.of("PLANNED", "TEMPORARY", "ARREARS");
+    private static final Set<String> TEMPLATES = Set.of("PLANNED", "TEMPORARY");
     private static final Set<String> SUB_TEMPLATES = Set.of("REPAIR_VALVE", "BOOSTER_CLEAN");
     private static final Set<String> EDITABLE = Set.of("DRAFT", "ACTIVE");
 
@@ -52,12 +56,16 @@ public class WaterOutageService {
     private final WaterOutageAccountMapper accountMapper;
     private final WaterIntegrationConfigMapper configMapper;
     private final WaterGisAffectedUsersClient gisAffectedUsersClient;
+    private final WaterArrearsOutageService waterArrearsOutageService;
 
     public TableDataInfo<WaterOutageDtos.NoticeView> page(WaterOutageDtos.Query query, PageQuery pageQuery) {
         LambdaQueryWrapper<WaterOutageNotice> qw = Wrappers.lambdaQuery();
         if (query != null) {
             if (StringUtils.isNotBlank(query.getTemplateCode())) {
                 qw.eq(WaterOutageNotice::getTemplateCode, query.getTemplateCode().trim());
+            } else {
+                // 欠费已迁独立台账；「全部」只展示计划/临时通知
+                qw.in(WaterOutageNotice::getTemplateCode, List.of("PLANNED", "TEMPORARY"));
             }
             if (StringUtils.isNotBlank(query.getStatus())) {
                 qw.eq(WaterOutageNotice::getStatus, query.getStatus().trim());
@@ -251,45 +259,131 @@ public class WaterOutageService {
     }
 
     public void downloadImportTemplate(HttpServletResponse response) {
-        ExcelUtil.exportExcel(List.of(), "\u505c\u6c34\u6237\u53f7\u5bfc\u5165\u6a21\u677f", WaterOutageDtos.ImportRow.class, response);
+        WaterOutageDtos.TemplateRow sample = new WaterOutageDtos.TemplateRow();
+        sample.setAccountNo("1011901");
+        sample.setAccountName("\u5f20\u4e09");
+        sample.setMeterNo("1403020001");
+        sample.setArrearsMonths("3");
+        sample.setArrearsPeriod("202606-202608");
+        sample.setArrearsAmount("152.08");
+        sample.setAddress("10\u680b1\u5355\u51431034\u5ba4");
+        sample.setPhone("13800000000");
+        sample.setRemark("");
+        // 用 TemplateRow 单列表头导出；ImportRow 多别名仅用于解析，否则 EasyExcel 会写出多层表头
+        ExcelUtil.exportExcel(List.of(sample), "\u505c\u6c34\u6237\u53f7\u5bfc\u5165\u6a21\u677f", WaterOutageDtos.TemplateRow.class, response);
     }
 
     public WaterOutageDtos.ImportResult parseImport(MultipartFile file) {
         if (file == null || file.isEmpty()) {
             throw new ServiceException("\u8bf7\u4e0a\u4f20 Excel \u6587\u4ef6");
         }
-        List<WaterOutageDtos.ImportRow> rows;
+        // 按表头名映射（勿用 @ExcelProperty 多别名：会被当成多层表头，示例行读成 0 条）
+        List<Map<String, String>> rows;
         try {
-            rows = ExcelUtil.importExcel(file.getInputStream(), WaterOutageDtos.ImportRow.class);
+            rows = readImportRowsByHeader(file);
         } catch (Exception e) {
             throw new ServiceException("\u89e3\u6790 Excel \u5931\u8d25: " + e.getMessage());
         }
         WaterOutageDtos.ImportResult result = new WaterOutageDtos.ImportResult();
-        result.setTotalCount(rows == null ? 0 : rows.size());
+        result.setTotalCount(rows.size());
         Set<String> seen = new HashSet<>();
         List<WaterOutageDtos.AccountItem> accounts = new ArrayList<>();
-        if (rows != null) {
-            for (WaterOutageDtos.ImportRow row : rows) {
-                if (row == null || !StringUtils.isNotBlank(row.getAccountNo())) {
-                    result.setSkippedCount(result.getSkippedCount() + 1);
-                    continue;
-                }
-                String no = row.getAccountNo().trim();
-                if (!seen.add(no)) {
-                    result.setSkippedCount(result.getSkippedCount() + 1);
-                    continue;
-                }
-                WaterOutageDtos.AccountItem item = new WaterOutageDtos.AccountItem();
-                item.setAccountNo(no);
-                item.setAccountName(trimToNull(row.getAccountName()));
-                item.setAddress(trimToNull(row.getAddress()));
-                item.setRemark(trimToNull(row.getRemark()));
-                accounts.add(item);
+        for (Map<String, String> row : rows) {
+            String no = normalizeExcelText(cellByAliases(row, "\u6237\u53f7", "\u7528\u6237\u7f16\u53f7"));
+            String name = trimToNull(cellByAliases(row, "\u7528\u6237\u59d3\u540d", "\u7528\u6237\u540d\u79f0", "\u6237\u540d"));
+            String meterNo = normalizeExcelText(cellByAliases(row, "\u6c34\u8868\u7f16\u53f7"));
+            String address = trimToNull(cellByAliases(row, "\u7528\u6237\u5730\u5740"));
+            String phone = normalizeExcelText(cellByAliases(row, "\u8054\u7cfb\u7535\u8bdd"));
+            Integer arrearsMonths = parseInteger(cellByAliases(row, "\u6b20\u8d39\u6708\u4efd", "\u6b20\u8d39\u6708\u6570"));
+            String arrearsPeriod = trimToNull(cellByAliases(row, "\u6b20\u8d39\u5468\u671f"));
+            BigDecimal arrearsAmount = parseDecimal(cellByAliases(row, "\u6b20\u8d39\u91d1\u989d", "\u6b20\u8d39\u5408\u8ba1"));
+            String remark = trimToNull(cellByAliases(row, "\u5907\u6ce8"));
+            if (no == null || name == null || meterNo == null || address == null || phone == null
+                || arrearsMonths == null || arrearsPeriod == null || arrearsAmount == null
+                || !seen.add(no)) {
+                result.setSkippedCount(result.getSkippedCount() + 1);
+                continue;
             }
+            WaterOutageDtos.AccountItem item = new WaterOutageDtos.AccountItem();
+            item.setAccountNo(no);
+            item.setAccountName(name);
+            item.setMeterNo(meterNo);
+            item.setAddress(address);
+            item.setPhone(phone);
+            item.setArrearsMonths(arrearsMonths);
+            item.setArrearsPeriod(arrearsPeriod);
+            item.setArrearsAmount(arrearsAmount);
+            item.setRemark(remark);
+            accounts.add(item);
         }
         result.setValidCount(accounts.size());
         result.setAccounts(accounts);
         return result;
+    }
+
+    private static List<Map<String, String>> readImportRowsByHeader(MultipartFile file) throws Exception {
+        List<Map<String, String>> rows = new ArrayList<>();
+        FastExcel.read(file.getInputStream(), new AnalysisEventListener<Map<Integer, String>>() {
+            private Map<Integer, String> headMap = Map.of();
+
+            @Override
+            public void invokeHeadMap(Map<Integer, String> headMap, AnalysisContext context) {
+                this.headMap = headMap == null ? Map.of() : headMap;
+            }
+
+            @Override
+            public void invoke(Map<Integer, String> data, AnalysisContext context) {
+                if (data == null || data.isEmpty()) {
+                    return;
+                }
+                Map<String, String> row = new LinkedHashMap<>();
+                for (Map.Entry<Integer, String> entry : data.entrySet()) {
+                    String header = normalizeHeader(headMap.get(entry.getKey()));
+                    if (header == null) {
+                        continue;
+                    }
+                    row.put(header, entry.getValue() == null ? null : String.valueOf(entry.getValue()).trim());
+                }
+                if (!row.isEmpty()) {
+                    rows.add(row);
+                }
+            }
+
+            @Override
+            public void doAfterAllAnalysed(AnalysisContext context) {
+                // no-op
+            }
+        }).sheet().doRead();
+        return rows;
+    }
+
+    /** 去掉表头末尾 * / 空白，便于模板「户号*」与营收「户号」互通。 */
+    private static String normalizeHeader(String header) {
+        String text = trimToNull(header);
+        if (text == null) {
+            return null;
+        }
+        while (text.endsWith("*")) {
+            text = text.substring(0, text.length() - 1).trim();
+        }
+        return text.isEmpty() ? null : text;
+    }
+
+    private static String cellByAliases(Map<String, String> row, String... aliases) {
+        if (row == null || aliases == null) {
+            return null;
+        }
+        for (String alias : aliases) {
+            String key = normalizeHeader(alias);
+            if (key == null) {
+                continue;
+            }
+            String value = row.get(key);
+            if (StringUtils.isNotBlank(value)) {
+                return value.trim();
+            }
+        }
+        return null;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -334,19 +428,26 @@ public class WaterOutageService {
         return view;
     }
 
-    /** Hotline lookup: prefer local ACTIVE ledger, else null for caller to fall through. */
+    /** Hotline lookup: arrears ledger first, then planned/temporary notices. */
     public WaterDtos.OutageResult findActiveForAccount(String accountNo) {
         if (!StringUtils.isNotBlank(accountNo)) {
             return null;
         }
         String no = accountNo.trim();
+        WaterDtos.OutageResult arrears = waterArrearsOutageService.findActiveForAccount(no);
+        if (arrears != null && Boolean.TRUE.equals(arrears.getHasOutage())) {
+            return arrears;
+        }
         List<WaterOutageAccount> hits = accountMapper.selectList(Wrappers.<WaterOutageAccount>lambdaQuery()
             .eq(WaterOutageAccount::getAccountNo, no)
             .orderByDesc(WaterOutageAccount::getId)
             .last("LIMIT 20"));
         for (WaterOutageAccount hit : hits) {
             WaterOutageNotice notice = noticeMapper.selectById(hit.getNoticeId());
-            if (notice != null && "ACTIVE".equals(notice.getStatus()) && inEffectWindow(notice)) {
+            if (notice != null
+                && !"ARREARS".equals(notice.getTemplateCode())
+                && "ACTIVE".equals(notice.getStatus())
+                && inEffectWindow(notice)) {
                 return toOutageResult(notice, no);
             }
         }
@@ -448,6 +549,15 @@ public class WaterOutageService {
             throw new ServiceException("\u4e34\u65f6\u505c\u6c34\u9700\u8981\u5b50\u6a21\u677f");
         }
         if ("ARREARS".equals(entity.getTemplateCode())) {
+            if (!StringUtils.isNotBlank(entity.getTitle())) {
+                throw new ServiceException("\u8bf7\u586b\u5199\u6807\u9898");
+            }
+            if (!StringUtils.isNotBlank(entity.getReason())) {
+                throw new ServiceException("\u8bf7\u586b\u5199\u6279\u6b21\u5907\u6ce8");
+            }
+            if (entity.getStartTime() == null) {
+                throw new ServiceException("\u8bf7\u9009\u62e9\u505c\u6c34\u5f00\u59cb\u65f6\u95f4");
+            }
             Long cnt = accountMapper.selectCount(Wrappers.<WaterOutageAccount>lambdaQuery()
                 .eq(WaterOutageAccount::getNoticeId, entity.getId()));
             if (cnt == null || cnt == 0) {
@@ -474,7 +584,12 @@ public class WaterOutageService {
             row.setNoticeId(noticeId);
             row.setAccountNo(no);
             row.setAccountName(trimToNull(item.getAccountName()));
+            row.setMeterNo(trimToNull(item.getMeterNo()));
             row.setAddress(trimToNull(item.getAddress()));
+            row.setPhone(trimToNull(item.getPhone()));
+            row.setArrearsMonths(item.getArrearsMonths());
+            row.setArrearsPeriod(trimToNull(item.getArrearsPeriod()));
+            row.setArrearsAmount(item.getArrearsAmount());
             row.setRemark(trimToNull(item.getRemark()));
             accountMapper.insert(row);
         }
@@ -540,7 +655,12 @@ public class WaterOutageService {
                 WaterOutageDtos.AccountItem item = new WaterOutageDtos.AccountItem();
                 item.setAccountNo(r.getAccountNo());
                 item.setAccountName(r.getAccountName());
+                item.setMeterNo(r.getMeterNo());
                 item.setAddress(r.getAddress());
+                item.setPhone(r.getPhone());
+                item.setArrearsMonths(r.getArrearsMonths());
+                item.setArrearsPeriod(r.getArrearsPeriod());
+                item.setArrearsAmount(r.getArrearsAmount());
                 item.setRemark(r.getRemark());
                 return item;
             }).toList());
@@ -663,6 +783,9 @@ public class WaterOutageService {
     }
 
     private static String requireTemplate(String code) {
+        if ("ARREARS".equals(code == null ? null : code.trim())) {
+            throw new ServiceException("欠费停水请使用独立名单台账维护，不再通过停水通知录入");
+        }
         if (!StringUtils.isNotBlank(code) || !TEMPLATES.contains(code.trim())) {
             throw new ServiceException("\u8bf7\u9009\u62e9\u505c\u6c34\u7c7b\u578b");
         }
@@ -723,6 +846,52 @@ public class WaterOutageService {
             return null;
         }
         return value.trim();
+    }
+
+    /** 户号/水表/电话：去掉 Excel 数值尾 .0，科学计数法还原为整数字符串。 */
+    private static String normalizeExcelText(String value) {
+        String text = trimToNull(value);
+        if (text == null) {
+            return null;
+        }
+        if (text.matches("^-?\\d+\\.0+$")) {
+            return text.substring(0, text.indexOf('.'));
+        }
+        if (text.matches("^-?\\d+(\\.\\d+)?[Ee][+-]?\\d+$")) {
+            try {
+                return new BigDecimal(text).toPlainString().replaceAll("\\.0+$", "");
+            } catch (Exception ignored) {
+                return text;
+            }
+        }
+        return text;
+    }
+
+    private static Integer parseInteger(String value) {
+        String text = trimToNull(value);
+        if (text == null) {
+            return null;
+        }
+        try {
+            if (text.contains(".")) {
+                return (int) Double.parseDouble(text);
+            }
+            return Integer.parseInt(text);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static BigDecimal parseDecimal(String value) {
+        String text = trimToNull(value);
+        if (text == null) {
+            return null;
+        }
+        try {
+            return new BigDecimal(text.replace(",", "").replace("\uffe5", "").replace("\u5143", "").trim());
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static List<String> readStringList(String json) {

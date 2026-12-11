@@ -180,9 +180,14 @@ public class GuidedVoiceDraftService {
                 policy.setTicketTemplateId(configuredTemplate);
             }
             if (!draft.getTicketTemplateId().equals(policy.getTicketTemplateId())) return null;
-            if (consultation) return autoCreation.attemptConsultation(policy, draft.getId());
-            return hangup ? autoCreation.attemptGuidedOnHangup(policy, draft.getId(), agent.getGuidedTicketCreationMode())
-                : autoCreation.attemptGuided(policy, draft.getId(), agent.getGuidedTicketCreationMode());
+            String mode = agent.getGuidedTicketCreationMode();
+            // 普通咨询留单也受「对话办事建单方式」约束：全部人工审核时只保留草稿，不直接建简易工单
+            if (consultation) {
+                if (!"AUTO_SIMPLE".equals(mode) && !"AUTO_FORMAL_SIMPLE".equals(mode)) return null;
+                return autoCreation.attemptConsultation(policy, draft.getId());
+            }
+            return hangup ? autoCreation.attemptGuidedOnHangup(policy, draft.getId(), mode)
+                : autoCreation.attemptGuided(policy, draft.getId(), mode);
         } catch (RuntimeException exception) {
             log.warn("对话办事自动建单失败，保留待审草稿，draftId={}，errorType={}", draft.getId(), exception.getClass().getSimpleName());
             return null;

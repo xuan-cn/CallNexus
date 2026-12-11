@@ -8,6 +8,7 @@ import org.dromara.ai.service.model.WaterPaymentItem;
 import org.dromara.ai.service.model.WaterUsageItem;
 import org.dromara.ai.service.model.WaterUsageResult;
 import org.dromara.ai.service.model.WaterUserInfoResult;
+import org.dromara.customer.water.domain.dto.WaterArrearsOutageDtos;
 import org.dromara.customer.water.domain.dto.WaterDtos;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -24,6 +25,7 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
     private final WaterIntegrationService waterIntegrationService;
+    private final WaterArrearsOutageService waterArrearsOutageService;
 
     @Override
     public WaterUserInfoResult queryUserInfo(String accountNo) {
@@ -64,42 +66,59 @@ public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
                 "请提供户号后再查询欠费。", "缺少户号", List.of());
         }
         try {
-            WaterDtos.BillingResult bill = waterIntegrationService.billing(no, "CALLCENTER", null);
-            List<Map<String, Object>> rows = new ArrayList<>();
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("accountNo", bill.getAccountNo());
-            row.put("accountName", bill.getAccountName());
-            row.put("balance", bill.getBalance());
-            row.put("arrearsTotal", bill.getArrearsTotal());
-            row.put("arrearsPeriods", bill.getArrearsPeriods());
-            row.put("billingPeriod", bill.getBillingPeriod());
-            rows.add(row);
-
-            double arrears = parseAmount(bill.getArrearsTotal());
-            String summary;
-            if (arrears > 0) {
-                summary = "户号" + blankTo(bill.getAccountNo(), no) + "当前欠费"
-                    + formatAmount(bill.getArrearsTotal()) + "元"
-                    + (bill.getArrearsPeriods() != null && bill.getArrearsPeriods() > 0
-                    ? "，共" + bill.getArrearsPeriods() + "期" : "")
-                    + (StringUtils.hasText(bill.getBalance()) ? "，账户余额" + formatAmount(bill.getBalance()) + "元" : "")
-                    + "。";
-            } else {
-                summary = "户号" + blankTo(bill.getAccountNo(), no) + "当前无欠费"
-                    + (StringUtils.hasText(bill.getBalance()) ? "，账户余额" + formatAmount(bill.getBalance()) + "元" : "")
-                    + "。";
+            // 改查本地欠费停水台账 ACTIVE，不再调营收 /bill
+            WaterArrearsOutageDtos.View row = waterArrearsOutageService.findActiveView(no);
+            if (row == null) {
+                return new WaterBillResult(
+                    true,
+                    no,
+                    null,
+                    null,
+                    "0",
+                    0,
+                    null,
+                    "户号" + no + "当前未在欠费停水名单。",
+                    "暂无账单数据",
+                    List.of()
+                );
             }
-            boolean ok = "成功".equals(bill.getResponseCode()) || "暂无账单数据".equals(bill.getResponseCode());
+            String amount = row.getArrearsAmount() == null ? "0" : row.getArrearsAmount().toPlainString();
+            List<Map<String, Object>> rows = new ArrayList<>();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("accountNo", row.getAccountNo());
+            item.put("accountName", row.getAccountName());
+            item.put("meterNo", row.getMeterNo());
+            item.put("arrearsTotal", amount);
+            item.put("arrearsMonths", row.getArrearsMonths());
+            item.put("arrearsPeriod", row.getArrearsPeriod());
+            item.put("address", row.getAddress());
+            item.put("phone", row.getPhone());
+            item.put("status", row.getStatus());
+            rows.add(item);
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("户号").append(blankTo(row.getAccountNo(), no)).append("当前因欠费停水");
+            if (StringUtils.hasText(row.getAccountName())) {
+                sb.append("，户名").append(row.getAccountName().trim());
+            }
+            sb.append("，欠费合计").append(formatAmount(amount)).append("元");
+            if (row.getArrearsMonths() != null && row.getArrearsMonths() > 0) {
+                sb.append("，欠费").append(row.getArrearsMonths()).append("个月");
+            }
+            if (StringUtils.hasText(row.getArrearsPeriod())) {
+                sb.append("，周期").append(row.getArrearsPeriod().trim());
+            }
+            sb.append("。");
             return new WaterBillResult(
-                ok,
-                bill.getAccountNo(),
-                bill.getAccountName(),
-                bill.getBalance(),
-                bill.getArrearsTotal(),
-                bill.getArrearsPeriods(),
-                bill.getBillingPeriod(),
-                summary,
-                bill.getResponseCode(),
+                true,
+                row.getAccountNo(),
+                row.getAccountName(),
+                null,
+                amount,
+                row.getArrearsMonths(),
+                row.getArrearsPeriod(),
+                sb.toString(),
+                "成功",
                 rows
             );
         } catch (Exception e) {
@@ -220,14 +239,4 @@ public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
         }
     }
 
-    private static double parseAmount(String value) {
-        if (!StringUtils.hasText(value)) {
-            return 0;
-        }
-        try {
-            return Double.parseDouble(value.trim().replaceAll("\\s+", ""));
-        } catch (Exception e) {
-            return 0;
-        }
-    }
 }

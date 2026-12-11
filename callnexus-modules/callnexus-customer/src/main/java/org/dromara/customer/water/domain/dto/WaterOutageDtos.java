@@ -48,7 +48,12 @@ public final class WaterOutageDtos {
         @NotBlank
         private String accountNo;
         private String accountName;
+        private String meterNo;
         private String address;
+        private String phone;
+        private Integer arrearsMonths;
+        private String arrearsPeriod;
+        private BigDecimal arrearsAmount;
         private String remark;
     }
 
@@ -84,14 +89,27 @@ public final class WaterOutageDtos {
         private String updateTime;
     }
 
+    /**
+     * 下载模板用：单行表头（* 为必填；备注可选）。
+     */
     @Data
-    public static class ImportRow {
-        @ExcelProperty("\u6237\u53f7")
+    public static class TemplateRow {
+        @ExcelProperty("\u6237\u53f7*")
         private String accountNo;
-        @ExcelProperty("\u6237\u540d")
+        @ExcelProperty("\u7528\u6237\u59d3\u540d*")
         private String accountName;
-        @ExcelProperty("\u5730\u5740")
+        @ExcelProperty("\u6c34\u8868\u7f16\u53f7*")
+        private String meterNo;
+        @ExcelProperty("\u6b20\u8d39\u6708\u4efd*")
+        private String arrearsMonths;
+        @ExcelProperty("\u6b20\u8d39\u5468\u671f*")
+        private String arrearsPeriod;
+        @ExcelProperty("\u6b20\u8d39\u91d1\u989d*")
+        private String arrearsAmount;
+        @ExcelProperty("\u7528\u6237\u5730\u5740*")
         private String address;
+        @ExcelProperty("\u8054\u7cfb\u7535\u8bdd*")
+        private String phone;
         @ExcelProperty("\u5907\u6ce8")
         private String remark;
     }

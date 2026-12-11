@@ -24,6 +24,8 @@ import org.dromara.call.mapper.VoiceMailMessageMapper;
 import org.dromara.common.core.utils.file.FileUtils;
 import org.dromara.common.excel.utils.ExcelUtil;
 import org.dromara.common.tenant.helper.TenantHelper;
+import org.dromara.customer.form.domain.FormFieldOption;
+import org.dromara.customer.form.mapper.FormFieldOptionMapper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
@@ -53,8 +55,28 @@ public class WaterHotlineStatsService {
     private static final Map<String, String> REPORT_TITLES;
     /** 切换报表菜单时复用近期工单查询，避免每张表都重新扫全年 */
     private static final long TICKET_CACHE_TTL_MS = 45_000L;
+    private static final long OPTION_LABEL_CACHE_TTL_MS = 60_000L;
     private static final ConcurrentHashMap<String, CacheEntry<List<Ticket>>> TICKET_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, CacheEntry<List<WaterTicketDispatch>>> DISPATCH_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, CacheEntry<Map<String, String>>> OPTION_LABEL_CACHE = new ConcurrentHashMap<>();
+
+    /** 表单选项编码 → 中文（字典未命中时兜底，避免总结/热点露出 camelCase） */
+    private static final Map<String, String> BIZ_CODE_LABELS = Map.ofEntries(
+        Map.entry("pipelineFault", "管道故障"),
+        Map.entry("noWaterOrLowPressure", "无水、水压小"),
+        Map.entry("waterShutoffAssistance", "协助停水"),
+        Map.entry("waterFeeQuery", "水费咨询"),
+        Map.entry("outageQuery", "停水咨询"),
+        Map.entry("consult", "业务咨询"),
+        Map.entry("feedback", "信息反馈"),
+        Map.entry("repair", "业务报修"),
+        Map.entry("complaint", "业务投诉"),
+        Map.entry("eastDistrict", "城东区"),
+        Map.entry("westDistrict", "城西区"),
+        Map.entry("northDistrict", "城北区"),
+        Map.entry("southDistrict", "城南新区"),
+        Map.entry("other", "其他")
+    );
 
     static {
         Map<String, String> titles = new LinkedHashMap<>();
@@ -77,6 +99,7 @@ public class WaterHotlineStatsService {
     private final VoiceMailMessageMapper voiceMailMessageMapper;
     private final WaterQueryLogMapper queryLogMapper;
     private final AiRealtimeCallSessionMapper aiRealtimeCallSessionMapper;
+    private final FormFieldOptionMapper formFieldOptionMapper;
     private final WaterDistrictCatalog districtCatalog;
 
     public Map<String, Object> dashboard(LocalDate day) {
@@ -476,9 +499,6 @@ public class WaterHotlineStatsService {
                 long curToAgent = countToAgent(tickets, begin, end, cur.aiRecv());
                 long momToAgent = countToAgent(momTickets, span.momBegin(), span.momEnd(), mom.aiRecv());
                 long yoyToAgent = countToAgent(yoyTickets, span.yoyBegin(), span.yoyEnd(), yoy.aiRecv());
-                long curBase = Math.max(cur.aiRecv(), 1);
-                long momBase = Math.max(mom.aiRecv(), 1);
-                long yoyBase = Math.max(yoy.aiRecv(), 1);
                 yield List.of(
                     metric("inbound", "呼入量", cur.traffic().inbound(), "通", yoy.traffic().inbound(), mom.traffic().inbound()),
                     metric("connectRate", "接通率", rate(cur.traffic().valid(), cur.traffic().inbound()), "%",
@@ -486,8 +506,8 @@ public class WaterHotlineStatsService {
                     metric("abandonRate", "放弃率", rate(cur.traffic().invalid(), cur.traffic().inbound()), "%",
                         rate(yoy.traffic().invalid(), yoy.traffic().inbound()), rate(mom.traffic().invalid(), mom.traffic().inbound())),
                     metric("avgTalkSec", "平均通话时长", curAvgTalk, "秒", yoyAvgTalk, momAvgTalk),
-                    metric("toAgentRate", "转人工率", rate(curToAgent, curBase), "%",
-                        rate(yoyToAgent, yoyBase), rate(momToAgent, momBase)),
+                    metric("toAgentRate", "转人工率", rate(curToAgent, cur.aiRecv()), "%",
+                        rate(yoyToAgent, yoy.aiRecv()), rate(momToAgent, mom.aiRecv())),
                     metric("aiRecv", "AI接待量", cur.aiRecv(), "通", yoy.aiRecv(), mom.aiRecv())
                 );
             }
@@ -530,11 +550,11 @@ public class WaterHotlineStatsService {
                 yield List.of(
                     metric("aiRecv", "智能客服接待量", cur.aiRecv(), "通", yoy.aiRecv(), mom.aiRecv()),
                     metric("aiFinish", "智能客服直接办结", cur.simpleFinish(), "通", yoy.simpleFinish(), mom.simpleFinish()),
-                    metric("selfServeRate", "自助解决率", rate(cur.simpleFinish(), Math.max(cur.aiRecv(), 1)), "%",
-                        rate(yoy.simpleFinish(), Math.max(yoy.aiRecv(), 1)),
-                        rate(mom.simpleFinish(), Math.max(mom.aiRecv(), 1))),
-                    metric("toAgentRate", "转人工率", rate(curToAgent, Math.max(cur.aiRecv(), 1)), "%",
-                        rate(yoyToAgent, Math.max(yoy.aiRecv(), 1)), rate(momToAgent, Math.max(mom.aiRecv(), 1)))
+                    metric("selfServeRate", "自助解决率", rate(cur.simpleFinish(), cur.aiRecv()), "%",
+                        rate(yoy.simpleFinish(), yoy.aiRecv()),
+                        rate(mom.simpleFinish(), mom.aiRecv())),
+                    metric("toAgentRate", "转人工率", rate(curToAgent, cur.aiRecv()), "%",
+                        rate(yoyToAgent, yoy.aiRecv()), rate(momToAgent, mom.aiRecv()))
                 );
             }
             case "flow" -> {
@@ -1692,13 +1712,49 @@ public class WaterHotlineStatsService {
     }
 
     private List<Map<String, Object>> intentRank(List<Ticket> tickets) {
+        Map<String, String> labels = bizOptionLabels();
         return tickets.stream()
-            .collect(Collectors.groupingBy(t -> defaultText(t.getBizTopic(), "未分类"), Collectors.counting()))
+            .collect(Collectors.groupingBy(t -> resolveBizLabel(t.getBizTopic(), labels), Collectors.counting()))
             .entrySet().stream()
             .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
             .limit(8)
             .map(e -> Map.<String, Object>of("name", e.getKey(), "count", e.getValue()))
             .toList();
+    }
+
+    /** 表单选项 value→label；优先库内选项，其次内置供水编码映射 */
+    private Map<String, String> bizOptionLabels() {
+        String tenant = TenantHelper.getTenantId();
+        String key = tenant == null ? "000000" : tenant;
+        CacheEntry<Map<String, String>> hit = OPTION_LABEL_CACHE.get(key);
+        if (hit != null && !hit.expired()) {
+            return hit.value();
+        }
+        Map<String, String> map = new LinkedHashMap<>(BIZ_CODE_LABELS);
+        try {
+            List<FormFieldOption> options = formFieldOptionMapper.selectList(new LambdaQueryWrapper<FormFieldOption>()
+                .select(FormFieldOption::getOptionValue, FormFieldOption::getOptionLabel));
+            if (options != null) {
+                for (FormFieldOption opt : options) {
+                    if (opt == null || !StringUtils.hasText(opt.getOptionValue()) || !StringUtils.hasText(opt.getOptionLabel())) {
+                        continue;
+                    }
+                    map.put(opt.getOptionValue().trim(), opt.getOptionLabel().trim());
+                }
+            }
+        } catch (Exception ignored) {
+            // 选项表不可用时仍用内置映射
+        }
+        OPTION_LABEL_CACHE.put(key, new CacheEntry<>(map, System.currentTimeMillis() + OPTION_LABEL_CACHE_TTL_MS));
+        return map;
+    }
+
+    private String resolveBizLabel(String codeOrLabel, Map<String, String> labels) {
+        String raw = defaultText(codeOrLabel, "未分类");
+        if (labels != null && labels.containsKey(raw)) {
+            return labels.get(raw);
+        }
+        return BIZ_CODE_LABELS.getOrDefault(raw, raw);
     }
 
     private List<Map<String, Object>> districtRows(List<Ticket> tickets) {
@@ -2223,7 +2279,7 @@ public class WaterHotlineStatsService {
         long simpleFinish = countSimple(tickets);
         LocalDateTime beginAt = begin == null ? LocalDate.now().atStartOfDay() : begin.atStartOfDay();
         LocalDateTime endAt = end == null ? LocalDate.now().atTime(LocalTime.MAX) : end.atTime(LocalTime.MAX);
-        double toAgentRate = rate(countToAgent(tickets, beginAt, endAt, aiRecv), Math.max(aiRecv, 1));
+        double toAgentRate = rate(countToAgent(tickets, beginAt, endAt, aiRecv), aiRecv);
         String hot = intentRank(tickets).stream()
             .limit(3)
             .map(m -> m.get("name") + "(" + m.get("count") + ")")
@@ -2245,6 +2301,7 @@ public class WaterHotlineStatsService {
         return "占比 " + formatRate(rate(part, Math.max(total, 1))) + "%";
     }
 
+    /** 分母为 0 时返回 0，避免 AI接待=0 却出现转人工率 600% */
     private double rate(long part, long total) {
         if (total <= 0) return 0;
         return round2(part * 100.0 / total);
