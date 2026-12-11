@@ -63,6 +63,9 @@ public class WaterOutageService {
         if (query != null) {
             if (StringUtils.isNotBlank(query.getTemplateCode())) {
                 qw.eq(WaterOutageNotice::getTemplateCode, query.getTemplateCode().trim());
+            } else {
+                // 欠费已迁独立台账；「全部」只展示计划/临时通知
+                qw.in(WaterOutageNotice::getTemplateCode, List.of("PLANNED", "TEMPORARY"));
             }
             if (StringUtils.isNotBlank(query.getStatus())) {
                 qw.eq(WaterOutageNotice::getStatus, query.getStatus().trim());
