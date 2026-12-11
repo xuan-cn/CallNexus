@@ -325,7 +325,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     @Override
     public GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text,
                                                 GuidedIntake intake, String handoffGuidance, boolean allowSemanticConfirmation,
-                                                List<GuidedTurnDecision.Capability> capabilities, HistoryTurn previousTurn) {
+                                                List<GuidedTurnDecision.Capability> capabilities, HistoryTurn previousTurn,
+                                                String pendingCapabilityId) {
         long started = System.nanoTime();
         AiAgent agent = requireEnabledAgent(agentId);
         var request = new AiChatRequest();
@@ -337,7 +338,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         var path = GuidedTurnRouting.select(text, collecting);
         long retrievalStarted = System.nanoTime();
         boolean skipRetrieval = path == GuidedTurnRouting.Path.MODEL_NO_KNOWLEDGE
-            || path == GuidedTurnRouting.Path.LIVE_QUERY;
+            || path == GuidedTurnRouting.Path.LIVE_QUERY || pendingCapabilityId != null;
         Retrieval retrieval = skipRetrieval
             ? new Retrieval("NONE", null, List.of(), false, null, null, null, null, path.name())
             : retrieve(agent, text);
@@ -364,6 +365,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 仅当用户本轮明确提出清单中的操作，或明确选择上一轮询问的办理项目时，返回 START_CAPABILITY，
                 并填写 capabilityId、capabilityRequestQuote、capabilityFields。请求依据必须是用户本轮原话中表达操作或选择的连续片段，
                 不是地址、号码等参数本身。参数只使用该能力声明的键、用户本轮原话中的值，不猜测。
+                用户原话可能指某个已配置能力但需要确认时，返回 ASK_CAPABILITY_CONFIRMATION、唯一候选的 capabilityId、
+                reply（只问用户是否要办理这项能力）、capabilityFields（只提取原话中的明确参数），不要用 CHAT 问这种确认问题。
                 同时提出多个事项且无先后顺序时，用 CHAT 问先办哪一个，不启动任何能力。转人工优先。
                 """ + "\n可用能力（配置数据）：" + JsonUtils.toJsonString(capabilities);
         }
@@ -373,7 +376,17 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         if (path == GuidedTurnRouting.Path.LIVE_QUERY) {
             instruction += "\n本轮尚无已核实的实时查询结果。若不启动匹配能力，不得自行提供实时结果。仍需判断投诉、转人工及严重风险。";
         }
-        if (intake == null) instruction += "\n没有登记能力时只能用 CHAT 或 TRANSFER。";
+        if (intake == null) instruction += "\n没有工单登记能力，禁止输出 COLLECT、CONFIRM_FIELDS、ACCEPT_CONFIRMATION、CANCEL；不影响已配置的业务能力。";
+        if (pendingCapabilityId != null) {
+            instruction += "\n上一问正在确认的能力ID：" + pendingCapabilityId + """
+
+                判断这句是否在回答上一问。明确且无条件同意该项时返回 ACCEPT_CAPABILITY，confirmationQuote 原样复制用户整句。
+                明确拒绝该项且没有新诉求时返回 REJECT_CAPABILITY。听不清或不能确认且没有新诉求时返回 REASK_CAPABILITY。
+                明确提出另一事项时按新诉求选择动作，不得接受旧能力。疑问、否定或要求人工不能视为同意。
+                """;
+        } else {
+            instruction += "\n当前没有待确认能力，不得返回 ACCEPT_CAPABILITY、REJECT_CAPABILITY 或 REASK_CAPABILITY。";
+        }
         if (retrieval.directAnswer() != null) instruction += "\n已有参考答复：" + retrieval.directAnswer();
         instruction += "\n办事与采集口径：" + StringUtils.defaultIfBlank(agent.getGuidedBusinessPrompt(), GUIDED_DEFAULT_BUSINESS_PROMPT);
         if (Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())) {

@@ -10,7 +10,10 @@ public record GuidedTurnDecision(Action action, String reply, Map<String, Object
         this(action, reply, updates, ticketTitle, ticketSummary, confirmationQuote, ticketKind, null, null, null);
     }
 
-    public enum Action { CHAT, COLLECT, CONFIRM_FIELDS, ACCEPT_CONFIRMATION, CANCEL, TRANSFER, START_CAPABILITY }
+    public enum Action {
+        CHAT, COLLECT, CONFIRM_FIELDS, ACCEPT_CONFIRMATION, CANCEL, TRANSFER, START_CAPABILITY,
+        ASK_CAPABILITY_CONFIRMATION, ACCEPT_CAPABILITY, REJECT_CAPABILITY, REASK_CAPABILITY
+    }
 
     public record Capability(String id, String name, String triggerGuidance, String inputGuidance, Map<String, String> fields) {}
 }

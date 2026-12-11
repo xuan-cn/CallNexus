@@ -1069,6 +1069,12 @@ public class AiRealtimeMrcpEventService {
 
     private boolean applyBusinessSubflowResult(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, String text,
                                                long started, AiBusinessSubflowPreviewService.Turn result, boolean recordReply) {
+        return applyBusinessSubflowResult(runtime, turn, generation, text, started, result, recordReply, false);
+    }
+
+    private boolean applyBusinessSubflowResult(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, String text,
+                                               long started, AiBusinessSubflowPreviewService.Turn result, boolean recordReply,
+                                               boolean recordUser) {
         var execution = result.execution();
         var next = businessWait(execution);
         boolean accepted;
@@ -1105,7 +1111,8 @@ public class AiRealtimeMrcpEventService {
         }
         if (StringUtils.isBlank(result.reply())) return false;
         if (isInputTaskCurrent(runtime, generation)) {
-            if (recordReply) agentService.recordGuidedReply(runtime.agentId, runtime.entity.getConversationId(), result.reply());
+            if (recordReply) agentService.recordGuidedExchange(runtime.agentId, runtime.entity.getConversationId(),
+                recordUser ? text : null, result.reply());
             completeIntentTurn(runtime, turn, result.reply(), "BUSINESS_SUBFLOW", null);
         }
         return true;
@@ -1133,6 +1140,17 @@ public class AiRealtimeMrcpEventService {
     private void processGuidedTurn(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, String text) {
         var intake = runtime.guidedDraft == null ? null : runtime.guidedDraft.intake();
         try {
+            PendingCapability pending;
+            synchronized (runtime.playbackTransitionLock) {
+                if (!isInputTaskCurrent(runtime, generation)) return;
+                pending = runtime.pendingCapability;
+                runtime.pendingCapability = null;
+                runtime.capabilityQuestionToPlay = null;
+            }
+            if (pending != null && isDirectCapabilityConfirmation(text)) {
+                startConfirmedCapability(runtime, turn, generation, text, pending, true);
+                return;
+            }
             if (runtime.completedConsultation != null && (intake == null || !intake.active()) && isConsultationClosing(text)) {
                 if (isInputTaskCurrent(runtime, generation)) {
                     replyGuided(runtime, turn, "好的，有需要可以再联系。");
@@ -1187,10 +1205,11 @@ public class AiRealtimeMrcpEventService {
                 }
             }
             var previous = runtime.lastCompletedGuidedTurn;
-            var capabilities = previous != null && GuidedTurnRouting.answersLocationQuestion(text, previous.reply())
+            var capabilities = pending == null && previous != null && GuidedTurnRouting.answersLocationQuestion(text, previous.reply())
                 ? List.<GuidedTurnDecision.Capability>of() : businessSubflow.voiceCapabilities(runtime.agentId);
             GuidedTurnDecision decision = agentService.decideGuidedTurn(runtime.agentId, runtime.entity.getConversationId(),
-                text, intake, runtime.guidedHandoffGuidance, allowSemanticConfirmation, capabilities, previous);
+                text, intake, runtime.guidedHandoffGuidance, allowSemanticConfirmation, capabilities, previous,
+                pending == null ? null : pending.question().capabilityId());
             if (!isInputTaskCurrent(runtime, generation)) return;
             if (decision == null || decision.action() == null) throw new ServiceException("无有效的对话办事动作");
             if (runtime.consultationAutoCreate) {
@@ -1208,13 +1227,34 @@ public class AiRealtimeMrcpEventService {
             }
             String reply = decision.reply();
             switch (decision.action()) {
+                case ASK_CAPABILITY_CONFIRMATION -> {
+                    if (pending != null && Objects.equals(pending.question().capabilityId(), decision.capabilityId())) {
+                        reply = retryCapabilityQuestion(runtime, turn, generation, pending);
+                    } else if (!isDirectCapabilityConfirmation(text) && StringUtils.isNotBlank(reply)
+                        && capabilities.stream().anyMatch(capability -> capability.id().equals(decision.capabilityId()))) {
+                        stageCapabilityQuestion(runtime, turn, generation, new PendingCapability(decision, text, 1));
+                    } else {
+                        reply = "暂时无法办理这项查询，请告诉我您需要办理什么。";
+                    }
+                }
+                case ACCEPT_CAPABILITY -> {
+                    if (pending != null && hasCapabilityConfirmationEvidence(text, decision.confirmationQuote())) {
+                        startConfirmedCapability(runtime, turn, generation, text, pending, false);
+                        return;
+                    }
+                    reply = retryCapabilityQuestion(runtime, turn, generation, pending);
+                }
+                case REASK_CAPABILITY -> reply = retryCapabilityQuestion(runtime, turn, generation, pending);
+                case REJECT_CAPABILITY -> reply = "好的，请问您需要办理什么？";
                 case START_CAPABILITY -> {
                     long started = System.nanoTime();
                     var result = capabilities.stream().anyMatch(capability -> capability.id().equals(decision.capabilityId()))
                         ? businessSubflow.executeVoiceCapability(runtime.agentId, runtime.businessCallId,
                             text, resolveTurnId(runtime, turn), decision) : null;
                     if (result != null && applyBusinessSubflowResult(runtime, turn, generation, text, started, result, true)) return;
-                    reply = "请问您是要继续办理当前事项，还是需要我查另一件事？";
+                    log.info("AI business capability not started, sessionId={}, reason={}", runtime.entity.getId(),
+                        result == null ? "REQUEST_OR_BINDING_REJECTED" : "NO_CONTINUATION");
+                    reply = "暂时无法继续办理这项业务。请再说一次您想办理什么，或告诉我是否需要人工协助。";
                 }
                 case ACCEPT_CONFIRMATION -> {
                     if (allowSemanticConfirmation && intake != null && !intake.saved() && intake.missing().isEmpty()
@@ -1288,6 +1328,53 @@ public class AiRealtimeMrcpEventService {
                 log.warn("对话办事本轮处理失败，sessionId={}，turn={}，errorType={}", runtime.entity.getId(),
                     turn.getSequenceNo(), exception.getClass().getSimpleName());
                 recoverFailedPlayback(runtime, failed, "对话办事本轮处理失败");
+            }
+        }
+    }
+
+    static boolean isDirectCapabilityConfirmation(String speech) {
+        if (speech == null || speech.length() > 128 || speech.matches("(?s).*[?？].*")) return false;
+        String normalized = speech.replaceAll("[\\s\\p{P}]+", "");
+        return normalized.matches("[嗯呃哦啊]*(?:(?:是的|对的|没错|没问题|好的|可以|确认|是|对|好))+");
+    }
+
+    static boolean hasCapabilityConfirmationEvidence(String speech, String quote) {
+        return StringUtils.isNotBlank(speech) && speech.length() <= 128 && speech.strip().equals(StringUtils.trim(quote))
+            && !speech.replace("没错", "").replace("没问题", "")
+                .matches("(?s).*(?:[?？]|不|没|未|但是|然而|可能|如果|改|换|取消|先别|等一下|人工|吗|么).*");
+    }
+
+    private void stageCapabilityQuestion(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, PendingCapability capability) {
+        synchronized (runtime.playbackTransitionLock) {
+            if (isInputTaskCurrent(runtime, generation)) {
+                runtime.capabilityQuestionToPlay = new CapabilityQuestionTurn(turn.getSequenceNo(), capability);
+            }
+        }
+    }
+
+    private String retryCapabilityQuestion(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, PendingCapability pending) {
+        if (pending == null || pending.retriesLeft() == 0) return "请再说一下您想办理什么业务。";
+        stageCapabilityQuestion(runtime, turn, generation,
+            new PendingCapability(pending.question(), pending.originalSpeech(), pending.retriesLeft() - 1));
+        return pending.question().reply();
+    }
+
+    private void startConfirmedCapability(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, String text,
+                                          PendingCapability pending, boolean recordUser) {
+        if (!isInputTaskCurrent(runtime, generation)) return;
+        long started = System.nanoTime();
+        var result = businessSubflow.executeConfirmedVoiceCapability(runtime.agentId, runtime.businessCallId, text,
+            resolveTurnId(runtime, turn), pending.question(), pending.originalSpeech());
+        if (result != null && applyBusinessSubflowResult(runtime, turn, generation, text, started, result, true, recordUser)) return;
+        if (isInputTaskCurrent(runtime, generation)) {
+            log.info("AI confirmed capability unavailable, sessionId={}, reason={}", runtime.entity.getId(),
+                result == null ? "BINDING_UNAVAILABLE" : "NO_CONTINUATION");
+            String reply = "暂时无法继续办理这项业务，您可以请我转人工协助。";
+            if (recordUser) {
+                agentService.recordGuidedExchange(runtime.agentId, runtime.entity.getConversationId(), text, reply);
+                completeIntentTurn(runtime, turn, reply, "GUIDED", null);
+            } else {
+                replyGuided(runtime, turn, reply);
             }
         }
     }
@@ -2243,6 +2330,14 @@ public class AiRealtimeMrcpEventService {
             turnMapper.updateById(turn);
         }
         synchronized (runtime.playbackTransitionLock) {
+            var question = runtime.capabilityQuestionToPlay;
+            if (question != null && Objects.equals(question.sequence(), turn.getSequenceNo())) {
+                runtime.capabilityQuestionToPlay = null;
+                if (!runtime.closed.get() && "COMPLETED".equals(turn.getTurnState()) && turn.getPlaybackEndedAt() != null
+                    && Objects.equals(question.capability().question().reply(), turn.getAssistantText())) {
+                    runtime.pendingCapability = question.capability();
+                }
+            }
             if (!runtime.closed.get() && "COMPLETED".equals(turn.getTurnState()) && turn.getPlaybackEndedAt() != null
                 && Set.of("GUIDED", "BUSINESS_SUBFLOW").contains(StringUtils.defaultString(turn.getAnswerSource()))
                 && StringUtils.isNoneBlank(turn.getUserText(), turn.getAssistantText())) {
@@ -3924,10 +4019,14 @@ public class AiRealtimeMrcpEventService {
     }
 
     private record ConsultationTurn(Integer sequence, GuidedTurnDecision decision) { }
+    private record PendingCapability(GuidedTurnDecision question, String originalSpeech, int retriesLeft) { }
+    private record CapabilityQuestionTurn(Integer sequence, PendingCapability capability) { }
 
     private static final class RuntimeSession {
         final AtomicReference<AiWorkflowTestExecutionResponse> businessSubflowWait = new AtomicReference<>();
         volatile HistoryTurn lastCompletedGuidedTurn;
+        PendingCapability pendingCapability;
+        CapabilityQuestionTurn capabilityQuestionToPlay;
         GuidedHandoffPolicy guidedHandoff;
         GuidedVoiceDraftService.Setup guidedDraft;
         String guidedHandoffGuidance;

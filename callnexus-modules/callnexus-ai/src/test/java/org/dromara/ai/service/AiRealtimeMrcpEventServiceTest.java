@@ -21,6 +21,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
     @Test
+    void recognizesOnlyWholeUtteranceForImmediateCapabilityConfirmation() {
+        assertTrue(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("是的。"));
+        assertTrue(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("嗯，对的，对的。"));
+        assertFalse(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("是的，不过帮我查另一项"));
+        assertFalse(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("是的？"));
+        assertFalse(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("12345678"));
+    }
+
+    @Test
+    void rejectsPartialQuotesAndCorrectionsForSemanticCapabilityConfirmation() {
+        assertTrue(AiRealtimeMrcpEventService.hasCapabilityConfirmationEvidence("就帮我查刚才说的那项。", "就帮我查刚才说的那项。"));
+        assertFalse(AiRealtimeMrcpEventService.hasCapabilityConfirmationEvidence("是的，换成另一项", "是的"));
+        assertFalse(AiRealtimeMrcpEventService.hasCapabilityConfirmationEvidence("是的，换成另一项", "是的，换成另一项"));
+        assertFalse(AiRealtimeMrcpEventService.hasCapabilityConfirmationEvidence("不是啊", "不是啊"));
+    }
+
+    @Test
     void retainsAnsweredReadOnlyQueriesWithoutCopyingPrivateReplyIntoTicketSummary() {
         var execution = new AiWorkflowTestExecutionResponse();
         execution.setTurnNo(3);

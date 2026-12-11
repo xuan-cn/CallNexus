@@ -276,6 +276,15 @@ class AiBusinessSubflowPreviewServiceTest {
         assertThat(voice.action()).isEqualTo("SUCCESS");
         assertThat(voice.capabilityName()).isEqualTo("查个人水费");
         verify(runtime).startVoiceSubflow(eq(8L), eq(7L), any(), eq(feeSnapshot), eq("call-1"));
+
+        var confirmed = service.executeConfirmedVoiceCapability(1L, "call-1", "是的。", "voice-confirmed",
+            new GuidedTurnDecision(GuidedTurnDecision.Action.ASK_CAPABILITY_CONFIRMATION, "您是想查个人水费吗？",
+                Map.of(), null, null, null, null, "32", null, Map.of()), "查那个费用");
+        assertThat(confirmed.action()).isEqualTo("SUCCESS");
+        assertThat(confirmed.capabilityName()).isEqualTo("查个人水费");
+        assertThat(service.executeConfirmedVoiceCapability(1L, "call-1", "是的。", "voice-unbound",
+            new GuidedTurnDecision(GuidedTurnDecision.Action.ASK_CAPABILITY_CONFIRMATION, "您要查询吗？",
+                Map.of(), null, null, null, null, "unknown", null, Map.of()), "查一下")).isNull();
     }
 
     private AiBusinessSubflowPreviewRequest request(String message, String executionId, String token) {

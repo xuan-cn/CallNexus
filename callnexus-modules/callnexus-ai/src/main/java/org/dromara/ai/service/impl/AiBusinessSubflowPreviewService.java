@@ -190,6 +190,22 @@ public class AiBusinessSubflowPreviewService {
             : readFields(JSON.valueToTree(decision.capabilityFields()), text, option.fields());
         String quote = decision.capabilityRequestQuote().strip();
         if (fields.values().stream().anyMatch(value -> quote.equals(value))) return null;
+        return startVoiceCapability(agentId, businessCallId, text, inputId, option, fields);
+    }
+
+    public Turn executeConfirmedVoiceCapability(Long agentId, String businessCallId, String text, String inputId,
+                                                GuidedTurnDecision question, String originalSpeech) {
+        if (question.action() != GuidedTurnDecision.Action.ASK_CAPABILITY_CONFIRMATION
+            || StringUtils.isBlank(question.capabilityId())) return null;
+        var option = loadOptions(agentId, null, null).get(question.capabilityId());
+        if (option == null) return null;
+        var fields = question.capabilityFields() == null ? Map.<String, Object>of()
+            : readFields(JSON.valueToTree(question.capabilityFields()), originalSpeech, option.fields());
+        return startVoiceCapability(agentId, businessCallId, text, inputId, option, fields);
+    }
+
+    private Turn startVoiceCapability(Long agentId, String businessCallId, String text, String inputId,
+                                      BoundOption option, Map<String, Object> fields) {
         var request = new AiBusinessSubflowPreviewRequest(option.version().getWorkflowId(), option.capability().capabilityName(),
             option.capability().triggerGuidance(), text, inputId, null, null, List.of());
         return startExecution(agentId, request, option.version(), option.capability(), option.fields(), fields, businessCallId);

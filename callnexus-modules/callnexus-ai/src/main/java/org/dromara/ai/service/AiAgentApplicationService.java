@@ -32,11 +32,11 @@ public interface AiAgentApplicationService {
     AiChatTurnResult previewMainDialogue(Long agentId, String message, List<HistoryTurn> history, PreviewMode mode);
     default GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                                 boolean allowSemanticConfirmation) {
-        return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation, List.of(), null);
+        return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation, List.of(), null, null);
     }
     GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                        boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
-                                       HistoryTurn previousTurn);
+                                       HistoryTurn previousTurn, String pendingCapabilityId);
     void recordGuidedReply(Long agentId, Long conversationId, String reply);
     void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply);
 }
