@@ -907,15 +907,22 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return text.isEmpty() || "null".equalsIgnoreCase(text) ? original : text;
     }
 
+    /**
+     * 报修/投诉默认按正式单；但坐席已明确选「简易办结」(simple) 或反馈单时不得改写，
+     * 否则取消「是否创建工单」后仍被当成正式单，办结会误报「需二级上报」。
+     */
     static void ensureTicketKindByCategory(Ticket ticket) {
         if (ticket == null) return;
         String kind = ticket.getTicketKind();
+        if (StringUtils.hasText(kind)) {
+            return;
+        }
         String category = ticket.getBizCategory() == null ? "" : ticket.getBizCategory().trim();
         boolean formalCategory = "repair".equalsIgnoreCase(category)
             || "complaint".equalsIgnoreCase(category)
             || "业务报修".equals(category)
             || "业务投诉".equals(category);
-        if (formalCategory && (isBlank(kind) || "simple".equalsIgnoreCase(kind) || "feedback".equalsIgnoreCase(kind))) {
+        if (formalCategory) {
             ticket.setTicketKind("formal");
         }
     }
