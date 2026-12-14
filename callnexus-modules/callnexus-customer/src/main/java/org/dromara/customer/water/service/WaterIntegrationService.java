@@ -314,8 +314,8 @@ public class WaterIntegrationService {
         writeQueryLog("billing", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
             (int) (System.currentTimeMillis() - start), Map.of(
-                "responseCode", result.getResponseCode(),
-                "balance", result.getBalance()
+                "responseCode", Objects.toString(result.getResponseCode(), ""),
+                "balance", Objects.toString(result.getBalance(), "")
             ));
         return result;
     }

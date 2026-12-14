@@ -21,6 +21,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
     @Test
+    void handoffPromptAcceptsOnlyItsOwnPlayback() {
+        assertTrue(AiRealtimeMrcpEventService.matchesHandoffPrompt("/sounds/handoff.wav", "/sounds/handoff.wav"));
+        assertFalse(AiRealtimeMrcpEventService.matchesHandoffPrompt("/sounds/handoff.wav", "/sounds/opening.wav"));
+        assertFalse(AiRealtimeMrcpEventService.matchesHandoffPrompt("/sounds/handoff.wav", null));
+    }
+    @Test
+    void distinguishesAsrFaultsFromSilenceAndNoMatch() {
+        assertTrue(AiRealtimeMrcpEventService.isExplicitAsrFailure(Map.of("Completion-Cause", "006 recognizer-error")));
+        assertFalse(AiRealtimeMrcpEventService.isExplicitAsrFailure(Map.of("Completion-Cause", "002 no-input-timeout")));
+        assertFalse(AiRealtimeMrcpEventService.isExplicitAsrFailure(Map.of("Completion-Cause", "001 no-match")));
+        assertFalse(AiRealtimeMrcpEventService.isExplicitAsrFailure(Map.of()));
+    }
+    @Test
     void recognizesOnlyWholeUtteranceForImmediateCapabilityConfirmation() {
         assertTrue(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("是的。"));
         assertTrue(AiRealtimeMrcpEventService.isDirectCapabilityConfirmation("嗯，对的，对的。"));

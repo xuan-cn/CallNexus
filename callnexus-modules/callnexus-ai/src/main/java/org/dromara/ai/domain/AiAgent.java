@@ -22,6 +22,8 @@ public class AiAgent extends TenantEntity {
     private String voiceTransportWsUrl;
     private Boolean guidedServiceEnabled;
     private String guidedHandoffQueueCode;
+    private Integer guidedFaultHandoffTimeoutSeconds;
+    private Long guidedHandoffMediaId;
     private String guidedHandoffPhrases;
     private String guidedHandoffGuidance;
     private String guidedBusinessPrompt;

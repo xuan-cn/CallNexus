@@ -762,7 +762,7 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
                     var config = DtmfCaptureNodeHandler.config(node.path("config"));
                     context.variables.remove(config.outputVariable());
                     context.spokenDigits = SpokenDigitCapture.State.empty();
-                    context.spokenDigitPrompt = SpokenDigitCapture.firstPrompt(config.digitCount());
+                    context.spokenDigitPrompt = SpokenDigitCapture.firstPrompt(node.path("config"), config.digitCount());
                     context.outputMessages.add(context.spokenDigitPrompt);
                     execution.setStatus(SpokenDigitCapture.STATUS);
                     createWait(execution, node, SpokenDigitCapture.TYPE, 300);

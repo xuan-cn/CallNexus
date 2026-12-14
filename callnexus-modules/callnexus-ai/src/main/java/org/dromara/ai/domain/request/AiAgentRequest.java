@@ -17,6 +17,8 @@ public class AiAgentRequest {
     @Size(max = 256) private String voiceTransportWsUrl;
     private Boolean guidedServiceEnabled;
     @Size(max = 32) private String guidedHandoffQueueCode;
+    @Min(1) @Max(60) private Integer guidedFaultHandoffTimeoutSeconds;
+    @Min(0) private Long guidedHandoffMediaId;
     @Size(max = 2000) private String guidedHandoffPhrases;
     @Size(max = 2000) private String guidedHandoffGuidance;
     @Size(max = 4000) private String guidedBusinessPrompt;
