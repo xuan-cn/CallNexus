@@ -1,6 +1,7 @@
 package org.dromara.ai.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import lombok.RequiredArgsConstructor;
@@ -56,7 +57,7 @@ public class AiWorkflowController {
     }
 
     @GetMapping("/media-options")
-    @SaCheckPermission("callcenter:ai-workflow:edit")
+    @SaCheckPermission(value = {"callcenter:ai-workflow:edit", "callcenter:ai-agent:create", "callcenter:ai-agent:update"}, mode = SaMode.OR)
     public R<List<AiWorkflowMediaOptionResponse>> mediaOptions() {
         return R.ok(service.mediaOptions());
     }

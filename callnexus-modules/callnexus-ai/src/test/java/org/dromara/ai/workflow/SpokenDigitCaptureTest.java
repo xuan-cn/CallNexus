@@ -15,6 +15,30 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Tag("dev")
 class SpokenDigitCaptureTest {
     @Test
+    void usesTheDefaultCollectionPromptWhenNoCustomTextIsConfigured() {
+        var config = JsonNodeFactory.instance.objectNode();
+        assertThat(SpokenDigitCapture.firstPrompt(config, 8)).isEqualTo("好的，请说出您的8位户号，可以分段说。");
+        config.put("collectionPrompt", "  ");
+        assertThat(SpokenDigitCapture.firstPrompt(config, 6)).isEqualTo("好的，请说出您的6位户号，可以分段说。");
+    }
+
+    @Test
+    void supportsFullyCustomCollectionPromptsWithAnOptionalDigitCount() {
+        var config = JsonNodeFactory.instance.objectNode().put("collectionPrompt", "  请报您的用户编号。  ");
+        assertThat(SpokenDigitCapture.firstPrompt(config, 8)).isEqualTo("请报您的用户编号。");
+        config.put("collectionPrompt", "请报{{digitCount}}位户号。");
+        assertThat(SpokenDigitCapture.firstPrompt(config, 10)).isEqualTo("请报10位户号。");
+    }
+
+    @Test
+    void rejectsInvalidCollectionPrompts() {
+        var config = JsonNodeFactory.instance.objectNode().put("collectionPrompt", 123);
+        assertThatThrownBy(() -> SpokenDigitCapture.firstPrompt(config, 8)).isInstanceOf(ServiceException.class);
+        config.put("collectionPrompt", "字".repeat(201));
+        assertThatThrownBy(() -> SpokenDigitCapture.firstPrompt(config, 8)).isInstanceOf(ServiceException.class);
+    }
+
+    @Test
     void usesSemanticConfirmationOnlyAfterCollectingTheWholeNumberAndMissingTheRules() {
         var state = new SpokenDigitCapture.State("0012", "3456", 0);
         var template = SpokenDigitCapture.confirmationTemplate(JsonNodeFactory.instance.objectNode());

@@ -64,11 +64,7 @@ class TicketCallbackServiceTest {
     private final TicketCallbackService service = new TicketCallbackService(tickets, mock(TicketProcessService.class), ticketMapper,
         mock(CustomerApplicationService.class), templates, tasks,
         mock(OutboundTaskSourceMapper.class), members, new PhoneNumberNormalizer(), blacklist, policies, formData, calls,
-<<<<<<< HEAD
         mock(WaterVisitPolicyService.class));
-=======
-        waterVisitPolicyService);
->>>>>>> deac1c412c5bd9d74ed2782deb734ab56389fc8d
 
     @BeforeAll
     static void registerCallSessionMapping() {

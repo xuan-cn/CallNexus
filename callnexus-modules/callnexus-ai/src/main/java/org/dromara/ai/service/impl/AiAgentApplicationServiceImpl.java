@@ -14,6 +14,7 @@ import org.dromara.ai.mapper.*;
 import org.dromara.ai.provider.*;
 import org.dromara.ai.service.AiAgentApplicationService;
 import org.dromara.ai.service.AiFaqLearningApplicationService;
+import org.dromara.ai.service.GuidedHandoffPolicy;
 import org.dromara.ai.vector.*;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
@@ -854,6 +855,10 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             if (id < 0) throw new ServiceException("简易工单模板无效");
             item.setGuidedConsultationTemplateId(id);
         }
+        if (request.getGuidedFaultHandoffTimeoutSeconds() != null) {
+            item.setGuidedFaultHandoffTimeoutSeconds(request.getGuidedFaultHandoffTimeoutSeconds());
+        }
+        if (request.getGuidedHandoffMediaId() != null) item.setGuidedHandoffMediaId(request.getGuidedHandoffMediaId());
         if (request.getGuidedServiceEnabled() != null) {
             String queue = StringUtils.trimToEmpty(request.getGuidedHandoffQueueCode());
             if (Boolean.TRUE.equals(request.getGuidedServiceEnabled()) && !availableHandoffQueue(queue)) {
@@ -956,6 +961,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         value.setVoiceTransportWsUrl(item.getVoiceTransportWsUrl());
         value.setGuidedServiceEnabled(Boolean.TRUE.equals(item.getGuidedServiceEnabled()));
         value.setGuidedHandoffQueueCode(item.getGuidedHandoffQueueCode());
+        value.setGuidedHandoffMediaId(item.getGuidedHandoffMediaId());
+        value.setGuidedFaultHandoffTimeoutSeconds(GuidedHandoffPolicy
+            .resolveFaultTimeoutSeconds(item.getGuidedFaultHandoffTimeoutSeconds()));
         value.setGuidedHandoffPhrases(item.getGuidedHandoffPhrases());
         value.setGuidedHandoffGuidance(item.getGuidedHandoffGuidance());
         value.setGuidedBusinessPrompt(item.getGuidedBusinessPrompt());

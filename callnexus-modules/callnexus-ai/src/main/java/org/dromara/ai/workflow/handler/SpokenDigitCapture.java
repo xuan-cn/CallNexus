@@ -13,6 +13,8 @@ public final class SpokenDigitCapture {
     public static final String TYPE = "SPOKEN_DIGITS";
     public static final String STATUS = "WAITING_SPOKEN_DIGITS";
     private static final String DIGITS_TOKEN = "{{digits}}";
+    private static final String DIGIT_COUNT_TOKEN = "{{digitCount}}";
+    private static final String DEFAULT_COLLECTION_PROMPT = "好的，请说出您的{{digitCount}}位户号，可以分段说。";
     private static final String DEFAULT_CONFIRMATION = "完整数字是{{digits}}，对吗？";
     private static final String CHINESE = "零一二三四五六七八九";
     private static final Set<String> YES = Set.of("对", "对的", "确认", "正确", "是", "是的", "没错", "没问题");
@@ -32,8 +34,15 @@ public final class SpokenDigitCapture {
 
     public record Result(State state, String branch, String digits, String prompt) {}
 
-    public static String firstPrompt(int length) {
-        return "好的，请说出您的" + length + "位户号，可以分段说。";
+    public static String firstPrompt(JsonNode config, int length) {
+        JsonNode value = config.path("collectionPrompt");
+        if (value.isMissingNode() || value.isNull() || (value.isTextual() && value.asText().isBlank())) {
+            return DEFAULT_COLLECTION_PROMPT.replace(DIGIT_COUNT_TOKEN, Integer.toString(length));
+        }
+        if (!value.isTextual() || value.asText().strip().length() > 200) {
+            throw new ServiceException("开始采集话术必须为文本，最多 200 字");
+        }
+        return value.asText().strip().replace(DIGIT_COUNT_TOKEN, Integer.toString(length));
     }
 
     public static Result accept(State state, int length, String utterance) {

@@ -471,6 +471,7 @@ public class AiWorkflowApplicationServiceImpl implements AiWorkflowApplicationSe
             if (Set.of(DtmfCaptureNodeHandler.TYPE, SpokenDigitCapture.TYPE).contains(type)) {
                 try {
                     if (SpokenDigitCapture.TYPE.equals(type)) {
+                        SpokenDigitCapture.firstPrompt(config, config.path("digitCount").asInt(8));
                         SpokenDigitCapture.confirmationTemplate(config);
                         SpokenDigitCapture.extraConfirmations(config);
                     }
