@@ -124,12 +124,13 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         }
         boolean failed = "FAILED".equals(status);
         boolean incomplete = "INCOMPLETE".equals(status);
+        String finalStatus = failed ? "FAILED" : incomplete ? "INCOMPLETE" : "DONE";
         String title = failed ? "智能体回访失败" : incomplete ? "智能体回访未完成" : "智能体回访完成";
         String content = "结果：" + nullToDash(firstNonBlank(resultLabel, opinion))
             + "；满意度：" + nullToDash(satisfaction);
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("visitMode", "AI");
-        extra.put("visitStatus", failed ? "FAILED" : incomplete ? "INCOMPLETE" : "DONE");
+        extra.put("visitStatus", finalStatus);
         extra.put("source", "AI_CALLBACK");
         if (StringUtils.hasText(satisfaction)) {
             extra.put("satisfaction", satisfaction.trim());
@@ -142,6 +143,20 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         if (StringUtils.hasText(resultLabel)) {
             extra.put("resultLabel", resultLabel.trim());
         }
+        // 与过程事件一并落库终态，避免仅写事件而工单仍停在待回访
+        ticket.setVisitMode("AI");
+        ticket.setVisitStatus(finalStatus);
+        LambdaUpdateWrapper<Ticket> statusUpdate = new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticketId)
+            .set(Ticket::getVisitMode, "AI")
+            .set(Ticket::getVisitStatus, finalStatus);
+        if (StringUtils.hasText(satisfaction)) {
+            statusUpdate.set(Ticket::getAiSatisfaction, satisfaction.trim());
+        }
+        if (StringUtils.hasText(opinion)) {
+            statusUpdate.set(Ticket::getAiCustomerOpinion, opinion.trim());
+        }
+        ticketMapper.update(null, statusUpdate);
         appendEvent(ticket, "SATISFACTION", title, content, extra);
         // 字段可能已由外呼模块写入；此处再同步二级办理展示
         if (StringUtils.hasText(ticket.getAiSatisfaction()) || StringUtils.hasText(ticket.getAiCustomerOpinion())) {

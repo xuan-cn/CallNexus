@@ -326,12 +326,19 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setResolvedAt(resolvedAt);
         ticketDeadlineService.complete(ticket, resolvedAt);
         ticketMapper.updateById(ticket);
-        // 强制落库回访字段，避免 updateById 策略漏更
+        // 强制落库回访字段，避免 updateById 策略漏更；已成功回访的不降级为待回访
         if ("AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), ""))) {
+            String status = blankTo(ticket.getVisitStatus(), "PENDING").toUpperCase();
+            // 仅 PENDING/空态可被满意度兜成 DONE；FAILED/INCOMPLETE 保持原终态
+            if (("PENDING".equals(status) || "IN_PROGRESS".equals(status) || "NONE".equals(status) || status.isBlank())
+                && StringUtils.hasText(ticket.getAiSatisfaction())) {
+                status = "DONE";
+            }
             ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
                 .eq(Ticket::getId, ticket.getId())
                 .set(Ticket::getVisitMode, "AI")
-                .set(Ticket::getVisitStatus, blankTo(ticket.getVisitStatus(), "PENDING")));
+                .set(Ticket::getVisitStatus, status));
+            ticket.setVisitStatus(status);
         }
         publishAiVisitArmIfNeeded(ticket);
     }
@@ -831,12 +838,20 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     public static String resolveVisitStatus(String visitMode, String visitStatus, String satisfaction) {
         String mode = visitMode == null ? "" : visitMode.trim().toUpperCase();
         String status = visitStatus == null ? "" : visitStatus.trim().toUpperCase();
-        // FAILED/INCOMPLETE/进行中等以库值为准，避免有满意度文案时把未完成盖成已回访
-        if ("FAILED".equals(status) || "INCOMPLETE".equals(status) || "IN_PROGRESS".equals(status)
-            || "PENDING".equals(status) || "DONE".equals(status)) {
+        boolean hasSatisfaction = satisfaction != null && !satisfaction.isBlank();
+        // 终态以库值为准；失败/未完成不因满意度文案盖成已回访
+        if ("FAILED".equals(status) || "INCOMPLETE".equals(status) || "DONE".equals(status)) {
             return status;
         }
-        if (satisfaction != null && !satisfaction.isBlank()) {
+        // 待回访/回访中若已采到满意度，按已回访展示（兜底：成功后又被误写回 PENDING）
+        if (hasSatisfaction && ("PENDING".equals(status) || "IN_PROGRESS".equals(status)
+            || status.isEmpty() || "NONE".equals(status))) {
+            return "DONE";
+        }
+        if ("PENDING".equals(status) || "IN_PROGRESS".equals(status)) {
+            return status;
+        }
+        if (hasSatisfaction) {
             return "DONE";
         }
         if (!status.isEmpty() && !"NONE".equals(status)) {
