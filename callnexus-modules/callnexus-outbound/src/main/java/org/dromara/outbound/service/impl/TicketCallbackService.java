@@ -557,37 +557,79 @@ public class TicketCallbackService {
         }
     }
 
-    /** 智能体外呼结束：回写满意度并完成/失败回访状态 */
-    public void markVisitFinished(OutboundMember member, String resultCode, boolean failed) {
+    /**
+     * 按外呼结果码判定回访终态：
+     * DONE=采到有效评价；FAILED=未接通/呼叫失败等；INCOMPLETE=已接通但未采到评价。
+     */
+    public static String resolveVisitFinishStatus(String resultCode) {
+        if (org.dromara.ai.workflow.AiWorkflowTicketCallbackResults.contains(resultCode)) {
+            return "DONE";
+        }
+        String code = resultCode == null ? "" : resultCode.trim().toUpperCase();
+        return switch (code) {
+            case "NO_ANSWER", "BUSY", "FAILED", "WORKFLOW_FAILED", "DO_NOT_CALL" -> "FAILED";
+            case "CONNECTED", "NO_INPUT", "ASR_UNRECOGNIZED", "PENDING_REVIEW", "OTHER" -> "INCOMPLETE";
+            default -> code.isEmpty() ? "FAILED" : "INCOMPLETE";
+        };
+    }
+
+    /** 智能体外呼结束：回写满意度并完成/失败/未完成回访状态 */
+    public void markVisitFinished(OutboundMember member, String resultCode) {
         Long ticketId = ticketIdOf(member);
         if (ticketId == null) {
             return;
         }
+        String visitStatus = resolveVisitFinishStatus(resultCode);
         String satisfaction = mapTicketSatisfaction(resultCode);
-        String opinion = resultCode == null || resultCode.isBlank()
-            ? null
-            : org.dromara.ai.workflow.AiWorkflowTicketCallbackResults.label(resultCode);
+        String resultLabel = resultLabelOf(resultCode);
+        String opinion = resultLabel != null && !resultLabel.equalsIgnoreCase(String.valueOf(resultCode).trim())
+            ? resultLabel
+            : null;
         LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
             .eq(Ticket::getId, ticketId)
             .set(Ticket::getVisitMode, "AI")
-            .set(Ticket::getVisitStatus, failed ? "FAILED" : "DONE");
+            .set(Ticket::getVisitStatus, visitStatus);
         if (satisfaction != null) {
             update.set(Ticket::getAiSatisfaction, satisfaction);
         }
-        if (opinion != null && !opinion.equals(resultCode)) {
+        if (opinion != null) {
             update.set(Ticket::getAiCustomerOpinion, opinion);
         }
         ticketMapper.update(null, update);
         try {
             ticketProcessService.recordAiCallback(
                 ticketId,
-                failed ? "FAILED" : "DONE",
+                visitStatus,
                 satisfaction,
-                opinion != null && !opinion.equals(resultCode) ? opinion : null,
-                opinion);
+                opinion,
+                resultLabel);
         } catch (Exception ignored) {
             // 过程事件/二级同步失败不影响外呼主流程
         }
+    }
+
+    private String resultLabelOf(String resultCode) {
+        if (resultCode == null || resultCode.isBlank()) {
+            return null;
+        }
+        String code = resultCode.trim().toUpperCase();
+        String ticketLabel = org.dromara.ai.workflow.AiWorkflowTicketCallbackResults.label(code);
+        if (!ticketLabel.equals(code)) {
+            return ticketLabel;
+        }
+        return switch (code) {
+            case "CONNECTED" -> "已接通，未记录评价";
+            case "NO_ANSWER" -> "未接通";
+            case "BUSY" -> "忙线";
+            case "DO_NOT_CALL" -> "拒绝联系";
+            case "FAILED" -> "呼叫失败";
+            case "WORKFLOW_FAILED" -> "流程失败";
+            case "NO_INPUT" -> "无回答";
+            case "ASR_UNRECOGNIZED" -> "未识别";
+            case "PENDING_REVIEW" -> "待确认";
+            case "OTHER" -> "其他结果";
+            default -> resultCode.trim();
+        };
     }
 
     private Long ticketIdOf(OutboundMember member) {

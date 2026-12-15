@@ -74,6 +74,15 @@ class TicketMappedBusinessFieldsTest {
         assertEquals("马路冒水", ticket.getCallReason());
         assertEquals("13900001111", ticket.getCallerNumber());
         assertEquals("A001", ticket.getAccountNo());
+        // 显式简易办结不得被报修类别改写成正式单
+        assertEquals("simple", ticket.getTicketKind());
+    }
+
+    @Test
+    void blanksTicketKindBecomesFormalForRepairCategory() {
+        var ticket = new Ticket();
+        ticket.setBizCategory("业务报修");
+        TicketApplicationServiceImpl.ensureTicketKindByCategory(ticket);
         assertEquals("formal", ticket.getTicketKind());
     }
 }

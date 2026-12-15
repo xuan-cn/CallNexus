@@ -106,7 +106,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (Boolean.TRUE.equals(safeQuery.getVisitOnly())) {
             wrapper.and(w -> w.in(Ticket::getVisitMode, List.of("MANUAL", "AI"))
                 .or()
-                .in(Ticket::getVisitStatus, List.of("PENDING", "IN_PROGRESS", "DONE", "FAILED")));
+                .in(Ticket::getVisitStatus, List.of("PENDING", "IN_PROGRESS", "DONE", "FAILED", "INCOMPLETE")));
         }
         DynamicFormQueryService.QueryCondition dynamicCondition = formQueryService.build(
             FormBusinessType.TICKET, safeQuery.getTemplateId(), safeQuery.getDynamicFilters(), "cc_ticket");
@@ -365,9 +365,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
             return;
         }
-        // 回访已结束（含拨打失败）时办结不再二次入队，避免办结后仍变「回访中」
+        // 回访已结束（含失败/未完成）时办结不再二次入队，避免办结后仍变「回访中」
         String visitStatus = blankTo(ticket.getVisitStatus(), "NONE").toUpperCase();
-        if ("DONE".equals(visitStatus) || "FAILED".equals(visitStatus)) {
+        if ("DONE".equals(visitStatus) || "FAILED".equals(visitStatus) || "INCOMPLETE".equals(visitStatus)) {
             return;
         }
         eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
@@ -831,8 +831,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     public static String resolveVisitStatus(String visitMode, String visitStatus, String satisfaction) {
         String mode = visitMode == null ? "" : visitMode.trim().toUpperCase();
         String status = visitStatus == null ? "" : visitStatus.trim().toUpperCase();
-        // FAILED/进行中等以库值为准，避免有满意度文案时把失败盖成已回访
-        if ("FAILED".equals(status) || "IN_PROGRESS".equals(status) || "PENDING".equals(status) || "DONE".equals(status)) {
+        // FAILED/INCOMPLETE/进行中等以库值为准，避免有满意度文案时把未完成盖成已回访
+        if ("FAILED".equals(status) || "INCOMPLETE".equals(status) || "IN_PROGRESS".equals(status)
+            || "PENDING".equals(status) || "DONE".equals(status)) {
             return status;
         }
         if (satisfaction != null && !satisfaction.isBlank()) {

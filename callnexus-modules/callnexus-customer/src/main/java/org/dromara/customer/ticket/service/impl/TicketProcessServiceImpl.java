@@ -123,12 +123,13 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             return;
         }
         boolean failed = "FAILED".equals(status);
-        String title = failed ? "智能体回访失败" : "智能体回访完成";
+        boolean incomplete = "INCOMPLETE".equals(status);
+        String title = failed ? "智能体回访失败" : incomplete ? "智能体回访未完成" : "智能体回访完成";
         String content = "结果：" + nullToDash(firstNonBlank(resultLabel, opinion))
             + "；满意度：" + nullToDash(satisfaction);
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("visitMode", "AI");
-        extra.put("visitStatus", failed ? "FAILED" : "DONE");
+        extra.put("visitStatus", failed ? "FAILED" : incomplete ? "INCOMPLETE" : "DONE");
         extra.put("source", "AI_CALLBACK");
         if (StringUtils.hasText(satisfaction)) {
             extra.put("satisfaction", satisfaction.trim());

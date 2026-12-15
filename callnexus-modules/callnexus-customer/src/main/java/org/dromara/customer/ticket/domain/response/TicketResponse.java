@@ -51,7 +51,7 @@ public class TicketResponse {
     private String mediaCheckNote;
     /** NONE|MANUAL|AI */
     private String visitMode;
-    /** NONE|PENDING|IN_PROGRESS|DONE|FAILED */
+    /** NONE|PENDING|IN_PROGRESS|DONE|FAILED|INCOMPLETE */
     private String visitStatus;
     private String aiSatisfaction;
     private String aiCustomerOpinion;

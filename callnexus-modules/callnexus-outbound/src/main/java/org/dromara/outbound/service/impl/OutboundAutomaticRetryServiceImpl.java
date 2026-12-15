@@ -79,7 +79,8 @@ public class OutboundAutomaticRetryServiceImpl implements OutboundAutomaticRetry
             if (TicketCallbackService.SOURCE.equals(member.getSourceType())) {
                 OutboundMember latest = memberMapper.selectById(memberId);
                 if (latest != null) {
-                    ticketCallbacks.markVisitFinished(latest, suggestedResultCode, true);
+                    // 按结果码区分失败/未完成，避免「已接通未评价」被一律标成回访失败
+                    ticketCallbacks.markVisitFinished(latest, suggestedResultCode);
                 }
             }
         }

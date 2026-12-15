@@ -113,11 +113,10 @@ public class AiWorkflowOutboundWritebackServiceImpl implements AiWorkflowOutboun
             completeTaskIfFinished(taskId);
         }
         if (TicketCallbackService.SOURCE.equals(member.getSourceType())) {
-            boolean failed = Set.of("WORKFLOW_FAILED", "FAILED", "NO_ANSWER", "BUSY").contains(resultCode);
             if (callback) {
                 ticketCallbacks.markVisitInProgress(member);
             } else {
-                ticketCallbacks.markVisitFinished(member, resultCode, failed);
+                ticketCallbacks.markVisitFinished(member, resultCode);
             }
         }
         log.info("AI 工作流外呼结果已回写，taskId={}，memberId={}，businessCallId={}，resultCode={}，nextFollowUpAt={}",

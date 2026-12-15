@@ -16,7 +16,7 @@ public interface TicketProcessService {
 
     /**
      * 智能体外呼写回过程事件，并在结束时同步二级办理满意度/用户意见。
-     * @param visitStatus IN_PROGRESS | DONE | FAILED
+     * @param visitStatus IN_PROGRESS | DONE | FAILED | INCOMPLETE
      */
     void recordAiCallback(Long ticketId, String visitStatus, String satisfaction, String opinion, String resultLabel);
 }

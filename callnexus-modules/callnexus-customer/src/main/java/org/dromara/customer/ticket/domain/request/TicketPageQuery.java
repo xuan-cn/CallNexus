@@ -23,7 +23,7 @@ public class TicketPageQuery {
     private String ticketKind;
     /** NONE|MANUAL|AI；回访列表可筛 */
     private String visitMode;
-    /** NONE|PENDING|IN_PROGRESS|DONE|FAILED */
+    /** NONE|PENDING|IN_PROGRESS|DONE|FAILED|INCOMPLETE */
     private String visitStatus;
     /** true=仅看需回访（MANUAL/AI） */
     private Boolean visitOnly;
