@@ -220,6 +220,8 @@ public class TicketCallbackService {
         Ticket ticket = lockTicket(ticketId);
         // 简易自动回访：不按工单状态/回访方式卡入队，只看办结时间窗 + 已登记号码
         if (ticket == null || ticket.getResolvedAt() == null) return;
+        // 已成功回访的不再自动入队，避免把状态盖回待回访
+        if (isVisitCompletedSuccessfully(ticket, null)) return;
         LocalDateTime cycle = cycle(ticket);
         Policy policy = policy(ticket.getTemplateId());
         if (policy == null || !isAutoEnqueueMode(policy.mode()) || cycle == null || !cycle.isAfter(policy.enabledSince())
@@ -259,6 +261,10 @@ public class TicketCallbackService {
         // 简易单开了自动回访但创建时落成「暂不回访」：这里补成智能体，便于已办结单补登
         promoteSimpleAutoVisitIfNeeded(ticket);
         if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+            return;
+        }
+        // 已成功回访：自动备号/入队不再改回「待回访」
+        if (soft && isVisitCompletedSuccessfully(ticket, null)) {
             return;
         }
         // 简易/反馈：办结事件(soft)只备号，等调度扫单；坐席点「继续回访」(非 soft)才即时重入队
@@ -318,6 +324,14 @@ public class TicketCallbackService {
         int reconcileDays = waterVisitPolicyService.simpleReconcileDays();
         java.util.Date createdAfter = java.util.Date.from(
             now.minusDays(reconcileDays).atZone(ZoneId.systemDefault()).toInstant());
+        // 纠偏：已采到满意度但仍显示待回访/回访中 → 恢复为已回访
+        int repaired = ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getVisitMode, "AI")
+            .in(Ticket::getVisitStatus, "PENDING", "IN_PROGRESS")
+            .isNotNull(Ticket::getAiSatisfaction)
+            .ne(Ticket::getAiSatisfaction, "")
+            .ge(Ticket::getCreateTime, createdAfter)
+            .set(Ticket::getVisitStatus, "DONE"));
         List<Ticket> tickets = ticketMapper.selectList(new LambdaQueryWrapper<Ticket>()
             .and(w -> w.in(Ticket::getTicketKind, "simple", "feedback")
                 .or()
@@ -354,7 +368,7 @@ public class TicketCallbackService {
                 changed = "AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"));
             } else if ("AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
                 String vs = blankTo(ticket.getVisitStatus(), "NONE").toUpperCase();
-                if ("NONE".equals(vs) || vs.isBlank()) {
+                if (("NONE".equals(vs) || vs.isBlank()) && !isVisitCompletedSuccessfully(ticket, null)) {
                     ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
                         .eq(Ticket::getId, ticket.getId())
                         .set(Ticket::getVisitStatus, "PENDING"));
@@ -365,6 +379,13 @@ public class TicketCallbackService {
                 continue;
             }
             if (!"AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), "NONE"))) {
+                continue;
+            }
+            // 已成功回访：只计纠偏，不再自动办结/备号改回待回访
+            if (isVisitCompletedSuccessfully(ticket, null)) {
+                if (changed) {
+                    fixed++;
+                }
                 continue;
             }
             // 未办结：仅配置窗口内创建的单才自动办结
@@ -410,7 +431,7 @@ public class TicketCallbackService {
                 // 无号码时先改状态，号码补齐后由 dueTickets 入队
             }
         }
-        return fixed;
+        return fixed + Math.max(repaired, 0);
     }
 
     private boolean isRecentTicketForAutoResolve(Ticket ticket, LocalDateTime now, int reconcileDays) {
@@ -432,17 +453,19 @@ public class TicketCallbackService {
         if (!waterVisitPolicyService.simpleDefaultCallback()) {
             return;
         }
+        // 已采到满意度则升为已回访，避免「待回访」盖住成功结果
+        String nextStatus = StringUtils.hasText(ticket.getAiSatisfaction()) ? "DONE" : "PENDING";
         LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
             .eq(Ticket::getId, ticket.getId())
             .set(Ticket::getVisitMode, "AI")
-            .set(Ticket::getVisitStatus, "PENDING");
+            .set(Ticket::getVisitStatus, nextStatus);
         if (!StringUtils.hasText(ticket.getTicketKind())) {
             update.set(Ticket::getTicketKind, "simple");
             ticket.setTicketKind("simple");
         }
         ticketMapper.update(null, update);
         ticket.setVisitMode("AI");
-        ticket.setVisitStatus("PENDING");
+        ticket.setVisitStatus(nextStatus);
     }
 
     /** 简易自动回访：登记号码 + 待回访，真正入队交给调度轮询。 */
@@ -456,6 +479,10 @@ public class TicketCallbackService {
         Contact current = policies.contact(tenant, ticket.getId());
         if (current == null || !phone.equals(current.phone())) {
             policies.saveContact(tenant, ticket.getId(), new Contact(phone, UUID.randomUUID().toString()));
+        }
+        // 已成功回访只保号码，绝不把状态改回待回访
+        if (isVisitCompletedSuccessfully(ticket, null)) {
+            return;
         }
         ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
             .eq(Ticket::getId, ticket.getId())
@@ -482,8 +509,11 @@ public class TicketCallbackService {
         return task;
     }
 
-    /** 同工单同号失败/已完成后继续回访：重置名单为待拨，不新增重复行 */
+    /** 同工单同号失败后继续回访：重置名单为待拨，不新增重复行；已成功回访则跳过 */
     private void requeueSamePhoneCallback(OutboundMember member, OutboundTask task, Ticket ticket) {
+        if (isVisitCompletedSuccessfully(ticket, member)) {
+            return;
+        }
         members.update(null, new LambdaUpdateWrapper<OutboundMember>()
             .eq(OutboundMember::getId, member.getId())
             .set(OutboundMember::getTaskId, task.getId())
@@ -737,11 +767,13 @@ public class TicketCallbackService {
             requeueSamePhoneCallback(existing, task, ticket);
             return existing.getId();
         }
-        // 同步工单回访状态，供回访列表展示
-        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
-            .eq(Ticket::getId, ticket.getId())
-            .set(Ticket::getVisitMode, ticket.getVisitMode() == null || ticket.getVisitMode().isBlank() ? "AI" : ticket.getVisitMode())
-            .set(Ticket::getVisitStatus, blocked ? "FAILED" : "PENDING"));
+        // 同步工单回访状态；已成功回访的不覆盖为待回访
+        if (!isVisitCompletedSuccessfully(ticket, null)) {
+            ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+                .eq(Ticket::getId, ticket.getId())
+                .set(Ticket::getVisitMode, ticket.getVisitMode() == null || ticket.getVisitMode().isBlank() ? "AI" : ticket.getVisitMode())
+                .set(Ticket::getVisitStatus, blocked ? "FAILED" : "PENDING"));
+        }
         if (!blocked && !"RUNNING".equals(task.getStatus())) {
             tasks.update(null, new LambdaUpdateWrapper<OutboundTask>().eq(OutboundTask::getId, task.getId())
                 .set(OutboundTask::getStatus, "RUNNING")
@@ -875,9 +907,25 @@ public class TicketCallbackService {
 
     /** 工单回访已成功结束，或名单已是工单回访结果完成 */
     private boolean alreadyVisitedSuccessfully(Ticket ticket, OutboundMember member) {
-        String visitStatus = blankTo(ticket.getVisitStatus(), "").toUpperCase();
-        if ("DONE".equals(visitStatus)) {
-            return true;
+        return isVisitCompletedSuccessfully(ticket, member);
+    }
+
+    /**
+     * 已成功采到回访结果：禁止再自动改回「待回访」。
+     * 兼容 visit_status 被误写回 PENDING，但满意度/工单结果码仍在的情况。
+     */
+    private boolean isVisitCompletedSuccessfully(Ticket ticket, OutboundMember member) {
+        if (ticket != null) {
+            String visitStatus = blankTo(ticket.getVisitStatus(), "").toUpperCase();
+            if ("DONE".equals(visitStatus)) {
+                return true;
+            }
+            if (StringUtils.hasText(ticket.getAiSatisfaction())) {
+                return true;
+            }
+        }
+        if (member == null) {
+            return false;
         }
         String code = member.getResultCode();
         return code != null && code.startsWith("TICKET_")

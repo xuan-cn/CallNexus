@@ -86,11 +86,11 @@ public class OutboundCallSessionCompletedListener implements CallSessionComplete
         String resultLabel = resultSuggestionService.resultLabel(resultCode);
         String causeLabel = resultSuggestionService.hangupCauseLabel(event.hangupCause());
         String categoryLabel = resultSuggestionService.failureCategoryLabel(failure.category());
-        String content = "自动外呼任务“" + task.getTaskName() + "”第" + attempt.getAttemptNo() + "次呼叫："
+        // 坐席侧跟进不写通话 UUID
+        String content = "自动回访任务“" + task.getTaskName() + "”第" + attempt.getAttemptNo() + "次呼叫："
             + resultLabel
             + (causeLabel == null ? "" : "，挂机原因：" + causeLabel)
-            + (categoryLabel == null ? "" : "，失败分类：" + categoryLabel)
-            + "，通话ID：" + event.businessCallId();
+            + (categoryLabel == null ? "" : "，失败分类：" + categoryLabel);
         customerService.recordOutboundResult(attempt.getCustomerId(), attempt.getId(), content,
             connected ? task.getConnectedTag() : task.getFailedTag());
     }

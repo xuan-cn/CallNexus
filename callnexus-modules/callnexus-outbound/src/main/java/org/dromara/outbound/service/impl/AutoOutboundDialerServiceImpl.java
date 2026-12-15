@@ -341,7 +341,7 @@ public class AutoOutboundDialerServiceImpl implements AutoOutboundDialerService 
             if (attempt != null && attempt.getCustomerId() != null && task != null
                 && !Boolean.FALSE.equals(task.getResultWritebackEnabled())) {
                 customerService.recordOutboundResult(attempt.getCustomerId(), attempt.getId(),
-                    "自动外呼任务“" + task.getTaskName() + "”呼叫提交失败：" + reason,
+                    "自动回访任务“" + task.getTaskName() + "”呼叫提交失败：" + sanitizeFollowUpReason(reason),
                     task.getFailedTag());
             }
         }
@@ -353,6 +353,29 @@ public class AutoOutboundDialerServiceImpl implements AutoOutboundDialerService 
     private int configInt(String key, int defaultValue) {
         Integer value = configService.getIntOrDefault(key, defaultValue);
         return value == null || value < 1 ? defaultValue : value;
+    }
+
+    /** 跟进记录只写业务可懂结论，密码/ESL 等运维细节不落库 */
+    private String sanitizeFollowUpReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            return "话务服务暂时不可用，请稍后重试或联系管理员";
+        }
+        String text = reason.trim();
+        if (text.contains("认证") || text.contains("密码") || text.toLowerCase().contains("auth")
+            || text.contains("-ERR invalid") || text.contains("ESL") || text.contains("命令执行失败")
+            || text.contains("连接话务服务") || text.contains("暂时不可用")) {
+            return "话务服务暂时不可用，请稍后重试或联系管理员";
+        }
+        // 去掉残留英文 / 运维字段
+        text = text.replaceAll("(?i)命令\\s*[=：:][^，；;]*", "")
+            .replaceAll("(?i)响应\\s*[=：:][^，；;]*", "")
+            .replaceAll("(?i)-ERR\\s+\\w+", "")
+            .replaceAll("(?i)\\bESL\\b", "")
+            .replaceAll("密码配置", "")
+            .replaceAll("话务节点", "")
+            .replaceAll("[，,；;]\\s*$", "")
+            .trim();
+        return text.isEmpty() ? "话务服务暂时不可用，请稍后重试或联系管理员" : text;
     }
 
     private static final class Counter {
