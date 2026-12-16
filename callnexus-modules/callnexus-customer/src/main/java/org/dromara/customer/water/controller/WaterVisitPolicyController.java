@@ -22,7 +22,12 @@ public class WaterVisitPolicyController {
     private final WaterVisitPolicyService visitPolicyService;
 
     @GetMapping
-    @SaCheckPermission(value = {"callcenter:water:biz-config", "callcenter:water:view", "callcenter:ticket:create"}, mode = SaMode.OR)
+    @SaCheckPermission(value = {
+        "callcenter:water:biz-config",
+        "callcenter:water:visit-conditions",
+        "callcenter:water:view",
+        "callcenter:ticket:create"
+    }, mode = SaMode.OR)
     public R<WaterVisitPolicyDtos.PolicyView> get() {
         return R.ok(visitPolicyService.getPolicy());
     }
@@ -31,5 +36,19 @@ public class WaterVisitPolicyController {
     @SaCheckPermission(value = {"callcenter:water:biz-config", "callcenter:water:config:edit"}, mode = SaMode.OR)
     public R<WaterVisitPolicyDtos.PolicyView> save(@Valid @RequestBody WaterVisitPolicyDtos.PolicySaveRequest request) {
         return R.ok(visitPolicyService.savePolicy(request));
+    }
+
+    /** 分流条件页：保存共用条件池（带添加人；总开关在回访分流页） */
+    @PutMapping("/conditions")
+    @SaCheckPermission(value = {
+        "callcenter:water:visit-conditions",
+        "callcenter:water:biz-config",
+        "callcenter:water:config:edit",
+        "callcenter:water:view",
+        "callcenter:ticket:create"
+    }, mode = SaMode.OR)
+    public R<WaterVisitPolicyDtos.PolicyView> saveConditions(
+        @Valid @RequestBody WaterVisitPolicyDtos.ConditionsSaveRequest request) {
+        return R.ok(visitPolicyService.saveConditions(request));
     }
 }

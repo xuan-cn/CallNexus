@@ -40,6 +40,13 @@ public class TicketPageQuery {
     /** 转办部门名称（报表下钻） */
     private String assignDeptName;
     /**
+     * 来电来源：USER | GOV_12345 | MEDIA | DEPT | 模板自定义文案；
+     * GOV / GOVERNMENT = 政府类（GOV_12345 / 12345 / 市政 / 政府）
+     */
+    private String callSource;
+    /** true=仅智能体生成工单（sourceType 以 AI 开头或已绑 AI 坐席） */
+    private Boolean aiSource;
+    /**
      * 二级当前节点：未推送|待签收|已签收|派工|进场|处理中|上报|办结|终止；
      * READY_CLOSE_VISIT=上报及以后（可办结/回访）
      */

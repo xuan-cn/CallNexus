@@ -101,8 +101,14 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .like(safeQuery.getAssignDeptName() != null && !safeQuery.getAssignDeptName().isBlank(), Ticket::getAssignDeptName, safeQuery.getAssignDeptName())
             .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
             .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd);
+        applyCallSourceFilter(wrapper, safeQuery.getCallSource());
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
         applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
+        if (Boolean.TRUE.equals(safeQuery.getAiSource())) {
+            wrapper.and(w -> w.likeRight(Ticket::getSourceType, "AI")
+                .or()
+                .isNotNull(Ticket::getAiAgentId));
+        }
         if (Boolean.TRUE.equals(safeQuery.getVisitOnly())) {
             wrapper.and(w -> w.in(Ticket::getVisitMode, List.of("MANUAL", "AI"))
                 .or()
@@ -877,6 +883,24 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return "NONE";
     }
 
+    private void applyCallSourceFilter(LambdaQueryWrapper<Ticket> wrapper, String callSource) {
+        if (callSource == null || callSource.isBlank()) {
+            return;
+        }
+        String source = callSource.trim();
+        if ("GOV".equalsIgnoreCase(source) || "GOVERNMENT".equalsIgnoreCase(source)) {
+            wrapper.and(w -> w.eq(Ticket::getCallSource, "GOV_12345")
+                .or()
+                .like(Ticket::getCallSource, "12345")
+                .or()
+                .like(Ticket::getCallSource, "市政")
+                .or()
+                .like(Ticket::getCallSource, "政府"));
+            return;
+        }
+        wrapper.eq(Ticket::getCallSource, source);
+    }
+
     private void applyTicketKindFilter(LambdaQueryWrapper<Ticket> wrapper, String ticketKind) {
         if (ticketKind == null || ticketKind.isBlank() || "ALL".equalsIgnoreCase(ticketKind)) {
             return;
@@ -997,8 +1021,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (ticket.getCallSource() == null || ticket.getCallSource().isBlank()) {
             ticket.setCallSource("USER");
         }
-        String source = ticket.getCallSource().toUpperCase();
-        if ("GOV_12345".equals(source) || "MEDIA".equals(source)) {
+        if (isPriorityCallSource(ticket.getCallSource())) {
             if (ticket.getAuditStatus() == null || ticket.getAuditStatus().isBlank()) {
                 ticket.setAuditStatus("PENDING");
             }
@@ -1024,6 +1047,22 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         // 简易自动回访开启时：创建即落智能体（前端漏传 NONE 也补上）
         applySimpleAutoCallbackIfNeeded(ticket);
         ticket.setVisitStatus(visitStatusFromMode(ticket.getVisitMode()));
+    }
+
+    /** 兼容系统码与模板自定义文案（市政府/12345/媒体等） */
+    private static boolean isPriorityCallSource(String callSource) {
+        if (callSource == null || callSource.isBlank()) {
+            return false;
+        }
+        String raw = callSource.trim();
+        String upper = raw.toUpperCase();
+        if ("GOV_12345".equals(upper) || "MEDIA".equals(upper)) {
+            return true;
+        }
+        return raw.contains("12345")
+            || raw.contains("媒体")
+            || raw.contains("市政")
+            || raw.contains("政府");
     }
 
     private String firstText(String preferred, String fallback) {
