@@ -22,6 +22,7 @@ import java.awt.Color;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -472,16 +473,52 @@ public class TicketPdfExportService {
     }
 
     private PDFont loadChineseFont(PDDocument document) throws IOException {
-        String[] candidates = {
-            "C:/Windows/Fonts/simhei.ttf",
-            "C:/Windows/Fonts/simkai.ttf",
-            "C:/Windows/Fonts/msyh.ttf",
-            "C:/Windows/Fonts/simsun.ttf",
-            "C:/Windows/Fonts/msyh.ttc",
-            "C:/Windows/Fonts/simsun.ttc"
-        };
         IOException last = null;
+        // Prefer bundled / mounted fonts so Linux containers work (Windows-only paths fail in Docker).
+        String[] classpathFonts = {
+            "/fonts/simhei.ttf",
+            "/fonts/NotoSansSC-Regular.otf",
+            "/fonts/NotoSansSC-Regular.ttf",
+            "/fonts/wqy-microhei.ttc"
+        };
+        for (String resource : classpathFonts) {
+            try (InputStream in = TicketPdfExportService.class.getResourceAsStream(resource)) {
+                if (in == null) {
+                    continue;
+                }
+                return PDType0Font.load(document, in);
+            } catch (IOException ex) {
+                last = ex;
+            }
+        }
+
+        List<String> candidates = new ArrayList<>();
+        String envFont = System.getenv("CALLNEXUS_PDF_FONT");
+        if (StringUtils.hasText(envFont)) {
+            candidates.add(envFont.trim());
+        }
+        String propFont = System.getProperty("callnexus.pdf.font");
+        if (StringUtils.hasText(propFont)) {
+            candidates.add(propFont.trim());
+        }
+        candidates.add("/callnexus/server/fonts/simhei.ttf");
+        candidates.add("/usr/share/fonts/callnexus/simhei.ttf");
+        candidates.add("/usr/share/fonts/truetype/callnexus/simhei.ttf");
+        candidates.add("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
+        candidates.add("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc");
+        candidates.add("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc");
+        candidates.add("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc");
+        candidates.add("C:/Windows/Fonts/simhei.ttf");
+        candidates.add("C:/Windows/Fonts/simkai.ttf");
+        candidates.add("C:/Windows/Fonts/msyh.ttf");
+        candidates.add("C:/Windows/Fonts/simsun.ttf");
+        candidates.add("C:/Windows/Fonts/msyh.ttc");
+        candidates.add("C:/Windows/Fonts/simsun.ttc");
+
         for (String path : candidates) {
+            if (!StringUtils.hasText(path)) {
+                continue;
+            }
             File file = new File(path);
             if (!file.isFile()) {
                 continue;
@@ -492,7 +529,7 @@ public class TicketPdfExportService {
                 last = ex;
             }
         }
-        throw new IOException("未找到可用中文字体", last);
+        throw new IOException("\u672a\u627e\u5230\u53ef\u7528\u4e2d\u6587\u5b57\u4f53", last);
     }
 
     private static List<String> wrap(PDFont font, float size, String text, float maxWidth) throws IOException {
