@@ -1,8 +1,6 @@
 package org.dromara.ai.event;
 
-/**
- * 智能体工单草稿进入待审核时的站内通知（事务提交后广播）。
- */
+/** Notice when AI ticket draft is ready for review (after commit). */
 public record AiTicketDraftReadyNoticeEvent(
     Long draftId,
     String title,

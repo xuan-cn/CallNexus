@@ -1,8 +1,6 @@
 package org.dromara.customer.ticket.event;
 
-/**
- * 工单创建成功后的站内通知事件（事务提交后广播）。
- */
+/** In-app notice event after ticket create commit. */
 public record TicketCreatedNoticeEvent(
     Long ticketId,
     String ticketNo,

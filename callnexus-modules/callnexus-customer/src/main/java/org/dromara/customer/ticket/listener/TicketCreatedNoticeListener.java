@@ -12,9 +12,7 @@ import org.springframework.util.StringUtils;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/**
- * 新工单站内通知：在线坐席通过 SSE 收到铃铛提醒。
- */
+/** SSE notice when a new ticket is created. ASCII-only source. */
 @Slf4j
 @Component
 public class TicketCreatedNoticeListener {
@@ -28,7 +26,7 @@ public class TicketCreatedNoticeListener {
             String ticketNo = StringUtils.hasText(event.ticketNo()) ? event.ticketNo().trim() : String.valueOf(event.ticketId());
             String kindLabel = kindLabel(event.ticketKind());
             String categoryPart = categoryPart(event.bizCategory(), event.bizTopic());
-            String message = "新工单 " + ticketNo + "（" + kindLabel + "）" + categoryPart;
+            String message = "\u65b0\u5de5\u5355 " + ticketNo + "\uff08" + kindLabel + "\uff09" + categoryPart;
 
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("type", "TICKET_CREATED");
@@ -44,29 +42,29 @@ public class TicketCreatedNoticeListener {
 
             SseMessageUtils.publishAll(JsonUtils.toJsonString(payload));
         } catch (Exception exception) {
-            log.warn("发送新工单站内通知失败，ticketId={}", event.ticketId(), exception);
+            log.warn("send ticket-created notice failed, ticketId={}", event.ticketId(), exception);
         }
     }
 
     private static String kindLabel(String ticketKind) {
         String key = ticketKind == null ? "" : ticketKind.trim().toLowerCase();
         if ("simple".equals(key) || "feedback".equals(key)) {
-            return "简易工单";
+            return "\u7b80\u6613\u5de5\u5355";
         }
-        return "正式工单";
+        return "\u6b63\u5f0f\u5de5\u5355";
     }
 
     private static String categoryPart(String bizCategory, String bizTopic) {
         String category = bizCategory == null ? "" : bizCategory.trim();
         String topic = bizTopic == null ? "" : bizTopic.trim();
         if (!category.isEmpty() && !topic.isEmpty()) {
-            return " · " + category + "/" + topic;
+            return " \u00b7 " + category + "/" + topic;
         }
         if (!category.isEmpty()) {
-            return " · " + category;
+            return " \u00b7 " + category;
         }
         if (!topic.isEmpty()) {
-            return " · " + topic;
+            return " \u00b7 " + topic;
         }
         return "";
     }

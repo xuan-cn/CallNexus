@@ -316,8 +316,7 @@ public class AiTicketDraftGenerator {
         publishAfterCommit(task.getBusinessCallId(), response(saved));
         publishDraftReadyNotice(saved);
     }
-
-    /** 待审/低置信草稿通知坐席去「智能体草稿」处理；已自动建单的不弹 */
+    /** Notify agents when draft is pending review; skip if already created. */
     private void publishDraftReadyNotice(AiTicketDraft draft) {
         if (draft == null || draft.getId() == null || draft.getFormalTicketId() != null) {
             return;

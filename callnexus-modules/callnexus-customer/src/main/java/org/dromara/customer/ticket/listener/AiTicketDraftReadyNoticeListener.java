@@ -12,9 +12,7 @@ import org.springframework.util.StringUtils;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/**
- * 智能体草稿待审站内通知：在线坐席 SSE 铃铛提醒，引导去「智能体草稿」处理。
- */
+/** SSE notice for pending AI ticket drafts. */
 @Slf4j
 @Component
 public class AiTicketDraftReadyNoticeListener {
@@ -25,12 +23,12 @@ public class AiTicketDraftReadyNoticeListener {
             return;
         }
         try {
-            String title = StringUtils.hasText(event.title()) ? event.title().trim() : ("草稿#" + event.draftId());
+            String title = StringUtils.hasText(event.title()) ? event.title().trim() : ("draft#" + event.draftId());
             String phone = StringUtils.hasText(event.callerNumber()) ? event.callerNumber().trim() : "";
             String statusLabel = statusLabel(event.status());
-            String message = "新智能体草稿待处理：" + title
-                + (phone.isEmpty() ? "" : "（" + phone + "）")
-                + " · " + statusLabel;
+            String message = "\u65b0\u667a\u80fd\u4f53\u8349\u7a3f\u5f85\u5904\u7406\uff1a" + title
+                + (phone.isEmpty() ? "" : "\uff08" + phone + "\uff09")
+                + " \u00b7 " + statusLabel;
 
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("type", "AI_TICKET_DRAFT_READY");
@@ -45,16 +43,16 @@ public class AiTicketDraftReadyNoticeListener {
 
             SseMessageUtils.publishAll(JsonUtils.toJsonString(payload));
         } catch (Exception exception) {
-            log.warn("发送智能体草稿站内通知失败，draftId={}", event.draftId(), exception);
+            log.warn("send AI draft notice failed, draftId={}", event.draftId(), exception);
         }
     }
 
     private static String statusLabel(String status) {
         String key = status == null ? "" : status.trim().toUpperCase();
         return switch (key) {
-            case "LOW_CONFIDENCE" -> "低置信度";
-            case "PENDING_REVIEW" -> "待审核";
-            default -> "待处理";
+            case "LOW_CONFIDENCE" -> "\u4f4e\u7f6e\u4fe1\u5ea6";
+            case "PENDING_REVIEW" -> "\u5f85\u5ba1\u6838";
+            default -> "\u5f85\u5904\u7406";
         };
     }
 }

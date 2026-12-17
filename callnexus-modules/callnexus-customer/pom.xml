@@ -52,6 +52,10 @@
             <artifactId>poi-ooxml</artifactId>
         </dependency>
         <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+        </dependency>
+        <dependency>
             <groupId>org.dromara</groupId>
             <artifactId>callnexus-call</artifactId>
         </dependency>

@@ -12,24 +12,19 @@ import org.springframework.util.StringUtils;
 
 import java.util.Date;
 
-/**
- * 工单认领：先进处理页占用，关键写操作互斥。
- */
+/** Ticket claim lock for process-page write mutual exclusion. ASCII-only source. */
 @Service
 @RequiredArgsConstructor
 public class TicketClaimService {
 
     private final TicketMapper ticketMapper;
 
-    /**
-     * 当前用户尝试认领：无人占用则占用；本人已占用则刷新；他人已占用则保持原状。
-     */
     @Transactional(rollbackFor = Exception.class)
     public Ticket claim(Long ticketId) {
         Ticket ticket = requireTicket(ticketId);
         Long userId = LoginHelper.getUserId();
         if (userId == null) {
-            throw new ServiceException("请先登录后再处理工单");
+            throw new ServiceException("\u8bf7\u5148\u767b\u5f55\u540e\u518d\u5904\u7406\u5de5\u5355");
         }
         if (ticket.getClaimUserId() != null && ticket.getClaimUserId().equals(userId)) {
             return ticket;
@@ -55,20 +50,22 @@ public class TicketClaimService {
 
     public void assertWritable(Ticket ticket) {
         if (ticket == null) {
-            throw new ServiceException("工单不存在");
+            throw new ServiceException("\u5de5\u5355\u4e0d\u5b58\u5728");
         }
         Long userId = LoginHelper.getUserId();
         if (userId == null) {
-            throw new ServiceException("请先登录后再操作工单");
+            throw new ServiceException("\u8bf7\u5148\u767b\u5f55\u540e\u518d\u64cd\u4f5c\u5de5\u5355");
         }
         if (ticket.getClaimUserId() == null) {
-            // 未认领时，写操作顺带占用，避免绕过处理页
             claim(ticket.getId());
             return;
         }
         if (!ticket.getClaimUserId().equals(userId)) {
-            String who = StringUtils.hasText(ticket.getClaimUserName()) ? ticket.getClaimUserName() : "其他坐席";
-            throw new ServiceException("工单已被「" + who + "」认领处理，您当前为只读");
+            String who = StringUtils.hasText(ticket.getClaimUserName())
+                ? ticket.getClaimUserName()
+                : "\u5176\u4ed6\u5750\u5e2d";
+            throw new ServiceException(
+                "\u5de5\u5355\u5df2\u88ab\u300c" + who + "\u300d\u8ba4\u9886\u5904\u7406\uff0c\u60a8\u5f53\u524d\u4e3a\u53ea\u8bfb");
         }
     }
 
@@ -82,11 +79,11 @@ public class TicketClaimService {
 
     private Ticket requireTicket(Long ticketId) {
         if (ticketId == null) {
-            throw new ServiceException("工单不存在");
+            throw new ServiceException("\u5de5\u5355\u4e0d\u5b58\u5728");
         }
         Ticket ticket = ticketMapper.selectById(ticketId);
         if (ticket == null) {
-            throw new ServiceException("工单不存在");
+            throw new ServiceException("\u5de5\u5355\u4e0d\u5b58\u5728");
         }
         return ticket;
     }
@@ -101,6 +98,6 @@ public class TicketClaimService {
             // fall through
         }
         String username = LoginHelper.getUsername();
-        return StringUtils.hasText(username) ? username : "坐席";
+        return StringUtils.hasText(username) ? username : "\u5750\u5e2d";
     }
 }
