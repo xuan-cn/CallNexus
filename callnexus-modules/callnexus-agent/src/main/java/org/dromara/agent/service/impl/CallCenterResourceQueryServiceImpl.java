@@ -45,10 +45,16 @@ public class CallCenterResourceQueryServiceImpl implements CallCenterResourceQue
 
     @Override
     public QueueInfo findQueueByCode(String queueCodeWithProfile, Long nodeId) {
+        return findQueueByCode(queueCodeWithProfile, nodeId, null);
+    }
+
+    @Override
+    public QueueInfo findQueueByCode(String queueCodeWithProfile, Long nodeId, String tenantId) {
         if (queueCodeWithProfile == null || queueCodeWithProfile.isBlank() || nodeId == null) return null;
         String queueCode = stripProfile(queueCodeWithProfile);
         return TenantHelper.ignore(() -> {
             CallQueue queue = callQueueMapper.selectOne(new LambdaQueryWrapper<CallQueue>()
+                .eq(tenantId != null, CallQueue::getTenantId, tenantId)
                 .eq(CallQueue::getQueueCode, queueCode)
                 .eq(CallQueue::getEnabled, true)
                 .last("limit 1"));

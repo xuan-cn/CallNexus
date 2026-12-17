@@ -225,8 +225,12 @@ public class QueueEventApplicationServiceImpl implements QueueEventApplicationSe
             return;
         }
         Long queueId = longValue(event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_IVR_QUEUE_ID));
-        if (queueId == null) {
-            // 普通队列路由已经通过 QueueEntrySignalEvent 记录；这里只补 IVR 节点明确携带的队列 ID。
+        // AI 转人工先关闭 AI，再通过 inline callcenter 直接进队，没有 IVR 队列 ID。
+        String applicationData = firstNonBlank(event.headers().get(EslHeaders.APPLICATION_DATA),
+            event.headers().get(EslHeaders.VARIABLE_CURRENT_APPLICATION_DATA));
+        if (queueId == null && (!"false".equalsIgnoreCase(event.headers().get(EslHeaders.VARIABLE_CALLNEXUS_AI_ACTIVE))
+            || StringUtils.isBlank(applicationData))) {
+            // 普通队列路由已通过 QueueEntrySignalEvent 记录。
             return;
         }
         Long sessionId = TenantHelper.ignore(() -> resolveSessionIdByChannelUuid(event.uuid()));
@@ -235,8 +239,8 @@ public class QueueEventApplicationServiceImpl implements QueueEventApplicationSe
             sessionId = TenantHelper.ignore(() -> resolveSessionIdByBusinessCallId(businessCallId));
         }
         if (sessionId == null) {
-            log.warn("IVR 执行 callcenter 时未找到业务通话，无法记录入队，uuid={}，queueId={}",
-                event.uuid(), queueId);
+            log.warn("执行 callcenter 时未找到业务通话，无法记录入队，uuid={}，queueId={}，target={}",
+                event.uuid(), queueId, applicationData);
             return;
         }
         Long finalSessionId = sessionId;
@@ -244,20 +248,21 @@ public class QueueEventApplicationServiceImpl implements QueueEventApplicationSe
         if (session == null || StringUtils.isBlank(session.getTenantId())) {
             return;
         }
-        TenantHelper.dynamic(session.getTenantId(), () -> persistExecuteQueueEntry(
-            event, finalSessionId, queueId));
+        TenantHelper.dynamic(session.getTenantId(), () -> {
+            var queue = queueId != null ? resourceQueryService.findQueueById(queueId, event.nodeId())
+                : resourceQueryService.findQueueByCode(applicationData, event.nodeId(), session.getTenantId());
+            if (queue == null) {
+                log.warn("执行 callcenter 时未找到可用队列，nodeId={}，queueId={}，target={}",
+                    event.nodeId(), queueId, applicationData);
+                return;
+            }
+            persistExecuteQueueEntry(event, finalSessionId, queue, applicationData,
+                queueId == null ? "ai_transfer" : "esl_channel_execute");
+        });
     }
 
-    private void persistExecuteQueueEntry(TelephonyEvent event, Long sessionId, Long queueId) {
-        CallCenterResourceQueryService.QueueInfo queue = resourceQueryService.findQueueById(queueId, event.nodeId());
-        if (queue == null) {
-            log.warn("IVR 执行 callcenter 时未找到可用队列，已跳过入队记录，nodeId={}，queueId={}",
-                event.nodeId(), queueId);
-            return;
-        }
-        String applicationData = firstNonBlank(
-            event.headers().get(EslHeaders.APPLICATION_DATA),
-            event.headers().get(EslHeaders.VARIABLE_CURRENT_APPLICATION_DATA));
+    private void persistExecuteQueueEntry(TelephonyEvent event, Long sessionId,
+                                          CallCenterResourceQueryService.QueueInfo queue, String applicationData, String source) {
         appendQueueTimelineEvent(
             sessionId,
             event.uuid(),
@@ -265,10 +270,10 @@ public class QueueEventApplicationServiceImpl implements QueueEventApplicationSe
             "QUEUE_IN",
             queue.queueName() != null ? queue.queueName() + "（" + queue.queueCode() + "）" : applicationData,
             null,
-            buildQueueEntryMetadata(queue, event.nodeId(), "esl_channel_execute")
+            buildQueueEntryMetadata(queue, event.nodeId(), source)
         );
-        log.info("由 CHANNEL_EXECUTE 记录 IVR 进入队列事件，sessionId={}，queueId={}，queueCode={}",
-            sessionId, queue.queueId(), queue.queueCode());
+        log.info("由 CHANNEL_EXECUTE 记录进入队列事件，source={}，sessionId={}，queueId={}，queueCode={}",
+            source, sessionId, queue.queueId(), queue.queueCode());
     }
 
     // ==================== ESL CHANNEL_BRIDGE 路径：记录坐席接听 ====================

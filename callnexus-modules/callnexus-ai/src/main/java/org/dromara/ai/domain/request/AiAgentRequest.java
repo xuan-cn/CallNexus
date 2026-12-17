@@ -25,7 +25,7 @@ public class AiAgentRequest {
     @Min(0) private Long guidedHandoffMediaId;
     @Size(max = 2000) private String guidedHandoffPhrases;
     @Size(max = 2000) private String guidedHandoffGuidance;
-    @Size(max = 4000) private String guidedBusinessPrompt;
+    private String guidedBusinessPrompt;
     @Size(max = 1000) private String guidedConfirmationPhrases;
     private String guidedTicketCreationMode;
     private Boolean guidedConsultationAutoCreate;

@@ -422,7 +422,7 @@ public class AiRealtimeMrcpEventService {
         boolean onset = detectedSpeech && "begin-speaking".equalsIgnoreCase(speechType);
         boolean fast = "SENSITIVE".equals(runtime.bargeInMode);
         if (detectedSpeech && !onset && !hasSpeechContent(recognized)) recognized = null;
-        if (!onset && StringUtils.isNotBlank(recognized) && !runtime.claimRecognitionEvent(recognitionEventId)) return;
+        if (detectedSpeech && !onset && !runtime.claimRecognitionEvent(recognitionEventId)) return;
         if (onset && runtime.waitingSpeakComplete.get()) runtime.playbackOnset.set(true);
         if (detectedSpeech && (onset ? fast : StringUtils.isNotBlank(recognized))) {
             ActiveSpeak interrupt = null;
@@ -463,7 +463,6 @@ public class AiRealtimeMrcpEventService {
         }
         if (detectedSpeech && StringUtils.isBlank(result)) {
             runtime.asrFaultWatch.set(null);
-            if (!runtime.claimRecognitionEvent(recognitionEventId)) return;
             boolean failure = isExplicitAsrFailure(headers);
             if (runtime.recognizing.get() && failure && handoffOnVoiceFault(runtime, "ASR_ERROR")) return;
             if (ignorePlaybackEmpty(runtime.waitingSpeakComplete.get(), playbackOnset, failure)
@@ -471,7 +470,7 @@ public class AiRealtimeMrcpEventService {
                 if (runtime.recognizing.compareAndSet(true, false)) {
                     log.info("AI UniMRCP 播报探听为空，不计入沉默次数，businessCallId={}，mode={}",
                         runtime.businessCallId, runtime.bargeInMode);
-                    scheduleRecognizeRetry(runtime);
+                    schedulePlaybackProbeRetry(runtime);
                 }
                 return;
             }
@@ -658,6 +657,21 @@ public class AiRealtimeMrcpEventService {
         return false;
     }
 
+    private void schedulePlaybackProbeRetry(RuntimeSession runtime) {
+        long generation = runtime.turnGeneration.get();
+        scheduler.schedule(() -> TenantHelper.dynamic(runtime.tenantId, () -> {
+            if (!isInputTaskCurrent(runtime, generation) || runtime.recognizing.get()
+                || runtime.guidedHandoffInProgress.get() || runtime.digitCollection.get() != null) return;
+            ActiveSpeak active = runtime.activeSpeak.get();
+            if (active != null && bargeInAllowed(runtime, active)) {
+                tryRecognizeDuringPlayback(runtime, active.opening());
+            } else if (!runtime.waitingSpeakComplete.get()) {
+                // 播报可能已自然结束；只在已经进入 LISTENING 时补收音，不改变会话状态。
+                tryRecognize(runtime);
+            }
+        }), Instant.now().plusMillis(properties.getUnimrcp().getRecognizeRetryDelayMs()));
+    }
+
     private void scheduleRecognizeRetry(RuntimeSession runtime) {
         if (runtime.closed.get()) {
             return;
@@ -669,8 +683,7 @@ public class AiRealtimeMrcpEventService {
                     if (active != null) {
                         tryRecognizeDuringPlayback(runtime, active.opening());
                     }
-                } else if (!runtime.waitingSpeakComplete.get() && !runtime.recognizing.get()
-                    && !runtime.turnInProgress.get() && runtime.digitCollection.get() == null) {
+                } else {
                     resumeListening(runtime);
                 }
             }
@@ -1646,7 +1659,8 @@ public class AiRealtimeMrcpEventService {
         String reply = retained
             ? (runtime.guidedTicketCreated ? "好的，已为您登记工单。" : "好的，已记录您确认的信息，接下来由工作人员审核。")
             : "暂时无法保存登记信息，也未能转接人工，请稍后重试。";
-        if (runtime.guidedTicketCreated) {
+        // 客户已完成确认，保存待审核草稿也应按登记结束策略收尾。
+        if (retained) {
             reply = planClosing(runtime, turn, reply, runtime.callPolicy.ticket(), false, runtime.callPolicy.retries());
         }
         replyGuided(runtime, turn, reply);

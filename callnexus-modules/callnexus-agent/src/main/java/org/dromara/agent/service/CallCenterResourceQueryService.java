@@ -18,6 +18,9 @@ public interface CallCenterResourceQueryService {
      */
     QueueInfo findQueueByCode(String queueCodeWithProfile, Long nodeId);
 
+    /** 已关联业务通话时，按通话所属租户限制同名队列。 */
+    QueueInfo findQueueByCode(String queueCodeWithProfile, Long nodeId, String tenantId);
+
     /**
      * 根据队列 ID 查询队列信息，用于已知 handling_queue_id 时回查话后整理时长等参数。
      */
