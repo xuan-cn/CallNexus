@@ -60,3 +60,9 @@ nbdist/
 /scripts/
 /ha/
 /tmp_*.py
+
+# Local PDF CJK fonts (do not commit proprietary/system fonts)
+**/src/main/resources/fonts/*.ttf
+**/src/main/resources/fonts/*.otf
+**/src/main/resources/fonts/*.ttc
+
