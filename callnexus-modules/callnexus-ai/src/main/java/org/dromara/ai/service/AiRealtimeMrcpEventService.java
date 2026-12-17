@@ -1656,7 +1656,9 @@ public class AiRealtimeMrcpEventService {
         boolean retained = retainGuidedDraft(runtime, GuidedDraftTrigger.CONFIRMED);
         if (!retained && guidedHandoff(runtime, "GUIDED_DRAFT_UNAVAILABLE")) return;
         if (!isInputTaskCurrent(runtime, generation)) return;
-        String reply = retained
+        String reply = runtime.guidedAnalysisPending
+            ? "好的，您确认的信息已保存，稍后会进一步核对。"
+            : retained
             ? (runtime.guidedTicketCreated ? "好的，已为您登记工单。" : "好的，已记录您确认的信息，接下来由工作人员审核。")
             : "暂时无法保存登记信息，也未能转接人工，请稍后重试。";
         // 客户已完成确认，保存待审核草稿也应按登记结束策略收尾。
@@ -1689,6 +1691,7 @@ public class AiRealtimeMrcpEventService {
                 : guidedDraftService.retain(setup, runtime.businessCallId, runtime.agentId, trigger == GuidedDraftTrigger.CONFIRMED);
             if (draft == null) return false;
             setup.intake().markSaved();
+            runtime.guidedAnalysisPending = draft.isAnalysisPending();
             if (trigger != GuidedDraftTrigger.REVIEW) {
                 Long ticketId = trigger == GuidedDraftTrigger.HANGUP ? guidedDraftService.attemptHangupAutoCreation(draft)
                     : guidedDraftService.attemptConfirmedAutoCreation(draft);
@@ -1945,6 +1948,8 @@ public class AiRealtimeMrcpEventService {
                 variables.put("customer.id", customer.getCustomerId());
             }
             putIfNotBlank(variables, "customer.name", customer.getCustomerName());
+            putIfNotBlank(variables, "callback.title", customer.getCallbackTitle());
+            putIfNotBlank(variables, "callback.content", customer.getCallbackContent());
             appendCustomerFormVariables(variables, customer.getFormData());
             if (customer.getOutboundTaskId() != null) {
                 variables.put("outbound.taskId", customer.getOutboundTaskId());
@@ -4439,6 +4444,7 @@ public class AiRealtimeMrcpEventService {
         final GuidedClosing closing = new GuidedClosing();
         final AtomicReference<GuidedClosing.Plan> endingMedia = new AtomicReference<>();
         boolean guidedTicketCreated;
+        boolean guidedAnalysisPending;
         boolean inbound;
         String inboundCaller;
         boolean consultationAutoCreate;

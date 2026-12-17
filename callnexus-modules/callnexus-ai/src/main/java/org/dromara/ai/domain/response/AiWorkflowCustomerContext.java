@@ -13,4 +13,6 @@ public class AiWorkflowCustomerContext {
     private String outboundTaskName;
     private Long outboundMemberId;
     private Integer outboundAttemptCount;
+    private String callbackTitle;
+    private String callbackContent;
 }

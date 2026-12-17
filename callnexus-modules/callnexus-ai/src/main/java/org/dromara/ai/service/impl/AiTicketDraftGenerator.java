@@ -12,6 +12,7 @@ import org.dromara.ai.service.AiTicketBusinessContextProvider;
 import org.dromara.ai.service.AiTicketPromptProtocol;
 import org.dromara.ai.service.AiTicketSampleClassificationService;
 import org.dromara.ai.service.AiAgentAssistStreamService;
+import org.dromara.ai.service.GuidedVoiceDraftService;
 import org.dromara.ai.domain.response.AiTicketDraftResponse;
 import org.dromara.ai.service.model.AiTicketModelOutput;
 import org.dromara.ai.service.model.AiTicketTemplateContext;
@@ -53,6 +54,7 @@ public class AiTicketDraftGenerator {
     private final AiTicketDraftAuditMapper auditMapper;
     private final ObjectProvider<AiTicketBusinessContextProvider> contextProviders;
     private final AiTicketSampleClassificationService sampleClassification;
+    private final GuidedVoiceDraftService guidedDrafts;
 
     @Transactional(rollbackFor = Exception.class)
     public void generate(AiTicketDraftTask task) {
@@ -164,15 +166,113 @@ public class AiTicketDraftGenerator {
         }
     }
 
-    private void classifyGuidedDraft(AiTicketDraftTask task) {
+    private AiTicketDraft pendingGuidedDraft(AiTicketDraftTask task) {
         var draft = draftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getSourceCallId, task.getBusinessCallId())
+            .eq(AiTicketDraft::getAiAgentId, task.getAiAgentId())
             .eq(AiTicketDraft::getPolicyId, GuidedIntake.DRAFT_POLICY_ID).last("LIMIT 1"));
-        var context = contextProviders.getIfAvailable();
-        if (draft == null || context == null || !"PENDING_REVIEW".equals(draft.getStatus())
+        if (draft == null || !"PENDING_REVIEW".equals(draft.getStatus())
             || !Integer.valueOf(0).equals(draft.getVersion())) {
             throw new SkipGenerationException("草稿已变更或进入审核，跳过后台分类");
         }
+        return draft;
+    }
+
+    // 模型请求不占用建单事务；写回时重新校验草稿状态和版本。
+    public GuidedTicketAnalysis.Result prepareGuidedAnalysis(AiTicketDraftTask task) {
+        var draft = pendingGuidedDraft(task);
+        var session = voiceSession(task.getBusinessCallId());
+        if (session != null && session.getEndedAt() == null && task.getCreateTime() != null
+            && task.getCreateTime().toInstant().plus(java.time.Duration.ofHours(6)).isAfter(java.time.Instant.now())) return null;
+        try {
+            if (session == null || session.getEndedAt() == null || !task.getAiAgentId().equals(session.getAiAgentId())) {
+                throw new ServiceException("通话结束状态未确认");
+            }
+            var agent = agentMapper.selectById(task.getAiAgentId());
+            if (agent == null || !Boolean.TRUE.equals(agent.getEnabled()) || !Boolean.TRUE.equals(agent.getGuidedServiceEnabled())
+                || agent.getTicketAnalysisModelId() == null) throw new ServiceException("未启用工单分析");
+            var template = contextProviders.getObject().load(draft.getTicketTemplateId(), draft.getCallerNumber());
+            var transcript = transcript(task);
+            var segments = finalSegments(transcript);
+            var lines = segments.stream().filter(s -> "客户".equals(speaker(s.getSpeaker())))
+                .map(AiCallTranscriptSegment::getTextContent).filter(StringUtils::isNotBlank).toList();
+            if (lines.isEmpty()) throw new ServiceException("缺少客户转写");
+            Map<String, Object> fields = JsonUtils.parseMap(draft.getFormDataJson());
+            String input = JsonUtils.toJsonString(Map.of("title", Objects.toString(draft.getTitle(), ""),
+                "summary", Objects.toString(draft.getSummary(), ""), "formData", fields,
+                "ticketKind", Objects.toString(draft.getTicketKind(), ""), "conversation", conversation(transcript, segments)));
+            var result = analyze(agent, "GUIDED_TICKET_ANALYSIS", List.of(
+                new ChatMessage("system", "业务口径（仅参考分类和填写规则）：\n" + Objects.toString(agent.getGuidedBusinessPrompt(), "")
+                    + "\n模板：" + templateSchema(template) + "\n" + GuidedTicketAnalysis.PROMPT),
+                new ChatMessage("user", input)));
+            String content = result.content();
+            int start = content.indexOf('{');
+            int end = content.lastIndexOf('}');
+            if (start < 0 || end <= start) throw new ServiceException("话后分析未返回有效 JSON");
+            var json = JsonUtils.getObjectMapper().readTree(content.substring(start, end + 1));
+            return GuidedTicketAnalysis.merge(json, template, fields, draft.getTicketKind(), lines);
+        } catch (Exception ex) {
+            log.warn("办事分析未完成，保留原草稿，draftId={}，errorType={}", draft.getId(), ex.getClass().getSimpleName());
+            return new GuidedTicketAnalysis.Result(draft.getTitle(), draft.getSummary(), draft.getTicketKind(),
+                readMap(draft.getFormDataJson()), "话后分析不可用，已保留原始采集内容，请人工审核");
+        }
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void applyGuidedAnalysis(AiTicketDraftTask task, GuidedTicketAnalysis.Result result) {
+        var draft = pendingGuidedDraft(task);
+        var context = contextProviders.getObject();
+        if (context.hasFormalTicket(task.getBusinessCallId())) throw new SkipGenerationException("本次通话已建单");
+        var template = context.load(draft.getTicketTemplateId(), draft.getCallerNumber());
+        var fields = sampleClassification.fields(context, draft.getTicketTemplateId(), template);
+        var values = new LinkedHashMap<>(result.fields());
+        if (result.review() == null) {
+            GuidedTicketAnalysis.syncDescription(template, values, draft.getSummary(), result.summary());
+        }
+        var evidence = new ArrayList<Map<String, Object>>();
+        if (fields != null) {
+            var sample = sampleClassification.classify(context, draft.getTicketTemplateId(), template, fields,
+                result.summary(), draft.getCallerNumber());
+            evidence.add(sample.evidence());
+            var original = readMap(draft.getFormDataJson());
+            if (!original.containsKey(fields.categoryField()) && !original.containsKey(fields.topicField())) {
+                values.putAll(sample.values());
+            }
+        }
+        Set<String> missing = new LinkedHashSet<>(readList(draft.getMissingFieldsJson()));
+        template.fields().stream().filter(AiTicketTemplateContext.Field::required)
+            .map(AiTicketTemplateContext.Field::code).forEach(missing::add);
+        missing.removeIf(code -> !empty(values.get(code)));
+        String review = result.review();
+        if (!incompatibleSelections(template, values).isEmpty()) review = "分类依赖不匹配，需人工核验";
+        int saved = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
+            .eq(AiTicketDraft::getId, draft.getId()).eq(AiTicketDraft::getVersion, 0)
+            .eq(AiTicketDraft::getStatus, "PENDING_REVIEW")
+            .set(AiTicketDraft::getTitle, result.title()).set(AiTicketDraft::getSummary, result.summary())
+            .set(AiTicketDraft::getTicketKind, result.kind()).set(AiTicketDraft::getFailureReason, review)
+            .set(AiTicketDraft::getFormDataJson, JsonUtils.toJsonString(values))
+            .set(AiTicketDraft::getMissingFieldsJson, JsonUtils.toJsonString(missing))
+            .set(AiTicketDraft::getEvidenceJson, JsonUtils.toJsonString(evidence))
+            .setSql("version = version + 1"));
+        if (saved != 1) throw new SkipGenerationException("草稿已变更，未覆盖人工结果");
+        var current = draftMapper.selectById(draft.getId());
+        audit(draft.getId(), "GUIDED_ANALYSIS", draft, current, review == null ? "话后工单分析完成" : review);
+        if (review == null && !GuidedVoiceDraftService.REVIEW_RETAIN.equals(task.getTriggerType())) {
+            var view = response(current);
+            switch (task.getTriggerType()) {
+                case GuidedVoiceDraftService.CONFIRMED_RETAIN -> guidedDrafts.attemptConfirmedAutoCreation(view);
+                case AiTicketAutoCreationService.HANGUP_RETAIN -> guidedDrafts.attemptHangupAutoCreation(view);
+                case AiTicketAutoCreationService.CONSULTATION_RETAIN -> guidedDrafts.attemptConsultationAutoCreation(view);
+                default -> throw new SkipGenerationException("未知的办事分析来源");
+            }
+        }
+        publishAfterCommit(task.getBusinessCallId(), response(draftMapper.selectById(draft.getId())));
+    }
+
+    private void classifyGuidedDraft(AiTicketDraftTask task) {
+        var draft = pendingGuidedDraft(task);
+        var context = contextProviders.getIfAvailable();
+        if (context == null) throw new SkipGenerationException("工单业务上下文提供器未加载");
         var template = context.load(draft.getTicketTemplateId(), null);
         var fields = sampleClassification.fields(context, draft.getTicketTemplateId(), template);
         if (fields == null) throw new SkipGenerationException("当前模板未启用样本分类");
@@ -336,6 +436,7 @@ public class AiTicketDraftGenerator {
         response.setStatus(value.getStatus());
         response.setConfidence(value.getConfidence());
         response.setTitle(value.getTitle());
+        response.setTicketKind(value.getTicketKind());
         response.setSummary(value.getSummary());
         response.setFormData(readMap(value.getFormDataJson()));
         response.setMissingFields(readList(value.getMissingFieldsJson()));
@@ -472,10 +573,17 @@ public class AiTicketDraftGenerator {
     }
 
     private String conversation(AiCallTranscript transcript) {
-        List<AiCallTranscriptSegment> segments = segmentMapper.selectList(new LambdaQueryWrapper<AiCallTranscriptSegment>()
+        return conversation(transcript, finalSegments(transcript));
+    }
+
+    private List<AiCallTranscriptSegment> finalSegments(AiCallTranscript transcript) {
+        return segmentMapper.selectList(new LambdaQueryWrapper<AiCallTranscriptSegment>()
             .eq(AiCallTranscriptSegment::getTranscriptId, transcript.getId())
             .eq(AiCallTranscriptSegment::getFinalResult, true)
             .orderByAsc(AiCallTranscriptSegment::getSentenceIndex).orderByAsc(AiCallTranscriptSegment::getMessageTime));
+    }
+
+    private String conversation(AiCallTranscript transcript, List<AiCallTranscriptSegment> segments) {
         if (segments.isEmpty()) return transcript.getFullText();
         return segments.stream().map(segment -> speaker(segment.getSpeaker()) + "：" + segment.getTextContent())
             .reduce((left, right) -> left + "\n" + right).orElse(transcript.getFullText());

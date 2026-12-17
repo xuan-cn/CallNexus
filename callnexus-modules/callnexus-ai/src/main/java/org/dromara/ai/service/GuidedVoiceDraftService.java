@@ -27,6 +27,14 @@ import java.util.Set;
 @RequiredArgsConstructor
 @Slf4j
 public class GuidedVoiceDraftService {
+    public static final String CONFIRMED_RETAIN = "GUIDED_CONFIRMED_RETAIN";
+    public static final String REVIEW_RETAIN = "GUIDED_RETAIN";
+
+    public static boolean analysisTrigger(String trigger) {
+        return REVIEW_RETAIN.equals(trigger) || CONFIRMED_RETAIN.equals(trigger) || AiTicketAutoCreationService.HANGUP_RETAIN.equals(trigger)
+            || AiTicketAutoCreationService.CONSULTATION_RETAIN.equals(trigger);
+    }
+
     private final AiTicketPolicyMapper policies;
     private final AiTicketDraftMapper drafts;
     private final AiTicketDraftAuditMapper audits;
@@ -60,7 +68,7 @@ public class GuidedVoiceDraftService {
 
     @Transactional(rollbackFor = Exception.class)
     public AiTicketDraftResponse retain(Setup setup, String callId, Long agentId, boolean confirmed) {
-        return retain(setup, callId, agentId, confirmed ? "GUIDED_CONFIRMED_RETAIN" : "GUIDED_RETAIN");
+        return retain(setup, callId, agentId, confirmed ? CONFIRMED_RETAIN : REVIEW_RETAIN);
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -105,7 +113,7 @@ public class GuidedVoiceDraftService {
         draft.setTitle(intake.draftTitle());
         String summary = intake.draftSummary();
         String reviewNote = switch (auditAction) {
-            case "GUIDED_CONFIRMED_RETAIN" -> "客户已确认本次采集内容。";
+            case CONFIRMED_RETAIN -> "客户已确认本次采集内容。";
             case AiTicketAutoCreationService.HANGUP_RETAIN -> "通话结束，已保留采集内容，客户未单独确认。";
             case AiTicketAutoCreationService.CONSULTATION_RETAIN -> "普通咨询自动留痕，不涉及客户确认或派单。";
             default -> "客户未完成确认，已保留采集信息，请人工补核。";
@@ -117,13 +125,17 @@ public class GuidedVoiceDraftService {
         draft.setEvidenceJson("[]");
         draft.setVersion(0);
         drafts.insert(draft);
-        if (intake.hasInferredFields()) {
+        var agent = analysisTrigger(auditAction) ? agents.selectById(agentId) : null;
+        boolean analyze = agent != null && agent.getTicketAnalysisModelId() != null;
+        if (analyze || intake.hasInferredFields()) {
             var task = new AiTicketDraftTask();
             task.setPolicyId(GuidedIntake.DRAFT_POLICY_ID);
             task.setAiAgentId(agentId);
             task.setBusinessCallId(callId);
-            task.setTriggerType(AiTicketSampleClassificationService.TASK_TYPE);
-            task.setStatus("READY");
+            // 同一通话只创建一个任务，分析完成后再做样本分类，避免并发修改草稿。
+            task.setTriggerType(analyze ? auditAction : AiTicketSampleClassificationService.TASK_TYPE);
+            task.setStatus(analyze ? "WAITING" : "READY");
+            if (analyze) task.setNextRetryAt(java.time.LocalDateTime.now().plusSeconds(3));
             task.setCallCompleted(false);
             task.setTranscriptReady(false);
             task.setRetryCount(0);
@@ -152,6 +164,7 @@ public class GuidedVoiceDraftService {
         view.setEvidence(java.util.List.of());
         view.setVersion(0);
         view.setGuidedDraft(true);
+        view.setAnalysisPending(analyze);
         return view;
     }
 
@@ -168,6 +181,7 @@ public class GuidedVoiceDraftService {
     }
 
     private Long attemptAutoCreation(AiTicketDraftResponse draft, boolean consultation, boolean hangup) {
+        if (draft.isAnalysisPending()) return null;
         try {
             var agent = agents.selectById(draft.getAiAgentId());
             if (agent == null || !Boolean.TRUE.equals(agent.getEnabled()) || !Boolean.TRUE.equals(agent.getGuidedServiceEnabled())) return null;

@@ -66,8 +66,15 @@ public interface AiWorkflowContextMapper {
             task.id AS outboundTaskId,
             task.task_name AS outboundTaskName,
             member.id AS outboundMemberId,
-            member.attempt_count AS outboundAttemptCount
+            member.attempt_count AS outboundAttemptCount,
+            callback_ticket.title AS callbackTitle,
+            callback_ticket.call_reason AS callbackContent
         FROM cc_outbound_member member
+        LEFT JOIN cc_ticket callback_ticket
+            ON member.source_type = 'TICKET_CALLBACK'
+            AND callback_ticket.tenant_id = member.tenant_id
+            AND callback_ticket.id = member.source_id
+            AND callback_ticket.deleted = 0
         JOIN cc_outbound_task task
             ON task.id = member.task_id
             AND task.tenant_id = member.tenant_id

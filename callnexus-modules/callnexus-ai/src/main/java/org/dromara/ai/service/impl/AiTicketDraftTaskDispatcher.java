@@ -10,6 +10,8 @@ import org.dromara.ai.domain.AiTicketDraftTask;
 import org.dromara.ai.domain.AiTicketDraft;
 import org.dromara.ai.mapper.AiTicketDraftMapper;
 import org.dromara.ai.mapper.AiTicketDraftTaskMapper;
+import org.dromara.ai.service.GuidedVoiceDraftService;
+import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -68,6 +70,9 @@ public class AiTicketDraftTaskDispatcher {
             List<AiTicketDraftTask> tasks = TenantHelper.ignore(() -> taskMapper.selectList(
                 new LambdaQueryWrapper<AiTicketDraftTask>()
                     .and(value -> value.eq(AiTicketDraftTask::getStatus, "READY")
+                        .or(wait -> wait.eq(AiTicketDraftTask::getStatus, "WAITING")
+                            .eq(AiTicketDraftTask::getPolicyId, GuidedIntake.DRAFT_POLICY_ID)
+                            .le(AiTicketDraftTask::getNextRetryAt, now))
                         .or(retry -> retry.eq(AiTicketDraftTask::getStatus, "RETRY").le(AiTicketDraftTask::getNextRetryAt, now))
                         .or(processing -> processing.eq(AiTicketDraftTask::getStatus, "PROCESSING")
                             .le(AiTicketDraftTask::getLeaseExpiresAt, now)))
@@ -82,7 +87,21 @@ public class AiTicketDraftTaskDispatcher {
         if (!claim(taskId)) return;
         AiTicketDraftTask task = taskMapper.selectById(taskId);
         try {
-            generator.generate(task);
+            if (GuidedVoiceDraftService.analysisTrigger(task.getTriggerType())) {
+                var analysis = generator.prepareGuidedAnalysis(task);
+                if (analysis == null) {
+                    // 确认后仍可能继续通话，等会话结束再分析，不消耗故障重试次数。
+                    task.setStatus("WAITING");
+                    task.setNextRetryAt(LocalDateTime.now().plusSeconds(10));
+                    task.setLeaseOwner(null);
+                    task.setLeaseExpiresAt(null);
+                    taskMapper.updateById(task);
+                    return;
+                }
+                generator.applyGuidedAnalysis(task, analysis);
+            } else {
+                generator.generate(task);
+            }
             AiTicketDraftTask latest = taskMapper.selectById(taskId);
             boolean dirtiedWhileProcessing = latest != null && (
                 latest.getNextRetryAt() != null && task.getStartedAt() != null
@@ -98,6 +117,7 @@ public class AiTicketDraftTaskDispatcher {
                 dispatchAt(taskId, latest.getTenantId(), latest.getNextRetryAt());
                 return;
             }
+            if (GuidedVoiceDraftService.analysisTrigger(task.getTriggerType())) task.setCallCompleted(true);
             task.setStatus("SUCCESS");
             task.setCompletedAt(LocalDateTime.now());
             task.setNextRetryAt(null);
@@ -132,6 +152,9 @@ public class AiTicketDraftTaskDispatcher {
         return taskMapper.update(null, new LambdaUpdateWrapper<AiTicketDraftTask>()
             .eq(AiTicketDraftTask::getId, taskId)
             .and(value -> value.eq(AiTicketDraftTask::getStatus, "READY")
+                .or(wait -> wait.eq(AiTicketDraftTask::getStatus, "WAITING")
+                    .eq(AiTicketDraftTask::getPolicyId, GuidedIntake.DRAFT_POLICY_ID)
+                    .le(AiTicketDraftTask::getNextRetryAt, now))
                 .or(retry -> retry.eq(AiTicketDraftTask::getStatus, "RETRY").le(AiTicketDraftTask::getNextRetryAt, now))
                 .or(processing -> processing.eq(AiTicketDraftTask::getStatus, "PROCESSING")
                     .le(AiTicketDraftTask::getLeaseExpiresAt, now)))

@@ -18,6 +18,11 @@ public class AiWorkflowTemplateResolver {
             String key = matcher.group(1);
             String value = displayValue(key, variables.get(key));
             if (value.isBlank() && "customer.salutation".equals(key)) value = salutation(variables);
+            if ("callback.title".equals(key) || "callback.content".equals(key)) {
+                if (value.isBlank()) value = stringValue(variables.get("callback.title"));
+                value = value.isBlank() ? "相关事项" : value.strip().replaceAll("\\s+", " ")
+                    .replaceAll("[0-9]{7,}", "（号码已隐藏）");
+            }
             matcher.appendReplacement(result, Matcher.quoteReplacement(value));
         }
         matcher.appendTail(result);

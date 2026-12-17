@@ -99,7 +99,7 @@ class AiTicketAutoCreationServiceTest {
     }
 
     @Test
-    void guidedSimplePreservesKindAndOnlyCreatesLocally() {
+    void guidedSimpleResolvesLocallyWithoutSubmitting() {
         AiTicketPolicy policy = guided("simple", "[]", true);
         policy.setAfterCreateAction("SUBMIT");
         when(conversion.convert(any())).thenReturn(99L);
@@ -108,7 +108,7 @@ class AiTicketAutoCreationServiceTest {
         verify(conversion).convert(captor.capture());
         assertThat(captor.getValue().ticketKind()).isEqualTo("simple");
         assertThat(captor.getValue().conversionMode()).isEqualTo("GUIDED_AUTO");
-        assertThat(captor.getValue().afterCreateAction()).isEqualTo("CREATE_ONLY");
+        assertThat(captor.getValue().afterCreateAction()).isEqualTo("RESOLVE");
     }
 
     @Test
@@ -141,13 +141,13 @@ class AiTicketAutoCreationServiceTest {
     }
 
     @Test
-    void consultationCreatesOnlySimpleLocalTicketsWithoutCheckingCrossCallDuplicates() {
+    void consultationResolvesSimpleLocalTicketsWithoutCheckingCrossCallDuplicates() {
         var policy = guided("simple", "[]", true);
         policy.setAfterCreateAction("SUBMIT");
         when(conversion.convert(any())).thenReturn(99L);
         assertThat(service.attemptConsultation(policy, 10L)).isEqualTo(99L);
         verify(conversion).convert(argThat(command -> "simple".equals(command.ticketKind())
-            && "CREATE_ONLY".equals(command.afterCreateAction())));
+            && "RESOLVE".equals(command.afterCreateAction())));
         verify(conversion, never()).findDuplicateTicket(any(), any(), any(), any());
     }
 

@@ -18,6 +18,8 @@ public class AiTicketDraftResponse {
     private String status;
     private Boolean workflowDraft;
     private Boolean guidedDraft;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private boolean analysisPending;
     private BigDecimal confidence;
     private String title;
     private String summary;
