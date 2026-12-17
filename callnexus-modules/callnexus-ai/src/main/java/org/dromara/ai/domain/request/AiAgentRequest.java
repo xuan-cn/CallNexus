@@ -11,6 +11,9 @@ public class AiAgentRequest {
     @NotBlank @Size(max = 128) private String agentName;
     @Size(max = 500) private String description;
     @NotNull private Long chatModelId;
+    @Positive private Long ticketAnalysisModelId;
+    @Min(1) @Max(32768) private Integer ticketAnalysisMaxTokens;
+    private Boolean ticketAnalysisFallback;
     @Size(max = 8000) private String systemPrompt;
     @Size(max = 2000) private String welcomeMessage;
     @Size(max = 16) private String voiceTransport;
@@ -18,6 +21,7 @@ public class AiAgentRequest {
     private Boolean guidedServiceEnabled;
     @Size(max = 32) private String guidedHandoffQueueCode;
     @Min(1) @Max(60) private Integer guidedFaultHandoffTimeoutSeconds;
+    private org.dromara.ai.service.model.GuidedCallPolicy guidedCallPolicy;
     @Min(0) private Long guidedHandoffMediaId;
     @Size(max = 2000) private String guidedHandoffPhrases;
     @Size(max = 2000) private String guidedHandoffGuidance;

@@ -11,6 +11,10 @@ public class AiAgentResponse {
     private String agentName;
     private String description;
     private Long chatModelId;
+    private Long ticketAnalysisModelId;
+    private Integer ticketAnalysisMaxTokens;
+    private Boolean ticketAnalysisFallback;
+    private String ticketAnalysisModelName;
     private String chatModelName;
     private String systemPrompt;
     private String welcomeMessage;
@@ -19,6 +23,7 @@ public class AiAgentResponse {
     private Boolean guidedServiceEnabled;
     private String guidedHandoffQueueCode;
     private Integer guidedFaultHandoffTimeoutSeconds;
+    private org.dromara.ai.service.model.GuidedCallPolicy guidedCallPolicy;
     private Long guidedHandoffMediaId;
     private String guidedHandoffPhrases;
     private String guidedHandoffGuidance;

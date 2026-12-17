@@ -1,11 +1,11 @@
 package org.dromara.ai.provider;
 
-import cn.hutool.core.lang.Dict;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.dromara.ai.domain.AiSpeechProvider;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
-import org.dromara.common.json.utils.JsonUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -21,8 +21,12 @@ import java.util.Map;
 
 @Component
 @Slf4j
+@RequiredArgsConstructor
 public class CustomHttpTtsProvider implements TtsProvider {
     private static final String TYPE = "CUSTOM_HTTP";
+    private final ObjectMapper mapper;
+    private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+        .connectTimeout(Duration.ofSeconds(10)).build();
 
     @Override
     public String providerType() {
@@ -37,10 +41,7 @@ public class CustomHttpTtsProvider implements TtsProvider {
         if (provider.getEndpointUrl().contains("dashscope.aliyuncs.com")) {
             throw new ServiceException("当前请求地址是阿里云百炼 DashScope，请将服务商类型改为 ALIYUN_DASHSCOPE，不要使用通用HTTP类型直连阿里云");
         }
-        HttpClient client = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(timeout(provider)))
-            .build();
-        HttpRequest httpRequest = buildRequest(provider, request);
+        HttpRequest httpRequest = buildRequest(provider, request, false);
         HttpResponse<byte[]> response = send(client, httpRequest);
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new ServiceException("TTS 服务响应失败，HTTP状态码=" + response.statusCode());
@@ -53,38 +54,73 @@ public class CustomHttpTtsProvider implements TtsProvider {
         return new TtsGenerateResult(body, contentType, suffix(contentType, provider.getDefaultFormat()), null);
     }
 
-    private HttpRequest buildRequest(AiSpeechProvider provider, TtsGenerateRequest request) {
+    HttpRequest buildRequest(AiSpeechProvider provider, TtsGenerateRequest request, boolean stream) {
         Map<String, Object> payload = new LinkedHashMap<>();
+        if (stream) payload.put("stream", true);
         payload.put("text", request.text());
         payload.put("voice", request.voice());
         payload.put("format", request.format());
         payload.put("sampleRate", request.sampleRate());
         payload.put("businessType", request.businessType());
         payload.put("metadata", request.metadata());
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(provider.getEndpointUrl()))
+        byte[] json;
+        try {
+            json = mapper.writeValueAsBytes(payload);
+        } catch (IOException e) {
+            throw new ServiceException("TTS 请求序列化失败");
+        }
+        HttpRequest.Builder builder = HttpRequest.newBuilder(validateEndpoint(provider.getEndpointUrl()))
             .timeout(Duration.ofSeconds(timeout(provider)))
             .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
-            .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(payload)));
+            .POST(HttpRequest.BodyPublishers.ofByteArray(json));
         applyAuth(provider, builder);
         return builder.build();
     }
 
     private TtsGenerateResult downloadFromJson(HttpClient client, byte[] body, AiSpeechProvider provider) {
-        Dict dict = JsonUtils.parseObject(body, Dict.class);
-        String audioUrl = dict == null ? null : String.valueOf(dict.get("audioUrl", dict.get("url")));
+        String audioUrl;
+        try {
+            var json = mapper.readTree(body);
+            audioUrl = json.path("audioUrl").asText(json.path("url").asText(""));
+        } catch (IOException e) {
+            throw new ServiceException("TTS 返回的 JSON 无效");
+        }
         if (StringUtils.isBlank(audioUrl) || "null".equals(audioUrl)) {
             throw new ServiceException("TTS 服务返回 JSON 但未包含 audioUrl");
         }
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(audioUrl))
+        URI origin = validateEndpoint(provider.getEndpointUrl());
+        URI download = origin.resolve(audioUrl);
+        boolean sameOrigin = origin.getScheme().equalsIgnoreCase(download.getScheme())
+            && origin.getRawAuthority().equalsIgnoreCase(download.getRawAuthority());
+        if (!sameOrigin && Boolean.TRUE.equals(provider.getStreamingTtsEnabled())) {
+            throw new ServiceException("通用 HTTP 实时合成仅支持同源音频地址");
+        }
+        HttpRequest.Builder builder = HttpRequest.newBuilder(download)
             .timeout(Duration.ofSeconds(timeout(provider)))
             .GET();
-        applyAuth(provider, builder);
+        if (sameOrigin) applyAuth(provider, builder);
         HttpResponse<byte[]> response = send(client, builder.build());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new ServiceException("下载 TTS 音频失败，HTTP状态码=" + response.statusCode());
         }
         String contentType = response.headers().firstValue(HttpHeaders.CONTENT_TYPE).orElse("application/octet-stream");
         return new TtsGenerateResult(response.body(), contentType, suffix(contentType, provider.getDefaultFormat()), null);
+    }
+
+    static URI validateEndpoint(String endpoint) {
+        try {
+            URI uri = URI.create(StringUtils.trimToEmpty(endpoint));
+            if (uri.getHost() != null && uri.getUserInfo() == null && uri.getFragment() == null
+                && ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                && !"dashscope.aliyuncs.com".equalsIgnoreCase(uri.getHost())) return uri;
+        } catch (IllegalArgumentException ignored) {
+            // Do not log the address or query parameters.
+        }
+        throw new ServiceException("通用 HTTP TTS 请填写完整的 HTTP/HTTPS 合成地址");
+    }
+
+    HttpResponse<java.io.InputStream> stream(HttpRequest request) throws IOException, InterruptedException {
+        return client.send(request, HttpResponse.BodyHandlers.ofInputStream());
     }
 
     private HttpResponse<byte[]> send(HttpClient client, HttpRequest request) {

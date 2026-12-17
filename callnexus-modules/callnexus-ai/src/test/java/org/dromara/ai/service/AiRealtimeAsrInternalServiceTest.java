@@ -26,6 +26,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+@org.junit.jupiter.api.Tag("dev")
 class AiRealtimeAsrInternalServiceTest {
     @Test
     void sendsAudioBeforeEofAndOnlyReturnsFinalText() {

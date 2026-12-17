@@ -101,7 +101,7 @@ public class AiRealtimeTtsInternalService {
         String outputFormat = normalizeFormat(request.getFormat());
         int sampleRate = request.getSampleRate() == null || request.getSampleRate() <= 0
             ? DEFAULT_SAMPLE_RATE : request.getSampleRate();
-        String voice = normalizeVoice(request.getVoice(), provider.getDefaultVoice());
+        String voice = realtimeVoice(request, provider);
         String cacheKey = cacheKey(request.getTenantId(), provider, voice, outputFormat, sampleRate, request.getText());
         CachedAudio cached = audioCache.get(cacheKey);
         if (cached == null) {
@@ -147,7 +147,7 @@ public class AiRealtimeTtsInternalService {
         // 用户已确认走 raw PCM，handler 侧不需要剥 WAV 头。
         String format = "pcm";
         Integer sampleRate = request.getSampleRate();
-        String voice = request.getVoice();
+        String voice = "CUSTOM_HTTP".equals(provider.getProviderType()) ? realtimeVoice(request, provider) : request.getVoice();
         StreamingTtsRequest streamingRequest = new StreamingTtsRequest(voice, format, sampleRate, Map.of());
         String openingKey = cacheOpening && sampleRate != null && sampleRate > 0
             ? cacheKey(request.getTenantId(), provider, normalizeVoice(voice, provider.getDefaultVoice()),
@@ -362,7 +362,9 @@ public class AiRealtimeTtsInternalService {
         int sampleRate = request.getSampleRate() == null || request.getSampleRate() <= 0
             ? DEFAULT_SAMPLE_RATE : request.getSampleRate();
         String providerFormat = "pcm".equals(outputFormat) ? "wav" : outputFormat;
-        String voice = normalizeVoice(request.getVoice(), provider.getDefaultVoice());
+        String voice = realtimeVoice(request, provider);
+        log.info("AI MRCP TTS 路由，providerCode={}，type={}，mode=HTTP，sampleRate={}",
+            provider.getProviderCode(), provider.getProviderType(), sampleRate);
         String cacheKey = cacheKey(request.getTenantId(), provider, voice, outputFormat, sampleRate, request.getText());
         CachedAudio cached = audioCache.get(cacheKey);
         if (cached != null && !cached.expired()) {
@@ -443,6 +445,13 @@ public class AiRealtimeTtsInternalService {
             throw new ServiceException("AI 实时 TTS 只支持 pcm 或 wav 格式");
         }
         return format;
+    }
+
+    private String realtimeVoice(AiRealtimeTtsRequest request, AiSpeechProvider provider) {
+        if ("CUSTOM_HTTP".equals(provider.getProviderType()) && Boolean.TRUE.equals(provider.getDefaultStreamingTts())) {
+            return normalizeVoice(provider.getStreamingTtsVoice(), provider.getDefaultVoice());
+        }
+        return normalizeVoice(request.getVoice(), provider.getDefaultVoice());
     }
 
     private String normalizeVoice(String requestVoice, String providerDefaultVoice) {

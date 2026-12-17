@@ -26,6 +26,7 @@ import org.dromara.ai.domain.response.AiIntentRecognitionResponse;
 import org.dromara.ai.domain.response.AiWorkflowCustomerContext;
 import org.dromara.ai.domain.response.AiWorkflowVoiceExecutionResponse;
 import org.dromara.ai.service.model.GuidedTurnDecision;
+import org.dromara.ai.service.model.GuidedCallPolicy;
 import org.dromara.ai.service.model.GuidedTurnRouting;
 import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.ai.mapper.AiAgentMapper;
@@ -390,6 +391,14 @@ public class AiRealtimeMrcpEventService {
             completePreplayedOpeningOnPark(runtime);
             return;
         }
+        var ending = runtime.endingMedia.get();
+        if (ending != null && mediaComplete && matchesHandoffPrompt(ending.media(), applicationData)) {
+            if (runtime.endingMedia.compareAndSet(ending, null)) {
+                runtime.waitingSpeakComplete.set(false);
+                finishGuidedCall(runtime, ending);
+            }
+            return;
+        }
         var handoffPrompt = runtime.handoffPrompt.get();
         if (runtime.guidedHandoffInProgress.get()) {
             if (handoffPrompt != null && mediaComplete && matchesHandoffPrompt(handoffPrompt.path(), applicationData)) {
@@ -408,6 +417,26 @@ public class AiRealtimeMrcpEventService {
             completeWorkflowMedia(runtime, "EVENT");
             return;
         }
+        boolean detectedSpeech = "DETECTED_SPEECH".equals(eventName);
+        String recognitionEventId = detectedSpeech ? recognitionEventKey(headers) : null;
+        if (StringUtils.isNotBlank(recognized) && !runtime.claimRecognitionEvent(recognitionEventId)) return;
+        if (detectedSpeech && ("begin-speaking".equalsIgnoreCase(speechType) || StringUtils.isNotBlank(recognized))) {
+            ActiveSpeak interrupt = null;
+            synchronized (runtime.playbackTransitionLock) {
+                var plan = runtime.closing.current();
+                if (plan != null) {
+                    if (!plan.ask() && !runtime.callPolicy.interruptible()) return;
+                    if (!plan.ask()) interrupt = runtime.activeSpeak.get();
+                    runtime.closing.cancel();
+                }
+            }
+            if (interrupt != null) interruptCurrentOutput(runtime, "GUIDED_END_INTERRUPTED", interrupt);
+            if (ending != null && runtime.endingMedia.compareAndSet(ending, null)) {
+                runtime.waitingSpeakComplete.set(false);
+                stopPlaybackSafely(runtime);
+                markListening(runtime);
+            }
+        }
         if ("DETECTED_SPEECH".equals(eventName) && "begin-speaking".equalsIgnoreCase(speechType)) {
             handleBargeInBegin(runtime);
             if (faultHandoffEnabled(runtime) && runtime.recognizing.get()) {
@@ -422,7 +451,6 @@ public class AiRealtimeMrcpEventService {
             runtime.openingRecognitionActive.set(false);
         }
         final String result = recognized;
-        boolean detectedSpeech = "DETECTED_SPEECH".equals(eventName);
         if (detectedSpeech && runtime.nodeBargeInPolicy != null
             && !runtime.nodeBargeInPolicy.enabled() && runtime.waitingSpeakComplete.get()) {
             runtime.recognizing.set(false);
@@ -461,12 +489,6 @@ public class AiRealtimeMrcpEventService {
                 runtime.entity.getId(), runtime.businessCallId, properties.getUnimrcp().getResultHeaderCandidates(),
                 speechRelatedHeaders(headers));
             handleEmptyRecognition(runtime);
-            return;
-        }
-        String recognitionEventId = detectedSpeech ? recognitionEventKey(headers) : null;
-        if (StringUtils.isNotBlank(result) && !runtime.claimRecognitionEvent(recognitionEventId)) {
-            log.debug("Ignoring duplicate final speech event, sessionId={}, businessCallId={}, eventId={}, text={}",
-                runtime.entity.getId(), runtime.businessCallId, recognitionEventId, result.trim());
             return;
         }
         if (StringUtils.isNotBlank(result)) runtime.asrFaultWatch.set(null);
@@ -752,6 +774,7 @@ public class AiRealtimeMrcpEventService {
             runtime.guidedHandoff = new GuidedHandoffPolicy(agent.getGuidedHandoffQueueCode(), agent.getGuidedHandoffPhrases(),
                 agent.getGuidedFaultHandoffTimeoutSeconds());
             runtime.guidedHandoffMediaId = agent.getGuidedHandoffMediaId();
+            runtime.callPolicy = GuidedCallPolicy.read(agent.getGuidedCallPolicyJson());
             runtime.guidedHandoffGuidance = agent.getGuidedHandoffGuidance();
             runtime.guidedConfirmationPhrases = agent.getGuidedConfirmationPhrases();
             runtime.guidedTicketCreationMode = agent.getGuidedTicketCreationMode();
@@ -880,6 +903,11 @@ public class AiRealtimeMrcpEventService {
     }
 
     private void processTurn(RuntimeSession runtime, String text, long recognitionAcceptedNanos, long acceptedGeneration) {
+        processTurn(runtime, text, recognitionAcceptedNanos, acceptedGeneration, null);
+    }
+
+    private void processTurn(RuntimeSession runtime, String text, long recognitionAcceptedNanos, long acceptedGeneration,
+                             GuidedClosing.Plan silence) {
         long processStartedNanos = System.nanoTime();
         long generation;
         synchronized (runtime.playbackTransitionLock) {
@@ -917,6 +945,13 @@ public class AiRealtimeMrcpEventService {
         long prepareCostMs = elapsedMillis(processStartedNanos);
 
         if (runtime.guidedHandoff != null) {
+            if (silence != null) {
+                boolean retry = silence.retries() > 0;
+                String next = planClosing(runtime, turn, "", retry ? GuidedCallPolicy.Mode.ASK : GuidedCallPolicy.Mode.DIRECT,
+                    true, Math.max(0, silence.retries() - 1));
+                replyGuided(runtime, turn, next);
+                return;
+            }
             if (runtime.guidedHandoff.matches(text)) {
                 synchronized (runtime.playbackTransitionLock) {
                     if (!isInputTaskCurrent(runtime, generation)) return;
@@ -1148,9 +1183,13 @@ public class AiRealtimeMrcpEventService {
         }
         if (StringUtils.isBlank(result.reply())) return false;
         if (isInputTaskCurrent(runtime, generation)) {
+            String reply = result.reply();
+            if (execution != null && next == null && "SUCCESS".equals(result.action()) && subflowConsultationCandidate(result) != null) {
+                reply = planClosing(runtime, turn, reply, runtime.callPolicy.query(), false, runtime.callPolicy.retries());
+            }
             if (recordReply) agentService.recordGuidedExchange(runtime.agentId, runtime.entity.getConversationId(),
-                recordUser ? text : null, result.reply());
-            completeIntentTurn(runtime, turn, result.reply(), "BUSINESS_SUBFLOW", null);
+                recordUser ? text : null, reply);
+            completeIntentTurn(runtime, turn, reply, "BUSINESS_SUBFLOW", null);
         }
         return true;
     }
@@ -1188,7 +1227,20 @@ public class AiRealtimeMrcpEventService {
                 startConfirmedCapability(runtime, turn, generation, text, pending, true);
                 return;
             }
-            if (runtime.completedConsultation != null && (intake == null || !intake.active()) && isConsultationClosing(text)) {
+            boolean askedMore = runtime.askedMoreSequence == turn.getSequenceNo() - 1;
+            // A clear goodbye is a caller-initiated end, not confirmation of an unfinished draft.
+            if (runtime.callPolicy.autoEnd() && GuidedClosing.farewell(text)) {
+                runtime.goodbyeSequence = turn.getSequenceNo();
+            }
+            if ((pending == null || runtime.goodbyeSequence == turn.getSequenceNo())
+                && canEndGuided(runtime) && GuidedClosing.explicitEnd(text, askedMore)) {
+                String goodbye = planClosing(runtime, turn, "", GuidedCallPolicy.Mode.DIRECT, true, 0);
+                agentService.recordGuidedExchange(runtime.agentId, runtime.entity.getConversationId(), text,
+                    goodbye.isBlank() ? "【播放结束媒体】" : goodbye);
+                completeIntentTurn(runtime, turn, goodbye, "GUIDED", null);
+                return;
+            }
+            if (!runtime.callPolicy.autoEnd() && runtime.completedConsultation != null && (intake == null || !intake.active()) && isConsultationClosing(text)) {
                 if (isInputTaskCurrent(runtime, generation)) {
                     replyGuided(runtime, turn, "好的，有需要可以再联系。");
                 }
@@ -1231,7 +1283,7 @@ public class AiRealtimeMrcpEventService {
                 }
                 if (quickReply != null) {
                     if (isInputTaskCurrent(runtime, generation)) {
-                        quickReply = limitGuidedCallbackQuestion(runtime, intake, quickReply);
+                        quickReply = guardIntake(runtime, intake, quickReply, null);
                         if (quickReply == null) return;
                         log.info("AI 对话办事快捷处理，sessionId={}，turnId={}，path={}",
                             runtime.entity.getId(), resolveTurnId(runtime, turn), quickPath);
@@ -1341,7 +1393,31 @@ public class AiRealtimeMrcpEventService {
                         reply = "好的，已停止本次登记。";
                     }
                 }
-                case CHAT -> { }
+                case END_CALL -> {
+                    if (pending == null && canEndGuided(runtime) && GuidedClosing.endEvidence(text, decision.confirmationQuote())) {
+                        replyGuided(runtime, turn, planClosing(runtime, turn, "", GuidedCallPolicy.Mode.DIRECT, true, 0));
+                        return;
+                    }
+                    log.info("对话办事未执行结束动作，sessionId={}，turn={}，autoEnd={}，askedMore={}，pending={}，collecting={}",
+                        runtime.entity.getId(), turn.getSequenceNo(), runtime.callPolicy.autoEnd(), askedMore,
+                        pending != null, intake != null && intake.active() && !intake.saved());
+                    if (pending != null) {
+                        reply = retryCapabilityQuestion(runtime, turn, generation, pending);
+                    } else if (intake != null && intake.active() && !intake.saved()) {
+                        reply = "当前登记还未完成。如需结束通话，请说再见。";
+                    } else if (canEndGuided(runtime) && !askedMore && !isConsultationClosing(text)) {
+                        reply = runtime.callPolicy.question();
+                    } else {
+                        reply = "好的，我在听。";
+                    }
+                }
+                case CHAT, CHECK_MORE -> {
+                    if (pending == null && StringUtils.isNotBlank(reply) && !reply.strip().matches("(?s).*[?？]$")
+                        && (decision.action() == GuidedTurnDecision.Action.CHECK_MORE || isConsultationReply(decision))) {
+                        reply = planClosing(runtime, turn, reply, runtime.callPolicy.consultation(),
+                            decision.finishAfterReply(), runtime.callPolicy.retries());
+                    }
+                }
             }
             if (!isInputTaskCurrent(runtime, generation)) return;
             if (intake != null && !intake.saved() && (decision.action() == GuidedTurnDecision.Action.COLLECT
@@ -1356,7 +1432,10 @@ public class AiRealtimeMrcpEventService {
                 log.warn("对话办事输出为空，sessionId={}，turn={}，action={}", runtime.entity.getId(), turn.getSequenceNo(), decision.action());
                 throw new ServiceException("对话办事未返回可播报答复");
             }
-            reply = limitGuidedCallbackQuestion(runtime, intake, reply);
+            if (decision.action() == GuidedTurnDecision.Action.COLLECT || decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS
+                || decision.action() == GuidedTurnDecision.Action.CHAT) {
+                reply = guardIntake(runtime, intake, reply, Objects.equals(reply, decision.reply()) ? decision.askingField() : null);
+            }
             if (reply == null) return;
             replyGuided(runtime, turn, reply);
         } catch (RuntimeException exception) {
@@ -1417,6 +1496,115 @@ public class AiRealtimeMrcpEventService {
         }
     }
 
+    private static boolean canEndGuided(RuntimeSession runtime) {
+        var intake = runtime.guidedDraft == null ? null : runtime.guidedDraft.intake();
+        return runtime.callPolicy.autoEnd() && !runtime.guidedHandoffInProgress.get()
+            && runtime.pendingCapability == null && runtime.capabilityQuestionToPlay == null
+            && runtime.businessSubflowWait.get() == null && runtime.digitCollection.get() == null
+            && (intake == null || !intake.active() || intake.saved() || runtime.goodbyeSequence == runtime.sequence.get());
+    }
+
+    private String planClosing(RuntimeSession runtime, AiRealtimeCallTurn turn, String reply,
+                               GuidedCallPolicy.Mode mode, boolean finished, int retries) {
+        if (!canEndGuided(runtime) || mode == GuidedCallPolicy.Mode.OFF) return reply;
+        var policy = runtime.callPolicy;
+        String path = null;
+        if (policy.mediaId() != null && (mode == GuidedCallPolicy.Mode.DIRECT || mode == GuidedCallPolicy.Mode.SMART && finished)) {
+            try {
+                var media = generatedMediaQueryService.findSyncedMedia(Long.valueOf(policy.mediaId()), runtime.nodeId);
+                if (media != null && StringUtils.isNotBlank(media.path())) path = media.path();
+            } catch (RuntimeException e) {
+                log.warn("结束媒体不可用，回退文字结束语，sessionId={}", runtime.entity.getId());
+            }
+        }
+        synchronized (runtime.playbackTransitionLock) {
+            if (runtime.currentTurn.get() != turn || runtime.closed.get()) return reply;
+            return runtime.closing.stage(policy, mode, turn.getSequenceNo(), runtime.turnGeneration.get(),
+                reply, finished, retries, path);
+        }
+    }
+
+    private boolean afterGuidedPlayback(RuntimeSession runtime, AiRealtimeCallTurn turn) {
+        var plan = runtime.closing.current();
+        if (plan == null || plan.sequence() != turn.getSequenceNo() || !"COMPLETED".equals(turn.getTurnState())
+            || !isInputTaskCurrent(runtime, plan.generation()) || !canEndGuided(runtime)) return false;
+        if (plan.ask()) {
+            runtime.askedMoreSequence = plan.sequence();
+            resumeListening(runtime);
+            if (runtime.recognizing.get() && !runtime.turnInProgress.get()) {
+                runtime.closing.arm(plan, scheduler.schedule(() -> TenantHelper.dynamic(runtime.tenantId,
+                    () -> onClosingSilence(runtime, plan)), Instant.now().plusSeconds(runtime.callPolicy.waitSeconds())));
+            }
+        } else if (plan.media() != null) {
+            try {
+                runtime.endingMedia.set(plan);
+                runtime.waitingSpeakComplete.set(true);
+                gateway().playMedia(runtime.nodeId, runtime.customerLegUuid, plan.media());
+                if (runtime.endingMedia.get() == plan) tryRecognizeDuringPlayback(runtime, false);
+                runtime.closing.arm(plan, scheduler.schedule(() -> TenantHelper.dynamic(runtime.tenantId, () -> {
+                    if (runtime.endingMedia.compareAndSet(plan, null)) {
+                        runtime.waitingSpeakComplete.set(false);
+                        runtime.closing.claim(plan);
+                        if (!handoffOnVoiceFault(runtime, "ENDING_MEDIA_TIMEOUT")) resumeListening(runtime);
+                    }
+                }), Instant.now().plusSeconds(30)));
+            } catch (RuntimeException e) {
+                if (runtime.endingMedia.compareAndSet(plan, null)) {
+                    runtime.waitingSpeakComplete.set(false);
+                    runtime.closing.claim(plan);
+                    if (!handoffOnVoiceFault(runtime, "ENDING_MEDIA_ERROR")) resumeListening(runtime);
+                }
+            }
+        } else {
+            finishGuidedCall(runtime, plan);
+        }
+        return true;
+    }
+
+    private void onClosingSilence(RuntimeSession runtime, GuidedClosing.Plan plan) {
+        synchronized (runtime.playbackTransitionLock) {
+            if (runtime.closing.current() != plan || !canEndGuided(runtime) || !isInputTaskCurrent(runtime, plan.generation())
+                || !runtime.recognizing.get() || !runtime.acceptRecognition()) return;
+            runtime.closing.cancel();
+            runtime.recognizing.set(false);
+        }
+        try {
+            gateway().stopRecognition(runtime.nodeId, runtime.customerLegUuid);
+            if (isInputTaskCurrent(runtime, plan.generation())) processTurn(runtime, "", System.nanoTime(), plan.generation(), plan);
+        } catch (RuntimeException e) {
+            log.warn("结束询问超时处理失败，sessionId={}", runtime.entity.getId(), e);
+            if (!runtime.closed.get() && !runtime.guidedHandoffInProgress.get() && !handoffOnVoiceFault(runtime, "ENDING_ASR_ERROR")) {
+                runtime.turnInProgress.set(false);
+                resumeListening(runtime);
+            }
+        }
+    }
+
+    private void finishGuidedCall(RuntimeSession runtime, GuidedClosing.Plan plan) {
+        synchronized (runtime.playbackTransitionLock) {
+            if (!runtime.closing.claim(plan) || !isInputTaskCurrent(runtime, plan.generation())
+                || !canEndGuided(runtime) || runtime.turnInProgress.get()) return;
+            runtime.turnInProgress.set(true);
+        }
+        try {
+            gateway().hangup(runtime.nodeId, runtime.customerLegUuid);
+            end(runtime, "GUIDED_END");
+        } catch (RuntimeException e) {
+            log.warn("智能挂断失败，sessionId={}", runtime.entity.getId(), e);
+            runtime.turnInProgress.set(false);
+            if (!runtime.closed.get()) resumeListening(runtime);
+        }
+    }
+
+    private String guardIntake(RuntimeSession runtime, GuidedIntake intake, String reply, String field) {
+        if (intake == null || !runtime.callPolicy.protect()) return limitGuidedCallbackQuestion(runtime, intake, reply);
+        String guarded = intake.guardQuestion(reply, field, runtime.callPolicy.maxQuestions());
+        if (guarded != null) return guarded;
+        if (runtime.callPolicy.handoffOnLimit() && guidedHandoff(runtime, "GUIDED_QUESTION_LIMIT")) return null;
+        return retainGuidedDraft(runtime, GuidedDraftTrigger.REVIEW)
+            ? "已保留您提供的信息，尚需工作人员核实。" : "暂时无法完成登记，请问是否需要转人工？";
+    }
+
     private String limitGuidedCallbackQuestion(RuntimeSession runtime, GuidedIntake intake, String reply) {
         if (intake == null || !intake.callbackQuestionLimitReached(reply)) return reply;
         if (guidedHandoff(runtime, "GUIDED_CALLBACK_UNAVAILABLE")) return null;
@@ -1427,13 +1615,18 @@ public class AiRealtimeMrcpEventService {
         if (!isInputTaskCurrent(runtime, generation)) return;
         boolean retained = retainGuidedDraft(runtime, GuidedDraftTrigger.CONFIRMED);
         if (!retained && guidedHandoff(runtime, "GUIDED_DRAFT_UNAVAILABLE")) return;
-        if (isInputTaskCurrent(runtime, generation)) replyGuided(runtime, turn, retained
+        if (!isInputTaskCurrent(runtime, generation)) return;
+        String reply = retained
             ? (runtime.guidedTicketCreated ? "好的，已为您登记工单。" : "好的，已记录您确认的信息，接下来由工作人员审核。")
-            : "暂时无法保存登记信息，也未能转接人工，请稍后重试。");
+            : "暂时无法保存登记信息，也未能转接人工，请稍后重试。";
+        if (runtime.guidedTicketCreated) {
+            reply = planClosing(runtime, turn, reply, runtime.callPolicy.ticket(), false, runtime.callPolicy.retries());
+        }
+        replyGuided(runtime, turn, reply);
     }
 
     private void replyGuided(RuntimeSession runtime, AiRealtimeCallTurn turn, String reply) {
-        agentService.recordGuidedReply(runtime.agentId, runtime.entity.getConversationId(), reply);
+        if (StringUtils.isNotBlank(reply)) agentService.recordGuidedReply(runtime.agentId, runtime.entity.getConversationId(), reply);
         completeIntentTurn(runtime, turn, reply, "GUIDED", null);
     }
 
@@ -1441,7 +1634,7 @@ public class AiRealtimeMrcpEventService {
 
     static GuidedDraftTrigger guidedEndTrigger(String reason, boolean handoff, String creationMode) {
         return !handoff && ("AUTO_SIMPLE".equals(creationMode) || "AUTO_FORMAL_SIMPLE".equals(creationMode))
-            && ("CHANNEL_HANGUP".equals(reason) || "CHANNEL_HANGUP_COMPLETE".equals(reason) || "CHANNEL_DESTROY".equals(reason))
+            && ("GUIDED_END".equals(reason) || "CHANNEL_HANGUP".equals(reason) || "CHANNEL_HANGUP_COMPLETE".equals(reason) || "CHANNEL_DESTROY".equals(reason))
             ? GuidedDraftTrigger.HANGUP : GuidedDraftTrigger.REVIEW;
     }
 
@@ -2401,6 +2594,9 @@ public class AiRealtimeMrcpEventService {
                 && StringUtils.isNoneBlank(turn.getUserText(), turn.getAssistantText())) {
                 runtime.lastCompletedGuidedTurn = new HistoryTurn(
                     StringUtils.left(turn.getUserText(), 1000), StringUtils.left(turn.getAssistantText(), 2000));
+                if (GuidedClosing.asksMore(turn.getAssistantText(), runtime.callPolicy.question())) {
+                    runtime.askedMoreSequence = turn.getSequenceNo();
+                }
             }
             var consultation = runtime.pendingConsultation;
             if (!runtime.closed.get() && consultation != null
@@ -2416,6 +2612,7 @@ public class AiRealtimeMrcpEventService {
             runtime.entity.getId(), runtime.businessCallId, turn.getSequenceNo(),
             Duration.between(turn.getRecognizedAt(), LocalDateTime.now()).toMillis());
         runtime.turnInProgress.set(false);
+        if (afterGuidedPlayback(runtime, turn)) return;
         PendingIntentAction action = runtime.postPlaybackAction.getAndSet(null);
         if (action != null && executeIntentAction(runtime, action)) {
             return;
@@ -2506,6 +2703,8 @@ public class AiRealtimeMrcpEventService {
         GuidedHandoffPolicy policy = runtime.guidedHandoff;
         if (policy == null || StringUtils.isBlank(policy.queueCode())) return false;
         if (runtime.closed.get() || !runtime.guidedHandoffInProgress.compareAndSet(false, true)) return true;
+        runtime.closing.cancel();
+        runtime.endingMedia.set(null);
         if (runtime.guidedHandoffMediaId != null && runtime.guidedHandoffMediaId > 0L && startHandoffPrompt(runtime, reason)) {
             return true;
         }
@@ -2694,6 +2893,8 @@ public class AiRealtimeMrcpEventService {
     private void end(RuntimeSession runtime, String reason) {
         synchronized (runtime.playbackTransitionLock) {
             if (!runtime.closed.compareAndSet(false, true)) return;
+            runtime.closing.cancel();
+            runtime.endingMedia.set(null);
             runtime.turnGeneration.incrementAndGet();
             runtime.activeSpeak.set(null);
             runtime.waitingSpeakComplete.set(false);
@@ -2760,13 +2961,14 @@ public class AiRealtimeMrcpEventService {
     }
 
     static boolean isConsultationReply(GuidedTurnDecision decision) {
-        return decision.action() == GuidedTurnDecision.Action.CHAT && "simple".equals(decision.ticketKind())
+        return (decision.action() == GuidedTurnDecision.Action.CHAT || decision.action() == GuidedTurnDecision.Action.CHECK_MORE) && "simple".equals(decision.ticketKind())
             && StringUtils.isNoneBlank(decision.reply(), decision.ticketTitle(), decision.ticketSummary());
     }
 
     static GuidedTurnDecision retainConsultationCandidate(GuidedTurnDecision completed, GuidedTurnDecision next) {
         return next.action() == GuidedTurnDecision.Action.START_CAPABILITY
-            || next.action() == GuidedTurnDecision.Action.CHAT
+            || next.action() == GuidedTurnDecision.Action.END_CALL
+            || (next.action() == GuidedTurnDecision.Action.CHAT || next.action() == GuidedTurnDecision.Action.CHECK_MORE)
             && (StringUtils.isBlank(next.ticketKind()) || "simple".equals(next.ticketKind())) ? completed : null;
     }
 
@@ -2790,7 +2992,7 @@ public class AiRealtimeMrcpEventService {
     }
 
     static boolean consultationEndAllowsRetention(String reason) {
-        return reason != null && Set.of("CHANNEL_HANGUP", "CHANNEL_HANGUP_COMPLETE", "CHANNEL_DESTROY",
+        return reason != null && Set.of("GUIDED_END", "CHANNEL_HANGUP", "CHANNEL_HANGUP_COMPLETE", "CHANNEL_DESTROY",
             "CONSECUTIVE_EMPTY_RECOGNITION", "CHANNEL_GONE_BEFORE_RECOGNIZE").contains(reason);
     }
 
@@ -2922,6 +3124,10 @@ public class AiRealtimeMrcpEventService {
     }
 
     private static NodeBargeInPolicy effectiveBargeIn(RuntimeSession runtime) {
+        var ending = runtime.closing.current();
+        if (ending != null && !ending.ask()) {
+            return new NodeBargeInPolicy(runtime.callPolicy.interruptible(), false, "INTERRUPT", null, 0, 0);
+        }
         NodeBargeInPolicy policy = runtime.nodeBargeInPolicy;
         return policy == null ? defaultBargeIn(runtime) : policy;
     }
@@ -3052,12 +3258,16 @@ public class AiRealtimeMrcpEventService {
     }
 
     private void interruptCurrentOutput(RuntimeSession runtime, String reason) {
+        interruptCurrentOutput(runtime, reason, null);
+    }
+
+    private void interruptCurrentOutput(RuntimeSession runtime, String reason, ActiveSpeak interruptibleEnding) {
         if (runtime.closed.get() || !runtime.interrupting.compareAndSet(false, true)) {
             return;
         }
         try {
             ActiveSpeak active = runtime.activeSpeak.get();
-            if (active == null || !bargeInAllowed(runtime, active)
+            if (active == null || (interruptibleEnding != null ? active != interruptibleEnding : !bargeInAllowed(runtime, active))
                 || !claimPlaybackTransition(runtime, active, true)) {
                 return;
             }
@@ -4183,6 +4393,11 @@ public class AiRealtimeMrcpEventService {
         GuidedVoiceDraftService.Setup guidedDraft;
         String guidedHandoffGuidance;
         String guidedConfirmationPhrases;
+        GuidedCallPolicy callPolicy = GuidedCallPolicy.DEFAULT;
+        volatile int askedMoreSequence = -1;
+        volatile int goodbyeSequence = -1;
+        final GuidedClosing closing = new GuidedClosing();
+        final AtomicReference<GuidedClosing.Plan> endingMedia = new AtomicReference<>();
         boolean guidedTicketCreated;
         boolean inbound;
         String inboundCaller;

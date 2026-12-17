@@ -1148,7 +1148,9 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
         provider.setHttpMethod(StringUtils.isBlank(request.getHttpMethod()) ? "POST" : request.getHttpMethod().trim().toUpperCase());
         // NLS maps AccessKey ID and Secret from the structured credential fields above.
         // Do not let legacy generic auth fields overwrite the mapped AccessKey ID.
-        if (!"ALIYUN_NLS".equals(provider.getProviderType())) {
+        if (!"ALIYUN_NLS".equals(provider.getProviderType()) && !"FUNASR".equals(provider.getProviderType())
+            && !("CUSTOM_HTTP".equals(provider.getProviderType()) && StringUtils.isNotBlank(provider.getAuthToken())
+                && "NONE".equalsIgnoreCase(request.getAuthType()))) {
             if (StringUtils.isNotBlank(request.getAuthType())) provider.setAuthType(request.getAuthType().trim().toUpperCase());
             if (StringUtils.isNotBlank(request.getAuthHeaderName())) provider.setAuthHeaderName(request.getAuthHeaderName());
         }
@@ -1157,6 +1159,13 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
         provider.setTimeoutSeconds(request.getTimeoutSeconds() == null ? 30 : request.getTimeoutSeconds());
         provider.setStreamingTtsEndpointUrl(resolveEndpoint(definition, SpeechCapability.STREAMING_TTS,
             provider.getStreamingTtsEndpointMode(), request.getStreamingTtsEndpointUrl(), credentials));
+        if ("CUSTOM_HTTP".equals(provider.getProviderType())) {
+            provider.setTtsEndpointMode("CUSTOM");
+            provider.setEndpointUrl(StringUtils.trimToNull(request.getEndpointUrl()));
+            if ("AUTO".equals(provider.getStreamingTtsEndpointMode())) {
+                provider.setStreamingTtsEndpointUrl(provider.getEndpointUrl());
+            }
+        }
         if (create || request.getStreamingTtsOptionsJson() != null) provider.setStreamingTtsOptionsJson(request.getStreamingTtsOptionsJson());
         provider.setRecordingAsrEndpointUrl(resolveEndpoint(definition, SpeechCapability.RECORDING_ASR,
             provider.getRecordingAsrEndpointMode(), request.getRecordingAsrEndpointUrl(), credentials));
@@ -1222,24 +1231,26 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
             streamingAsrProviderRegistry.get(provider.getProviderType());
         }
         validateCredentials(provider, definition);
+        if ("CUSTOM_HTTP".equals(provider.getProviderType())) {
+            if (Boolean.TRUE.equals(provider.getStreamingTtsEnabled()) && StringUtils.isBlank(provider.getStreamingTtsEndpointUrl())) {
+                throw new ServiceException("请填写实时合成接口地址，或选择沿用普通合成地址");
+            }
+            CustomHttpStreamingTtsProvider.validate(provider);
+        }
         if (Boolean.TRUE.equals(provider.getTtsEnabled())
             && !"ALIYUN_NLS".equals(provider.getProviderType())
             && StringUtils.isBlank(provider.getEndpointUrl())) {
             throw new ServiceException("TTS 请求地址不能为空");
         }
         if ("FUNASR".equals(provider.getProviderType())) {
-            if (!Boolean.TRUE.equals(provider.getRecordingAsrEnabled())) {
-                throw new ServiceException("FunASR 必须启用录音 ASR 能力");
+            if (Boolean.TRUE.equals(provider.getRecordingAsrEnabled())) {
+                FunAsrStreamingProvider.validateAddress(provider.getRecordingAsrEndpointUrl(), false);
             }
-            if (Boolean.TRUE.equals(provider.getTtsEnabled())
-                || Boolean.TRUE.equals(provider.getStreamingTtsEnabled())
-                || Boolean.TRUE.equals(provider.getStreamingAsrEnabled())) {
-                throw new ServiceException("当前 FunASR 接入仅支持句级 ASR 能力");
-            }
-            String endpoint = provider.getRecordingAsrEndpointUrl();
-            if (StringUtils.isBlank(endpoint)
-                || !(endpoint.startsWith("http://") || endpoint.startsWith("https://"))) {
-                throw new ServiceException("FunASR HTTP 地址必须以 http:// 或 https:// 开头");
+            if (Boolean.TRUE.equals(provider.getStreamingAsrEnabled())) {
+                FunAsrStreamingProvider.validateAddress(provider.getStreamingAsrEndpointUrl(), true);
+                if (FunAsrStreamingProvider.sentenceMode(provider) && "2pass".equalsIgnoreCase(provider.getStreamingAsrModel())) {
+                    throw new ServiceException("FunASR 2pass 需要 ws:// 或 wss:// 实时接口，HTTP 整句识别请选择实际模型");
+                }
             }
         }
         if ("KOKORO_LOCAL".equals(provider.getProviderType())) {
@@ -1521,6 +1532,12 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
             }
             String message = capability == SpeechCapability.STREAMING_TTS
                 ? "实时 TTS WebSocket 握手成功" : "实时 ASR WebSocket 握手成功";
+            if (capability == SpeechCapability.STREAMING_TTS && "CUSTOM_HTTP".equals(provider.getProviderType())) {
+                message = "通用 HTTP 实时合成地址连接成功（仅检查连接，请通过通话验证音频）";
+            }
+            if (capability == SpeechCapability.STREAMING_ASR && FunAsrStreamingProvider.sentenceMode(provider)) {
+                message = "FunASR HTTP 整句识别地址连接成功（非 WebSocket 流式，仅检查连接）";
+            }
             recordTest(provider.getId(), STATUS_SUCCESS, message);
             return testResponse(capability.name(), STATUS_SUCCESS, message, started);
         } catch (Exception exception) {
@@ -1629,6 +1646,10 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
         if (!Boolean.TRUE.equals(provider.getStreamingTtsEnabled())) {
             throw new ServiceException("语音服务商未启用实时 TTS 能力");
         }
+        if ("CUSTOM_HTTP".equals(provider.getProviderType())) {
+            testEndpointConnection(CustomHttpStreamingTtsProvider.endpoint(provider), provider.getTimeoutSeconds());
+            return;
+        }
         StreamingTtsListener listener = new StreamingTtsListener() {
             @Override public void onStarted() { }
             @Override public void onAudio(byte[] audioBytes) { }
@@ -1644,6 +1665,10 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
     private void testStreamingAsrHandshake(AiSpeechProvider provider) {
         if (!Boolean.TRUE.equals(provider.getStreamingAsrEnabled())) {
             throw new ServiceException("语音服务商未启用实时 ASR 能力");
+        }
+        if (FunAsrStreamingProvider.sentenceMode(provider)) {
+            testEndpointConnection(FunAsrStreamingProvider.endpoint(provider), provider.getTimeoutSeconds());
+            return;
         }
         StreamingAsrListener listener = new StreamingAsrListener() {
             @Override public void onResult(AsrSegment segment) { }

@@ -127,11 +127,55 @@ public final class GuidedIntake {
         }
         return Set.copyOf(values);
     }
+    private final Map<String, Integer> questions = new java.util.HashMap<>();
+    private String previousQuestion;
+    private String previousField;
+
+    public synchronized Map<String, Integer> questionCounts() { return Map.copyOf(questions); }
+
+    // A null result requests manual review. Never invent an answer for a missing mandatory field.
+    public synchronized String guardQuestion(String reply, String askingField, int limit) {
+        if (!active || saved || awaitingConfirmation || reply == null || reply.isBlank()) return reply;
+        String normalized = SPEECH_SEPARATORS.matcher(reply).replaceAll("");
+        boolean repeated = normalized.equals(previousQuestion);
+        String field = askingField == null ? "" : askingField.strip();
+        if (field.isEmpty() && !repeated && !reply.matches("(?s).*(?:[？?]|请问|请提供|请说|请报|方便说).*")) return reply;
+        if (!template.fieldMap().containsKey(field)) {
+            String question = reply.substring(reply.lastIndexOf('。', reply.length() - 2) + 1);
+            field = collectionFields().stream().filter(f -> f.name().equals(askingField) || question.contains(f.name()))
+                .map(AiTicketTemplateContext.Field::code).findFirst().orElse(repeated ? previousField : "");
+            if (field.isEmpty() && callbackField != null && asksCallback(reply)) field = callbackField;
+        }
+        String key = field.isEmpty() ? "@" + normalized : field;
+        boolean blocked = values.containsKey(field) || inferredFields.contains(field)
+            || questions.getOrDefault(key, 0) >= limit;
+        if (!blocked) {
+            previousQuestion = normalized;
+            previousField = field;
+            questions.merge(key, 1, Integer::sum);
+            return reply;
+        }
+        for (String code : missing()) {
+            if (questions.getOrDefault(code, 0) >= limit) continue;
+            previousField = code;
+            questions.merge(code, 1, Integer::sum);
+            String next = "请您补充一下" + template.fieldMap().get(code).name() + "。";
+            previousQuestion = SPEECH_SEPARATORS.matcher(next).replaceAll("");
+            return next;
+        }
+        if (!missing().isEmpty() || !hasDraftContent()) return null;
+        awaitingConfirmation = true;
+        return confirmationSpeech();
+    }
+
     public synchronized void interruptConfirmation() { awaitingConfirmation = false; }
     public synchronized void cancel() {
         if (!saved) {
             values.clear();
             shortReprompts.clear();
+            questions.clear();
+            previousQuestion = null;
+            previousField = null;
             landmarkHint = null;
             title = null;
             summary = null;

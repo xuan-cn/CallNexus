@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.AiSpeechProvider;
 import org.dromara.ai.mapper.AiSpeechProviderMapper;
 import org.dromara.ai.provider.AsrProviderRegistry;
+import org.dromara.ai.provider.FunAsrStreamingProvider;
 import org.dromara.ai.provider.StreamingAsrProviderRegistry;
 import org.dromara.ai.provider.StreamingTtsProviderRegistry;
 import org.dromara.ai.provider.TtsProviderRegistry;
@@ -59,6 +60,9 @@ public class AiSpeechProviderSelector {
             throw new ServiceException("未配置已启用的流式 ASR 语音服务商");
         }
         streamingAsrProviderRegistry.get(provider.getProviderType());
+        if ("FUNASR".equalsIgnoreCase(provider.getProviderType())) {
+            FunAsrStreamingProvider.validateAddress(FunAsrStreamingProvider.endpoint(provider), true);
+        }
         return provider;
     }
 

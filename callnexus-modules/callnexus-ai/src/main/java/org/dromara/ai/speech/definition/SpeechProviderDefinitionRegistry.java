@@ -110,7 +110,7 @@ public class SpeechProviderDefinitionRegistry {
     }
 
     private SpeechProviderDefinition funAsr() {
-        return definition("FUNASR", "FunASR", "本地或私有化 FunASR HTTP 服务",
+        return definition("FUNASR", "FunASR", "本地 FunASR：HTTP 整句识别或 WebSocket 2pass 流式识别",
             List.of(text("serviceUrl", "服务地址", "http://127.0.0.1:8000/v1/audio/transcriptions", true),
                 secret("apiKey", "访问 Token", "没有认证可留空", false)),
             capabilities(
@@ -118,8 +118,10 @@ public class SpeechProviderDefinitionRegistry {
                 unsupported(SpeechCapability.STREAMING_TTS, "实时语音合成"),
                 capability(SpeechCapability.RECORDING_ASR, "录音识别", "sensevoice",
                     model("sensevoice", "SenseVoice", true)),
-                unsupported(SpeechCapability.STREAMING_ASR, "实时语音识别")),
-            Map.of(SpeechCapability.RECORDING_ASR, "{serviceUrl}"));
+                capability(SpeechCapability.STREAMING_ASR, "实时语音识别", "sensevoice",
+                    model("sensevoice", "SenseVoice（HTTP 整句）", true),
+                    model("2pass", "FunASR 2pass（WebSocket）", false))),
+            Map.of(SpeechCapability.RECORDING_ASR, "{serviceUrl}", SpeechCapability.STREAMING_ASR, "{serviceUrl}"));
     }
 
     private SpeechProviderDefinition kokoro() {
@@ -139,11 +141,11 @@ public class SpeechProviderDefinitionRegistry {
     }
 
     private SpeechProviderDefinition customHttp() {
-        return definition("CUSTOM_HTTP", "通用 HTTP TTS", "自定义 HTTP 语音合成接口",
+        return definition("CUSTOM_HTTP", "通用 HTTP TTS", "本地 HTTP 语音合成，支持完整 WAV 和实时 PCM",
             List.of(secret("apiKey", "访问 Token", "没有认证可留空", false)),
             capabilities(
                 capability(SpeechCapability.TTS, "语音合成", "custom"),
-                unsupported(SpeechCapability.STREAMING_TTS, "实时语音合成"),
+                capability(SpeechCapability.STREAMING_TTS, "实时语音合成", "custom"),
                 unsupported(SpeechCapability.RECORDING_ASR, "录音识别"),
                 unsupported(SpeechCapability.STREAMING_ASR, "实时语音识别")),
             Map.of());

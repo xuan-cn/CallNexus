@@ -17,6 +17,7 @@ import org.dromara.ai.service.AiFaqLearningApplicationService;
 import org.dromara.ai.service.GuidedHandoffPolicy;
 import org.dromara.ai.vector.*;
 import org.dromara.common.core.exception.ServiceException;
+import org.dromara.ai.service.model.GuidedCallPolicy;
 import org.dromara.common.core.utils.StringUtils;
 import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.common.tenant.helper.TenantHelper;
@@ -75,14 +76,15 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         Map<Long, String> modelNames = modelMapper.selectList(null).stream()
             .collect(Collectors.toMap(AiModel::getId, AiModel::getModelName));
         return agentMapper.selectList(new LambdaQueryWrapper<AiAgent>().orderByDesc(AiAgent::getCreateTime)).stream()
-            .map(item -> response(item, modelNames.get(item.getChatModelId()))).toList();
+            .map(item -> response(item, modelNames.get(item.getChatModelId()), modelNames.get(item.getTicketAnalysisModelId()))).toList();
     }
 
     @Override
     public AiAgentResponse agent(Long id) {
         AiAgent item = requireAgent(id);
         AiModel model = modelMapper.selectById(item.getChatModelId());
-        return response(item, model == null ? null : model.getModelName());
+        AiModel analysis = item.getTicketAnalysisModelId() == null ? null : modelMapper.selectById(item.getTicketAnalysisModelId());
+        return response(item, model == null ? null : model.getModelName(), analysis == null ? null : analysis.getModelName());
     }
 
     @Override
@@ -351,7 +353,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，path=FAQ_DIRECT，retrievalMs={}，decisionTotalMs={}",
                 agentId, conversation.getId(), (retrievalFinished - retrievalStarted) / 1_000_000L,
                 (retrievalFinished - started) / 1_000_000L);
-            return new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT, retrieval.directAnswer(), Map.of(), null, null, null, null);
+            return new GuidedTurnDecision(GuidedCallPolicy.read(agent.getGuidedCallPolicyJson()).autoEnd()
+                ? GuidedTurnDecision.Action.CHECK_MORE : GuidedTurnDecision.Action.CHAT, retrieval.directAnswer(), Map.of(), null, null, null, null);
         }
         List<ChatMessage> messages = buildPrompt(agent, conversation.getId(), user, retrieval);
         String context = intake == null ? "本次不提供工单登记能力" : JsonUtils.toJsonString(Map.of(
@@ -417,6 +420,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             ? "\n上一句已复述并请求确认。仅在客户这一句完整表达无条件同意按刚才信息登记，且没有更正、疑问或新要求时，"
                 + "返回 ACCEPT_CONFIRMATION，confirmationQuote 原样复制客户整句，updates 必须为空。不能确认时走正常动作。"
             : "\n本轮不允许返回 ACCEPT_CONFIRMATION。";
+        var policy = GuidedCallPolicy.read(agent.getGuidedCallPolicyJson());
+        instruction += policy.instructions();
+        if (intake != null && policy.protect()) instruction += "\n已问次数：" + JsonUtils.toJsonString(intake.questionCounts());
         messages.add(messages.size() - 1, new ChatMessage("system", instruction + "\n当前登记信息：" + context));
         AiModel model = requireModel(agent.getChatModelId(), "CHAT");
         AiModelProvider provider = requireProvider(model.getProviderId());
@@ -424,8 +430,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         ChatResult result = chatRegistry.get(provider.getProviderType()).chat(new ChatRequest(provider, model, messages,
             agent.getTemperature(), Math.min(agent.getMaxOutputTokens() == null ? 2048 : agent.getMaxOutputTokens(), 2048)));
         long modelFinished = System.nanoTime();
-        log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，path={}，retrievalMs={}，promptPrepareMs={}，modelRoundTripMs={}，decisionTotalMs={}",
-            agentId, conversation.getId(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
+        log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，modelId={}，model={}，path={}，retrievalMs={}，promptPrepareMs={}，modelRoundTripMs={}，decisionTotalMs={}",
+            agentId, conversation.getId(), model.getId(), model.getModelCode(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
             (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
             (modelFinished - started) / 1_000_000L);
         try {
@@ -807,6 +813,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
 
     private void validateAgentRequest(AiAgentRequest request) {
         requireModel(request.getChatModelId(), "CHAT");
+        if (request.getTicketAnalysisModelId() != null) {
+            requireProvider(requireModel(request.getTicketAnalysisModelId(), "CHAT").getProviderId());
+        }
         if (Boolean.TRUE.equals(request.getSystemAssistant()) && Boolean.FALSE.equals(request.getEnabled())) {
             throw new ServiceException("系统内部助手必须处于启用状态");
         }
@@ -835,6 +844,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         item.setAgentName(request.getAgentName().trim());
         item.setDescription(request.getDescription());
         item.setChatModelId(request.getChatModelId());
+        item.setTicketAnalysisModelId(request.getTicketAnalysisModelId());
+        item.setTicketAnalysisMaxTokens(request.getTicketAnalysisMaxTokens());
+        item.setTicketAnalysisFallback(request.getTicketAnalysisModelId() != null && Boolean.TRUE.equals(request.getTicketAnalysisFallback()));
         item.setSystemPrompt(request.getSystemPrompt());
         item.setWelcomeMessage(StringUtils.isBlank(request.getWelcomeMessage()) ? null : request.getWelcomeMessage().trim());
         String voiceTransport = defaultValue(request.getVoiceTransport(), "HTTP");
@@ -854,6 +866,10 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             long id = request.getGuidedConsultationTemplateId();
             if (id < 0) throw new ServiceException("简易工单模板无效");
             item.setGuidedConsultationTemplateId(id);
+        }
+        if (request.getGuidedCallPolicy() != null) {
+            request.getGuidedCallPolicy().validate();
+            item.setGuidedCallPolicyJson(JsonUtils.toJsonString(request.getGuidedCallPolicy()));
         }
         if (request.getGuidedFaultHandoffTimeoutSeconds() != null) {
             item.setGuidedFaultHandoffTimeoutSeconds(request.getGuidedFaultHandoffTimeoutSeconds());
@@ -947,13 +963,17 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         }
     }
 
-    private AiAgentResponse response(AiAgent item, String modelName) {
+    private AiAgentResponse response(AiAgent item, String modelName, String analysisModelName) {
         AiAgentResponse value = new AiAgentResponse();
         value.setId(item.getId());
         value.setAgentCode(item.getAgentCode());
         value.setAgentName(item.getAgentName());
         value.setDescription(item.getDescription());
         value.setChatModelId(item.getChatModelId());
+        value.setTicketAnalysisModelId(item.getTicketAnalysisModelId());
+        value.setTicketAnalysisModelName(analysisModelName);
+        value.setTicketAnalysisMaxTokens(item.getTicketAnalysisMaxTokens());
+        value.setTicketAnalysisFallback(item.getTicketAnalysisFallback());
         value.setChatModelName(modelName);
         value.setSystemPrompt(item.getSystemPrompt());
         value.setWelcomeMessage(item.getWelcomeMessage());
@@ -962,6 +982,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         value.setGuidedServiceEnabled(Boolean.TRUE.equals(item.getGuidedServiceEnabled()));
         value.setGuidedHandoffQueueCode(item.getGuidedHandoffQueueCode());
         value.setGuidedHandoffMediaId(item.getGuidedHandoffMediaId());
+        value.setGuidedCallPolicy(GuidedCallPolicy.read(item.getGuidedCallPolicyJson()));
         value.setGuidedFaultHandoffTimeoutSeconds(GuidedHandoffPolicy
             .resolveFaultTimeoutSeconds(item.getGuidedFaultHandoffTimeoutSeconds()));
         value.setGuidedHandoffPhrases(item.getGuidedHandoffPhrases());

@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.dromara.ai.domain.AiSpeechProvider;
 import org.dromara.ai.domain.response.AiRealtimeAsrResponse;
 import org.dromara.ai.provider.AsrProviderRegistry;
+import org.dromara.ai.provider.FunAsrStreamingProvider;
 import org.dromara.ai.provider.AsrSegment;
 import org.dromara.ai.provider.AsrTranscribeRequest;
 import org.dromara.ai.provider.AsrTranscribeResult;
@@ -66,6 +67,29 @@ public class AiRealtimeAsrInternalService {
     AiRealtimeAsrResponse streamInTenant(Long nodeId, int rate, InputStream audio) {
         long started = System.nanoTime();
         var provider = speechProviderSelector.requireDefaultStreamingAsr();
+        boolean sentence = FunAsrStreamingProvider.sentenceMode(provider);
+        log.info("AI MRCP ASR 路由，nodeId={}，providerId={}，providerCode={}，type={}，mode={}",
+            nodeId, provider.getId(), provider.getProviderCode(), provider.getProviderType(),
+            sentence ? "HTTP_SENTENCE" : "STREAMING");
+        if (sentence) {
+            byte[] pcm;
+            try {
+                pcm = audio.readNBytes(MAX_AUDIO_BYTES + 1);
+            } catch (IOException e) {
+                throw new ServiceException("FunASR 音频连接已断开");
+            }
+            if (pcm.length == 0 || pcm.length > MAX_AUDIO_BYTES || (pcm.length & 1) != 0) {
+                throw new ServiceException("FunASR PCM 长度无效");
+            }
+            // The recording default may be a different provider. Keep this turn on the selected realtime endpoint.
+            var target = new AiSpeechProvider();
+            org.springframework.beans.BeanUtils.copyProperties(provider, target);
+            target.setRecordingAsrEndpointUrl(FunAsrStreamingProvider.endpoint(provider));
+            target.setRecordingAsrModel(StringUtils.blankToDefault(provider.getStreamingAsrModel(), provider.getRecordingAsrModel()));
+            var recognized = asrProviderRegistry.get(target.getProviderType()).transcribe(target,
+                new AsrTranscribeRequest(pcm, "pcm", rate, BUSINESS_TYPE, Map.of("nodeId", nodeId)));
+            return new AiRealtimeAsrResponse(StringUtils.trimToEmpty(recognized.fullText()), confidenceOf(recognized), DEFAULT_LANGUAGE);
+        }
         var result = new CompletableFuture<AsrTranscribeResult>();
         var firstText = new AtomicBoolean();
         var listener = new StreamingAsrListener() {

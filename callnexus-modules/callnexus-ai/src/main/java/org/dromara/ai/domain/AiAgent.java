@@ -15,6 +15,11 @@ public class AiAgent extends TenantEntity {
     private String agentName;
     private String description;
     private Long chatModelId;
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private Long ticketAnalysisModelId;
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private Integer ticketAnalysisMaxTokens;
+    private Boolean ticketAnalysisFallback;
     private String systemPrompt;
     @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private String welcomeMessage;
@@ -23,6 +28,7 @@ public class AiAgent extends TenantEntity {
     private Boolean guidedServiceEnabled;
     private String guidedHandoffQueueCode;
     private Integer guidedFaultHandoffTimeoutSeconds;
+    private String guidedCallPolicyJson;
     private Long guidedHandoffMediaId;
     private String guidedHandoffPhrases;
     private String guidedHandoffGuidance;

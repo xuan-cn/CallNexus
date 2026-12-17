@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.dromara.ai.config.AiKnowledgeProperties;
 import org.dromara.ai.domain.AiAgent;
 import org.dromara.ai.mapper.AiAgentMapper;
+import org.dromara.ai.provider.FunAsrStreamingProvider;
 import org.dromara.ai.realtime.AiRealtimeTokenService;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
@@ -40,7 +41,10 @@ public class AiRealtimeDialplanService implements AiAgentDialplanQueryService {
             throw new ServiceException("AI 实时音频 WebSocket 地址未配置");
         }
         requireAgent(agentId);
-        speechProviderSelector.requireDefaultStreamingAsr();
+        var asr = speechProviderSelector.requireDefaultStreamingAsr();
+        if (isAudioStreamTransport() && FunAsrStreamingProvider.sentenceMode(asr)) {
+            throw new ServiceException("连续音频通话需要 FunASR WebSocket 服务，HTTP 整句识别仅适用于 UniMRCP");
+        }
         speechProviderSelector.requireDefaultTts();
     }
 

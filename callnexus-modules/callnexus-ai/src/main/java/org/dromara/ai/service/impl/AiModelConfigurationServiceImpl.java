@@ -166,7 +166,8 @@ public class AiModelConfigurationServiceImpl implements AiModelConfigurationServ
                 .or().eq(AiKnowledgeBase::getPendingEmbeddingModelId, id))) > 0) {
             throw new ServiceException("模型仍被知识库使用，不能删除");
         }
-        if (agentMapper.selectCount(new LambdaQueryWrapper<AiAgent>().eq(AiAgent::getChatModelId, id)) > 0) {
+        if (agentMapper.selectCount(new LambdaQueryWrapper<AiAgent>().and(q -> q.eq(AiAgent::getChatModelId, id)
+            .or().eq(AiAgent::getTicketAnalysisModelId, id))) > 0) {
             throw new ServiceException("模型仍被 AI 助手使用，不能删除");
         }
         if (modelMapper.deleteById(id) != 1) throw new ServiceException("模型不存在");
