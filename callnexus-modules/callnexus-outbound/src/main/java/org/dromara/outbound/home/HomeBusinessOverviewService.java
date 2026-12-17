@@ -16,6 +16,7 @@ import org.dromara.customer.customer.mapper.CustomerMapper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.support.GovTicketSourceFilter;
 import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
@@ -50,6 +51,7 @@ public class HomeBusinessOverviewService {
     private final CustomerMapper customerMapper;
     private final CustomerAssignmentMapper customerAssignmentMapper;
     private final TicketMapper ticketMapper;
+    private final GovTicketSourceFilter govTicketSourceFilter;
     private final WaterTicketDispatchMapper waterTicketDispatchMapper;
     private final CallSessionMapper callSessionMapper;
     private final VoiceMailMessageMapper voiceMailMessageMapper;
@@ -128,14 +130,8 @@ public class HomeBusinessOverviewService {
                     .isNull(Ticket::getTicketKind)
                     .or()
                     .eq(Ticket::getTicketKind, ""))));
-            long gov = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
-                .and(w -> w.eq(Ticket::getCallSource, "GOV_12345")
-                    .or()
-                    .like(Ticket::getCallSource, "12345")
-                    .or()
-                    .like(Ticket::getCallSource, "市政")
-                    .or()
-                    .like(Ticket::getCallSource, "政府"))));
+            // Same rule as gov ticket list: template custom source options + form_data.
+            long gov = nz(govTicketSourceFilter.countAll());
             long periodNew = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
                 .ge(Ticket::getCreateTime, rangeStart)
                 .lt(Ticket::getCreateTime, rangeEnd)));
