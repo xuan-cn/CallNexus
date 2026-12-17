@@ -18,6 +18,7 @@ import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.service.TicketProcessService;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.domain.WaterTicketSecondaryOp;
@@ -54,6 +55,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private final WaterIntegrationService waterIntegrationService;
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final TicketApplicationService ticketApplicationService;
+    private final TicketClaimService ticketClaimService;
     private final ApplicationEventPublisher eventPublisher;
 
     @Override
@@ -63,6 +65,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("缺少操作类型");
         }
         Ticket ticket = requireTicket(ticketId);
+        ticketClaimService.assertWritable(ticket);
         String action = request.getAction().trim().toUpperCase(Locale.ROOT);
         return switch (action) {
             case "URGE" -> urge(ticket, request);
@@ -93,6 +96,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     @Transactional(rollbackFor = Exception.class)
     public TicketResponse extractOpinion(Long ticketId, String sourceText) {
         Ticket ticket = requireTicket(ticketId);
+        ticketClaimService.assertWritable(ticket);
         String text = StringUtils.hasText(sourceText) ? sourceText : firstNonBlank(ticket.getCallReason(), ticket.getAiCustomerOpinion());
         String satisfaction = inferSatisfaction(text);
         String opinion = summarizeOpinion(text);

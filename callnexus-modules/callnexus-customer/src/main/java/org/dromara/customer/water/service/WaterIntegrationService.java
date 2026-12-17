@@ -22,6 +22,7 @@ import org.dromara.customer.ticket.domain.TicketProcessEvent;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketRoutingService;
 import org.dromara.customer.water.domain.dto.WaterVisitPolicyDtos;
@@ -68,6 +69,7 @@ public class WaterIntegrationService {
     private final org.dromara.customer.water.mapper.WaterTicketSecondaryOpMapper secondaryOpMapper;
     private final WaterQueryLogMapper queryLogMapper;
     private final TicketMapper ticketMapper;
+    private final TicketClaimService ticketClaimService;
     private final TicketProcessEventMapper ticketProcessEventMapper;
     private final CallSessionMapper callSessionMapper;
     private final AiTicketDraftMapper aiTicketDraftMapper;
@@ -436,6 +438,9 @@ public class WaterIntegrationService {
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "ticketPush");
         Ticket ticket = findTicketByNo(request.getTicketNo());
+        if (ticket != null) {
+            ticketClaimService.assertWritable(ticket);
+        }
         boolean useTicketDepartment = !StringUtils.hasText(request.getSuggestedDeptCode());
         if (ticket != null && !jdbc.queryForList("""
             SELECT ticket_id FROM cc_ticket_routing_result WHERE tenant_id = ? AND ticket_id = ?
@@ -831,6 +836,8 @@ public class WaterIntegrationService {
             existing.setTicketNo(request.getTicketNo());
             existing.setExternalTicketNo(result.getExternalTicketNo());
             existing.setDispatchStatus("待签收");
+            existing.setPendingSignDept(request.getSuggestedDeptName());
+            existing.setAssignDept(request.getSuggestedDeptName());
             existing.setPushedAt(now);
             existing.setRawJson(JsonUtils.toJsonString(result));
             dispatchMapper.insert(existing);
@@ -838,6 +845,12 @@ public class WaterIntegrationService {
             existing.setDispatchStatus("待签收");
             existing.setPushedAt(now);
             existing.setExternalTicketNo(result.getExternalTicketNo());
+            if (StringUtils.hasText(request.getSuggestedDeptName())) {
+                existing.setPendingSignDept(request.getSuggestedDeptName());
+                if (!StringUtils.hasText(existing.getAssignDept())) {
+                    existing.setAssignDept(request.getSuggestedDeptName());
+                }
+            }
             if (ticket != null) {
                 existing.setTicketId(ticket.getId());
             }
@@ -922,14 +935,17 @@ public class WaterIntegrationService {
         if (StringUtils.hasText(view.getStatus())) {
             entity.setDispatchStatus(view.getStatus());
         }
+        entity.setPendingSignDept(first(view.getPendingSignDept(), entity.getPendingSignDept()));
         entity.setSignDept(first(view.getSignDept(), entity.getSignDept()));
         entity.setSignPerson(first(view.getSignPerson(), entity.getSignPerson()));
         entity.setSignTime(parseDate(view.getSignTime(), entity.getSignTime()));
+        entity.setAssignDept(first(view.getAssignDept(), entity.getAssignDept()));
         entity.setAssignTime(parseDate(view.getAssignTime(), entity.getAssignTime()));
         entity.setResponsiblePerson(first(view.getResponsiblePerson(), entity.getResponsiblePerson()));
         entity.setResponsiblePhone(first(view.getResponsiblePhone(), entity.getResponsiblePhone()));
         entity.setExpectedArrivalTime(parseDate(view.getExpectedArrivalTime(), entity.getExpectedArrivalTime()));
         entity.setExpectedArrivalNote(first(view.getExpectedArrivalNote(), entity.getExpectedArrivalNote()));
+        entity.setExpectedArrivalSystemTime(parseDate(view.getExpectedArrivalSystemTime(), entity.getExpectedArrivalSystemTime()));
         entity.setActualArrivalTime(parseDate(view.getActualArrivalTime(), entity.getActualArrivalTime()));
         entity.setActualArrivalSystemTime(parseDate(view.getActualArrivalSystemTime(), entity.getActualArrivalSystemTime()));
         entity.setEventCause(first(view.getEventCause(), entity.getEventCause()));
@@ -954,6 +970,35 @@ public class WaterIntegrationService {
         entity.setResponsibility(first(view.getResponsibility(), entity.getResponsibility()));
         entity.setUserOpinion(first(view.getUserOpinion(), entity.getUserOpinion()));
         entity.setRemark(first(view.getRemark(), entity.getRemark()));
+        if (view.getFollowUps() != null) {
+            entity.setEventsJson(JsonUtils.toJsonString(view.getFollowUps()));
+        }
+        // 对方未回写时，按 PDF 脚注规则本地补齐：进场 1 小时、超时按上报相对发单
+        fillArrivalAndOvertimeFlags(entity);
+        // 未签收部门缺省用转办/签收部门
+        if (!StringUtils.hasText(entity.getPendingSignDept())) {
+            entity.setPendingSignDept(first(entity.getSignDept(), entity.getAssignDept()));
+        }
+        if (!StringUtils.hasText(entity.getAssignDept()) && StringUtils.hasText(entity.getSignDept())) {
+            entity.setAssignDept(entity.getSignDept());
+        }
+    }
+
+    private void fillArrivalAndOvertimeFlags(WaterTicketDispatch entity) {
+        Date pushAnchor = entity.getPushedAt() != null ? entity.getPushedAt() : entity.getAssignTime();
+        Date arrivalSys = entity.getActualArrivalSystemTime() != null
+            ? entity.getActualArrivalSystemTime()
+            : entity.getActualArrivalTime();
+        if (!StringUtils.hasText(entity.getArrivalOnTime()) && pushAnchor != null && arrivalSys != null) {
+            long minutes = Math.abs(arrivalSys.getTime() - pushAnchor.getTime()) / 60_000L;
+            entity.setArrivalOnTime(minutes <= 60 ? "及时" : "未及时");
+        }
+        Date reportAt = entity.getReportTime() != null ? entity.getReportTime() : entity.getCloseTime();
+        if (!StringUtils.hasText(entity.getOvertime()) && pushAnchor != null && reportAt != null) {
+            // 无客服录入时限时：超过 24 小时视为超时（对方有值时不覆盖）
+            long hours = Math.abs(reportAt.getTime() - pushAnchor.getTime()) / 3_600_000L;
+            entity.setOvertime(hours <= 24 ? "未超时" : "超时");
+        }
     }
 
     private WaterDtos.DispatchStatusView toDispatchView(WaterTicketDispatch entity) {
@@ -962,14 +1007,17 @@ public class WaterIntegrationService {
         view.setTicketNo(entity.getTicketNo());
         view.setExternalTicketNo(entity.getExternalTicketNo());
         view.setStatus(entity.getDispatchStatus());
+        view.setPendingSignDept(entity.getPendingSignDept());
         view.setSignDept(entity.getSignDept());
         view.setSignPerson(entity.getSignPerson());
         view.setSignTime(formatDate(entity.getSignTime()));
+        view.setAssignDept(entity.getAssignDept());
         view.setAssignTime(formatDate(entity.getAssignTime()));
         view.setResponsiblePerson(entity.getResponsiblePerson());
         view.setResponsiblePhone(entity.getResponsiblePhone());
         view.setExpectedArrivalTime(formatDate(entity.getExpectedArrivalTime()));
         view.setExpectedArrivalNote(entity.getExpectedArrivalNote());
+        view.setExpectedArrivalSystemTime(formatDate(entity.getExpectedArrivalSystemTime()));
         view.setActualArrivalTime(formatDate(entity.getActualArrivalTime()));
         view.setActualArrivalSystemTime(formatDate(entity.getActualArrivalSystemTime()));
         view.setEventCause(entity.getEventCause());
@@ -992,9 +1040,23 @@ public class WaterIntegrationService {
         view.setResponsibility(entity.getResponsibility());
         view.setUserOpinion(entity.getUserOpinion());
         view.setRemark(entity.getRemark());
+        view.setFollowUps(parseFollowUps(entity.getEventsJson()));
         Date updated = entity.getUpdateTime() != null ? entity.getUpdateTime() : entity.getCreateTime();
         view.setUpdatedAt(formatDate(updated));
         return view;
+    }
+
+    private java.util.List<WaterDtos.DispatchFollowUpItem> parseFollowUps(String eventsJson) {
+        if (!StringUtils.hasText(eventsJson)) {
+            return java.util.List.of();
+        }
+        try {
+            java.util.List<WaterDtos.DispatchFollowUpItem> items =
+                JsonUtils.parseArray(eventsJson, WaterDtos.DispatchFollowUpItem.class);
+            return items == null ? java.util.List.of() : items;
+        } catch (Exception ignored) {
+            return java.util.List.of();
+        }
     }
 
     private WaterTicketDispatch findDispatch(String ticketNo, String externalTicketNo) {

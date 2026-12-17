@@ -80,7 +80,15 @@ public class WaterDistrictCatalog {
         Map.entry("城北", "城北区"),
         Map.entry("eastDistrict", "城东区"),
         Map.entry("westDistrict", "城西区"),
-        Map.entry("northDistrict", "城北区")
+        Map.entry("northDistrict", "城北区"),
+        Map.entry("southDistrict", "城南新区"),
+        Map.entry("southNewDistrict", "城南新区"),
+        Map.entry("haihuNewDistrict", "海湖新区"),
+        Map.entry("economicDevelopmentZone", "经开区"),
+        Map.entry("biotechPark", "生物园区"),
+        Map.entry("equipmentPark", "装备园区"),
+        Map.entry("duoba", "多巴"),
+        Map.entry("other", "其他")
     );
 
     public static String exactRoutingRegion(String value) {

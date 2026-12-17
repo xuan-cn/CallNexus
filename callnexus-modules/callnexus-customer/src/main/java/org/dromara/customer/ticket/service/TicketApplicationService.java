@@ -12,6 +12,8 @@ import org.dromara.common.mybatis.core.page.TableDataInfo;
 public interface TicketApplicationService {
     TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery);
     TicketResponse get(Long id);
+    /** 进处理页自动认领；若已被他人认领则原样返回 */
+    TicketResponse claim(Long id);
     Long create(CreateTicketRequest request);
     void submit(Long id);
     void resolveDirectly(Long id);

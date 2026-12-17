@@ -304,14 +304,20 @@ public final class WaterDtos {
         private String ticketNo;
         private Long ticketId;
         private String status;
+        /** 未签收部门 */
+        private String pendingSignDept;
         private String signDept;
         private String signPerson;
         private String signTime;
+        /** 派工部门 */
+        private String assignDept;
         private String assignTime;
         private String responsiblePerson;
         private String responsiblePhone;
         private String expectedArrivalTime;
         private String expectedArrivalNote;
+        /** 预计进场系统时间 */
+        private String expectedArrivalSystemTime;
         private String actualArrivalTime;
         private String actualArrivalSystemTime;
         private String eventCause;
@@ -335,6 +341,17 @@ public final class WaterDtos {
         private String userOpinion;
         private String remark;
         private String updatedAt;
+        /** 二级办理跟进（含附件），对齐客户 PDF「跟进信息」 */
+        private java.util.List<DispatchFollowUpItem> followUps;
+    }
+
+    @Data
+    public static class DispatchFollowUpItem {
+        private String content;
+        private String operatedAt;
+        private String operatorName;
+        private String deptName;
+        private String attachments;
     }
 
     @Data

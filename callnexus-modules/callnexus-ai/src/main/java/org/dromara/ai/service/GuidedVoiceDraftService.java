@@ -13,11 +13,13 @@ import org.dromara.ai.mapper.AiTicketDraftMapper;
 import org.dromara.ai.mapper.AiTicketDraftTaskMapper;
 import org.dromara.ai.mapper.AiTicketPolicyMapper;
 import org.dromara.ai.mapper.AiAgentMapper;
+import org.dromara.ai.event.AiTicketDraftReadyNoticeEvent;
 import org.dromara.ai.service.impl.AiTicketAutoCreationService;
 import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.ai.service.model.GuidedTurnDecision;
 import org.dromara.common.json.utils.JsonUtils;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,6 +37,7 @@ public class GuidedVoiceDraftService {
     private final AiTicketSampleClassificationService classification;
     private final AiAgentMapper agents;
     private final AiTicketAutoCreationService autoCreation;
+    private final ApplicationEventPublisher eventPublisher;
 
     public Setup load(Long agentId, String callerNumber) {
         return load(agentId, callerNumber, true);
@@ -117,6 +120,14 @@ public class GuidedVoiceDraftService {
         draft.setEvidenceJson("[]");
         draft.setVersion(0);
         drafts.insert(draft);
+        eventPublisher.publishEvent(new AiTicketDraftReadyNoticeEvent(
+            draft.getId(),
+            draft.getTitle(),
+            draft.getCallerNumber(),
+            draft.getStatus(),
+            draft.getVersion(),
+            draft.getSourceCallId()
+        ));
         if (intake.hasInferredFields()) {
             var task = new AiTicketDraftTask();
             task.setPolicyId(GuidedIntake.DRAFT_POLICY_ID);

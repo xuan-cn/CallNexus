@@ -15,7 +15,11 @@ import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.customer.customer.domain.Customer;
 import org.dromara.customer.customer.mapper.CustomerMapper;
 import org.dromara.customer.form.domain.FormBusinessType;
+import org.dromara.customer.form.domain.FormField;
+import org.dromara.customer.form.domain.FormFieldOption;
 import org.dromara.customer.form.domain.FormTemplate;
+import org.dromara.customer.form.mapper.FormFieldMapper;
+import org.dromara.customer.form.mapper.FormFieldOptionMapper;
 import org.dromara.customer.form.mapper.FormTemplateMapper;
 import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.form.service.DynamicFormQueryService;
@@ -32,6 +36,7 @@ import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.service.TicketDeadlineService;
 import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
 import org.dromara.customer.water.domain.WaterDispatchStatuses;
@@ -42,6 +47,7 @@ import org.dromara.customer.water.support.WaterVisitSupport;
 import org.dromara.call.service.CallBusinessAssociationService;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.dromara.customer.ticket.event.TicketCreatedNoticeEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.ObjectProvider;
@@ -49,11 +55,14 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.time.LocalDateTime;
 import java.time.Duration;
@@ -70,6 +79,8 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private final TicketMapper ticketMapper;
     private final CustomerMapper customerMapper;
     private final FormTemplateMapper formTemplateMapper;
+    private final FormFieldMapper formFieldMapper;
+    private final FormFieldOptionMapper formFieldOptionMapper;
     private final DynamicFormSubmissionService formSubmissionService;
     private final DynamicFormQueryService formQueryService;
     private final CallBusinessAssociationService callBusinessAssociationService;
@@ -80,6 +91,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private final TicketProcessEventMapper ticketProcessEventMapper;
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final ApplicationEventPublisher eventPublisher;
+    private final TicketClaimService ticketClaimService;
 
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
@@ -247,6 +259,15 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         formSubmissionService.validateAndSave(request.getTemplateId(), FormBusinessType.TICKET, ticket.getId(), request.getFormData());
         callBusinessAssociationService.associateTicket(request.getSourceCallId(), ticket.getId(), request.getCustomerId());
         syncCustomerAccountNo(request.getCustomerId(), ticket.getAccountNo());
+        eventPublisher.publishEvent(new TicketCreatedNoticeEvent(
+            ticket.getId(),
+            ticket.getTicketNo(),
+            ticket.getTicketKind(),
+            ticket.getBizCategory(),
+            ticket.getBizTopic(),
+            ticket.getCallSource(),
+            ticket.getCreateBy()
+        ));
         return ticket.getId();
     }
 
@@ -307,6 +328,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Transactional(rollbackFor = Exception.class)
     public void resolveDirectly(Long id, TicketCloseRequest request) {
         Ticket ticket = requireTicket(id);
+        ticketClaimService.assertWritable(ticket);
         if (ticket.getTicketStatus() != TicketStatus.OPEN && ticket.getTicketStatus() != TicketStatus.PROCESSING) {
             throw new ServiceException("只有待处理或处理中的工单可以办结");
         }
@@ -656,6 +678,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Transactional(rollbackFor = Exception.class)
     public void updateDeadline(Long id, UpdateTicketDeadlineRequest request) {
         Ticket ticket = requireTicket(id);
+        ticketClaimService.assertWritable(ticket);
         if (ticket.getTicketStatus() != TicketStatus.OPEN && ticket.getTicketStatus() != TicketStatus.PROCESSING) {
             throw new ServiceException("只有待处理或处理中的工单可以修改办结时限");
         }
@@ -687,6 +710,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Transactional(rollbackFor = Exception.class)
     public void updateUrgency(Long id, UpdateTicketUrgencyRequest request) {
         Ticket ticket = requireTicket(id);
+        ticketClaimService.assertWritable(ticket);
         ticketUrgencyLevelService.applyToTicket(ticket, request.getUrgencyLevelId());
         if (ticketMapper.updateById(ticket) != 1) {
             throw new ServiceException("工单已被其他用户修改，请刷新后重试");
@@ -833,7 +857,18 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             response.setRemainingSeconds(Duration.between(LocalDateTime.now(), toLocalDateTime(ticket.getDueAt())).getSeconds());
         }
         response.setCreateTime(toLocalDateTime(ticket.getCreateTime()));
+        response.setClaimUserId(ticket.getClaimUserId());
+        response.setClaimUserName(ticket.getClaimUserName());
+        response.setClaimAt(toLocalDateTime(ticket.getClaimAt()));
+        response.setClaimedByMe(ticketClaimService.isClaimedByMe(ticket));
         return response;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public TicketResponse claim(Long id) {
+        ticketClaimService.claim(id);
+        return get(id);
     }
 
     private LocalDateTime toLocalDateTime(Date date) {
@@ -889,16 +924,170 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         }
         String source = callSource.trim();
         if ("GOV".equalsIgnoreCase(source) || "GOVERNMENT".equalsIgnoreCase(source)) {
-            wrapper.and(w -> w.eq(Ticket::getCallSource, "GOV_12345")
-                .or()
-                .like(Ticket::getCallSource, "12345")
-                .or()
-                .like(Ticket::getCallSource, "市政")
-                .or()
-                .like(Ticket::getCallSource, "政府"));
+            applyGovCallSourceFilter(wrapper);
             return;
         }
         wrapper.eq(Ticket::getCallSource, source);
+    }
+
+    /**
+     * 政府工单：按受理模板「工单来源」自定义选项的类型名称匹配
+     * （如 市政府 / 12345），同时兼容主表 call_source 与 form_data 实填值。
+     */
+    private void applyGovCallSourceFilter(LambdaQueryWrapper<Ticket> wrapper) {
+        GovSourceMatch match = resolveGovSourceMatch();
+        List<String> typeNames = match.typeNames();
+        List<String> fieldCodes = match.fieldCodes();
+        if (typeNames.isEmpty()) {
+            // 模板未配政府类选项时，退回主表关键字
+            wrapper.and(w -> w.eq(Ticket::getCallSource, "GOV_12345")
+                .or().like(Ticket::getCallSource, "12345")
+                .or().like(Ticket::getCallSource, "市政")
+                .or().like(Ticket::getCallSource, "政府"));
+            return;
+        }
+
+        wrapper.and(w -> {
+            boolean first = true;
+            for (String name : typeNames) {
+                if (!StringUtils.hasText(name)) {
+                    continue;
+                }
+                if (first) {
+                    w.eq(Ticket::getCallSource, name);
+                    first = false;
+                } else {
+                    w.or().eq(Ticket::getCallSource, name);
+                }
+                w.or().like(Ticket::getCallSource, name);
+            }
+            // 自定义字段实填：JSON 路径按 fieldCode 精确比对选项 value/label
+            if (!fieldCodes.isEmpty()) {
+                StringBuilder exists = new StringBuilder("""
+                    EXISTS (
+                      SELECT 1 FROM cc_form_submission s
+                      WHERE s.business_type = 'TICKET'
+                        AND s.business_id = cc_ticket.id
+                        AND (s.deleted = 0 OR s.deleted IS NULL)
+                        AND (
+                    """);
+                List<Object> params = new ArrayList<>();
+                boolean predFirst = true;
+                for (String code : fieldCodes) {
+                    if (!StringUtils.hasText(code)) {
+                        continue;
+                    }
+                    String jsonPath = "$." + code.trim();
+                    for (String name : typeNames) {
+                        if (!StringUtils.hasText(name)) {
+                            continue;
+                        }
+                        if (!predFirst) {
+                            exists.append(" OR ");
+                        }
+                        predFirst = false;
+                        exists.append("JSON_UNQUOTE(JSON_EXTRACT(s.form_data, {")
+                            .append(params.size())
+                            .append("})) = {")
+                            .append(params.size() + 1)
+                            .append('}');
+                        params.add(jsonPath);
+                        params.add(name);
+                    }
+                }
+                exists.append("))");
+                if (!predFirst) {
+                    w.or().apply(exists.toString(), params.toArray());
+                }
+            }
+        });
+    }
+
+    private record GovSourceMatch(List<String> fieldCodes, List<String> typeNames) {}
+
+    /** 从工单模板「工单来源」字段选项中收集政府类类型名（label + value） */
+    private GovSourceMatch resolveGovSourceMatch() {
+        Set<String> fieldCodes = new LinkedHashSet<>();
+        Set<String> typeNames = new LinkedHashSet<>();
+        // 兜底：业务上常见的政府类名称
+        typeNames.add("市政府");
+        typeNames.add("GOV_12345");
+        typeNames.add("12345");
+
+        List<FormField> sourceFields = formFieldMapper.selectList(new LambdaQueryWrapper<FormField>()
+            .eq(FormField::getEnabled, true)
+            .and(w -> w.eq(FormField::getFieldCode, "callSource")
+                .or().eq(FormField::getFieldCode, "sourceChannel")
+                .or().eq(FormField::getFieldCode, "ticketSource")
+                .or().eq(FormField::getFieldName, "工单来源")
+                .or().likeRight(FormField::getFieldName, "来源")
+                .or().likeLeft(FormField::getFieldName, "来源")));
+        if (sourceFields == null || sourceFields.isEmpty()) {
+            return new GovSourceMatch(List.of("callSource"), List.copyOf(typeNames));
+        }
+
+        List<Long> fieldIds = new ArrayList<>();
+        for (FormField field : sourceFields) {
+            if (field == null || !StringUtils.hasText(field.getFieldCode())) {
+                continue;
+            }
+            // 只收「来源」相关，避免误伤其它带「来源」字样的字段
+            String code = field.getFieldCode().trim();
+            String name = field.getFieldName() == null ? "" : field.getFieldName().trim();
+            boolean sourceLike = "callSource".equals(code)
+                || "sourceChannel".equals(code)
+                || "ticketSource".equals(code)
+                || "工单来源".equals(name)
+                || name.endsWith("来源")
+                || "来源".equals(name);
+            if (!sourceLike) {
+                continue;
+            }
+            fieldCodes.add(code);
+            fieldIds.add(field.getId());
+        }
+
+        if (!fieldIds.isEmpty()) {
+            List<FormFieldOption> options = formFieldOptionMapper.selectList(new LambdaQueryWrapper<FormFieldOption>()
+                .in(FormFieldOption::getFieldId, fieldIds)
+                .eq(FormFieldOption::getEnabled, true));
+            for (FormFieldOption option : options == null ? List.<FormFieldOption>of() : options) {
+                String label = option.getOptionLabel() == null ? "" : option.getOptionLabel().trim();
+                String value = option.getOptionValue() == null ? "" : option.getOptionValue().trim();
+                // 只收政府类类型名（市政府/12345…），不把媒体等算进政府工单
+                if (isGovTypeName(label) || isGovTypeName(value)) {
+                    if (StringUtils.hasText(label)) {
+                        typeNames.add(label);
+                    }
+                    if (StringUtils.hasText(value)) {
+                        typeNames.add(value);
+                    }
+                }
+            }
+        }
+
+        if (fieldCodes.isEmpty()) {
+            fieldCodes.add("callSource");
+        }
+        return new GovSourceMatch(List.copyOf(fieldCodes), List.copyOf(typeNames));
+    }
+
+    /** 政府类类型名：按自定义选项文案识别（市政府、12345 等） */
+    private static boolean isGovTypeName(String callSource) {
+        if (callSource == null || callSource.isBlank()) {
+            return false;
+        }
+        String raw = callSource.trim();
+        String upper = raw.toUpperCase();
+        if ("GOV_12345".equals(upper) || "GOV".equals(upper)) {
+            return true;
+        }
+        return raw.contains("12345")
+            || raw.contains("市政")
+            || raw.contains("政府")
+            || upper.contains("GOV")
+            || upper.contains("MUNICIPAL")
+            || upper.contains("GOVERNMENT");
     }
 
     private void applyTicketKindFilter(LambdaQueryWrapper<Ticket> wrapper, String ticketKind) {
@@ -1012,7 +1201,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             }
         }
         ticket.setOutageHit(outageHit);
-        ticket.setCallSource(firstText(request.getCallSource(), formText(formData, "callSource", "sourceChannel")));
+        ticket.setCallSource(resolveCallSource(request.getCallSource(), formData));
         ticket.setSourceRefNo(firstText(request.getSourceRefNo(), formText(formData, "sourceRefNo")));
         ticket.setCallReason(firstText(request.getCallReason(), formText(formData, "callReason", "issueDescription")));
         if (ticket.getTicketKind() == null || ticket.getTicketKind().isBlank()) {
@@ -1062,7 +1251,49 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return raw.contains("12345")
             || raw.contains("媒体")
             || raw.contains("市政")
-            || raw.contains("政府");
+            || raw.contains("政府")
+            || upper.contains("GOV")
+            || upper.contains("MUNICIPAL")
+            || upper.contains("GOVERNMENT");
+    }
+
+    private static boolean isGenericUserSource(String callSource) {
+        if (callSource == null || callSource.isBlank()) {
+            return true;
+        }
+        return "USER".equalsIgnoreCase(callSource.trim())
+            || "用户".equals(callSource.trim())
+            || "用户来电".equals(callSource.trim());
+    }
+
+    /**
+     * 工单来源写入主表：优先政府/媒体等优先来源；避免表单已是「市政府」而 call_source 仍落成 USER。
+     */
+    private String resolveCallSource(String preferred, Map<String, Object> formData) {
+        String fromReq = preferred == null ? "" : preferred.trim();
+        String fromForm = formText(formData,
+            "callSource", "sourceChannel", "ticketSource", "工单来源", "来源");
+        if (isPriorityCallSource(fromForm) && (fromReq.isBlank() || isGenericUserSource(fromReq))) {
+            return fromForm.trim();
+        }
+        if (!fromReq.isBlank()) {
+            return fromReq;
+        }
+        if (fromForm != null && !fromForm.isBlank()) {
+            return fromForm.trim();
+        }
+        if (formData != null) {
+            for (Object value : formData.values()) {
+                if (value == null) {
+                    continue;
+                }
+                String text = String.valueOf(value).trim();
+                if (isPriorityCallSource(text)) {
+                    return text;
+                }
+            }
+        }
+        return "USER";
     }
 
     private String firstText(String preferred, String fallback) {
