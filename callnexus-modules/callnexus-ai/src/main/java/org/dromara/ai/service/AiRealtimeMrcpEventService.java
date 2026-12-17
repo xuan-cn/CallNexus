@@ -419,8 +419,12 @@ public class AiRealtimeMrcpEventService {
         }
         boolean detectedSpeech = "DETECTED_SPEECH".equals(eventName);
         String recognitionEventId = detectedSpeech ? recognitionEventKey(headers) : null;
-        if (StringUtils.isNotBlank(recognized) && !runtime.claimRecognitionEvent(recognitionEventId)) return;
-        if (detectedSpeech && ("begin-speaking".equalsIgnoreCase(speechType) || StringUtils.isNotBlank(recognized))) {
+        boolean onset = detectedSpeech && "begin-speaking".equalsIgnoreCase(speechType);
+        boolean fast = "SENSITIVE".equals(runtime.bargeInMode);
+        if (detectedSpeech && !onset && !hasSpeechContent(recognized)) recognized = null;
+        if (!onset && StringUtils.isNotBlank(recognized) && !runtime.claimRecognitionEvent(recognitionEventId)) return;
+        if (onset && runtime.waitingSpeakComplete.get()) runtime.playbackOnset.set(true);
+        if (detectedSpeech && (onset ? fast : StringUtils.isNotBlank(recognized))) {
             ActiveSpeak interrupt = null;
             synchronized (runtime.playbackTransitionLock) {
                 var plan = runtime.closing.current();
@@ -437,8 +441,8 @@ public class AiRealtimeMrcpEventService {
                 markListening(runtime);
             }
         }
-        if ("DETECTED_SPEECH".equals(eventName) && "begin-speaking".equalsIgnoreCase(speechType)) {
-            handleBargeInBegin(runtime);
+        if (onset) {
+            if (fast) handleBargeInBegin(runtime);
             if (faultHandoffEnabled(runtime) && runtime.recognizing.get()) {
                 Object input = new Object();
                 if (runtime.asrFaultWatch.compareAndSet(null, input)) {
@@ -447,7 +451,8 @@ public class AiRealtimeMrcpEventService {
             }
             return;
         }
-        if ("DETECTED_SPEECH".equals(eventName)) {
+        boolean playbackOnset = detectedSpeech && runtime.playbackOnset.getAndSet(false);
+        if (detectedSpeech) {
             runtime.openingRecognitionActive.set(false);
         }
         final String result = recognized;
@@ -458,9 +463,20 @@ public class AiRealtimeMrcpEventService {
         }
         if (detectedSpeech && StringUtils.isBlank(result)) {
             runtime.asrFaultWatch.set(null);
-            if (runtime.recognizing.get() && isExplicitAsrFailure(headers) && handoffOnVoiceFault(runtime, "ASR_ERROR")) return;
+            if (!runtime.claimRecognitionEvent(recognitionEventId)) return;
+            boolean failure = isExplicitAsrFailure(headers);
+            if (runtime.recognizing.get() && failure && handoffOnVoiceFault(runtime, "ASR_ERROR")) return;
+            if (ignorePlaybackEmpty(runtime.waitingSpeakComplete.get(), playbackOnset, failure)
+                && !runtime.controlResumeInProgress.get()) {
+                if (runtime.recognizing.compareAndSet(true, false)) {
+                    log.info("AI UniMRCP 播报探听为空，不计入沉默次数，businessCallId={}，mode={}",
+                        runtime.businessCallId, runtime.bargeInMode);
+                    scheduleRecognizeRetry(runtime);
+                }
+                return;
+            }
             if (runtime.workflowActive.get() && isExplicitNoInput(headers) && !runtime.waitingSpeakComplete.get()) {
-                if (!runtime.claimRecognitionEvent(recognitionEventKey(headers)) || !runtime.recognizing.compareAndSet(true, false)) return;
+                if (!runtime.recognizing.compareAndSet(true, false)) return;
                 long generation = runtime.turnGeneration.get();
                 long inputSequence = runtime.acceptedInputSequence.get();
                 executor.execute(() -> TenantHelper.dynamic(runtime.tenantId, () -> {
@@ -492,8 +508,10 @@ public class AiRealtimeMrcpEventService {
             return;
         }
         if (StringUtils.isNotBlank(result)) runtime.asrFaultWatch.set(null);
-        // 控场只能由播报期间的 begin-speaking 事件触发。最终识别结果可能晚于实际播放结束，
-        // 不能再拿残留的 activeSpeak 状态重新判定，否则正常轮到客户说话也会误播控场话术。
+        // 非灵敏模式等到有效文本再控场；播报已结束则按正常回答处理。
+        if (!fast && playbackOnset && StringUtils.isNotBlank(result) && isBargeInPlayback(runtime)) {
+            handleControlBargeIn(runtime, "FINAL_SPEECH");
+        }
         if (StringUtils.isNotBlank(result) && runtime.controlResumeInProgress.get()) {
             runtime.recognizing.set(false);
             appendRealtimeTranscriptSegmentAsync(runtime, SPEAKER_CUSTOMER, SOURCE_REALTIME_ASR,
@@ -613,6 +631,14 @@ public class AiRealtimeMrcpEventService {
         scheduleRecognizeRetry(runtime);
     }
 
+    static boolean hasSpeechContent(String text) {
+        return text != null && text.codePoints().anyMatch(Character::isLetterOrDigit);
+    }
+
+    static boolean ignorePlaybackEmpty(boolean playing, boolean playbackOnset, boolean failure) {
+        return !failure && (playing || playbackOnset);
+    }
+
     static boolean isExplicitNoInput(Map<String, String> headers) {
         for (String name : List.of("Completion-Cause", "MRCP-Completion-Cause", "Speech-Completion-Cause")) {
             String cause = header(headers, name);
@@ -643,7 +669,8 @@ public class AiRealtimeMrcpEventService {
                     if (active != null) {
                         tryRecognizeDuringPlayback(runtime, active.opening());
                     }
-                } else {
+                } else if (!runtime.waitingSpeakComplete.get() && !runtime.recognizing.get()
+                    && !runtime.turnInProgress.get() && runtime.digitCollection.get() == null) {
                     resumeListening(runtime);
                 }
             }
@@ -3161,8 +3188,7 @@ public class AiRealtimeMrcpEventService {
                              int maxCount, int cooldownMs) { }
 
     private boolean handleControlBargeIn(RuntimeSession runtime, String reason) {
-        if (!"BEGIN_SPEAKING".equals(reason)
-            || !"CONTROL_RESUME".equals(effectiveBargeIn(runtime).strategy()) || runtime.closed.get()
+        if (!"CONTROL_RESUME".equals(effectiveBargeIn(runtime).strategy()) || runtime.closed.get()
             || !runtime.waitingSpeakComplete.get()) {
             return false;
         }
@@ -4446,6 +4472,7 @@ public class AiRealtimeMrcpEventService {
         private final AtomicBoolean waitingSpeakComplete = new AtomicBoolean();
         private final AtomicBoolean recognizing = new AtomicBoolean();
         private final AtomicBoolean openingRecognitionActive = new AtomicBoolean();
+        private final AtomicBoolean playbackOnset = new AtomicBoolean();
         private final AtomicReference<Object> asrFaultWatch = new AtomicReference<>();
         private final AtomicBoolean interrupting = new AtomicBoolean();
         private final AtomicLong acceptedInputSequence = new AtomicLong();

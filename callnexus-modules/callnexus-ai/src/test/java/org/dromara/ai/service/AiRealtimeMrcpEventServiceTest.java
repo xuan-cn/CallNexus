@@ -21,6 +21,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("dev")
 class AiRealtimeMrcpEventServiceTest {
     @Test
+    void playbackNoiseDoesNotConsumeSilenceBudgetOrHideFaults() {
+        assertTrue(AiRealtimeMrcpEventService.ignorePlaybackEmpty(true, false, false));
+        assertTrue(AiRealtimeMrcpEventService.ignorePlaybackEmpty(false, true, false));
+        assertFalse(AiRealtimeMrcpEventService.ignorePlaybackEmpty(false, false, false));
+        assertFalse(AiRealtimeMrcpEventService.ignorePlaybackEmpty(true, true, true));
+    }
+
+    @Test
+    void punctuationIsNotSpeechButShortRepliesAre() {
+        assertFalse(AiRealtimeMrcpEventService.hasSpeechContent(null));
+        assertFalse(AiRealtimeMrcpEventService.hasSpeechContent(" …。� "));
+        for (String text : List.of("对。", "不", "0", "嗯")) {
+            assertTrue(AiRealtimeMrcpEventService.hasSpeechContent(text));
+        }
+    }
+
+    @Test
     void handoffPromptAcceptsOnlyItsOwnPlayback() {
         assertTrue(AiRealtimeMrcpEventService.matchesHandoffPrompt("/sounds/handoff.wav", "/sounds/handoff.wav"));
         assertFalse(AiRealtimeMrcpEventService.matchesHandoffPrompt("/sounds/handoff.wav", "/sounds/opening.wav"));
