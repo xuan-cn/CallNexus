@@ -1097,10 +1097,12 @@ public class WaterHotlineStatsService {
     }
 
     private Map<String, Map<String, Long>> buildTrafficMatrix(List<Ticket> tickets) {
+        Map<String, String> labels = bizOptionLabels();
         Map<String, Map<String, Long>> matrix = new LinkedHashMap<>();
         for (Ticket ticket : tickets) {
-            String cat = defaultText(ticket.getBizCategory(), "其他");
-            String topic = defaultText(ticket.getBizTopic(), "未分类");
+            // 工单落库多为选项 value（pipelineFault），报表展示用中文 label
+            String cat = resolveBizLabel(ticket.getBizCategory(), labels);
+            String topic = resolveBizLabel(ticket.getBizTopic(), labels);
             String key = cat + "||" + topic;
             Map<String, Long> districtMap = matrix.computeIfAbsent(key, k -> new LinkedHashMap<>());
             String prop = districtCatalog.toProp(ticket.getDistrict());
@@ -1111,13 +1113,14 @@ public class WaterHotlineStatsService {
 
     private Map<String, Map<String, Long>> buildDetailMatrix(List<Ticket> tickets,
                                                             Map<Long, WaterTicketDispatch> dispatchByTicket) {
+        Map<String, String> labels = bizOptionLabels();
         Map<String, Map<String, Long>> grouped = new LinkedHashMap<>();
         for (Ticket ticket : tickets) {
             if (!isFormal(ticket)) continue;
             WaterTicketDispatch dispatch = dispatchByTicket.get(ticket.getId());
             String reason = responsibilityLabel(dispatch);
             String key = defaultText(ticket.getAssignDeptName(), "未指定部门") + "||"
-                + defaultText(ticket.getBizTopic(), "未分类") + "||" + reason;
+                + resolveBizLabel(ticket.getBizTopic(), labels) + "||" + reason;
             Map<String, Long> districtMap = grouped.computeIfAbsent(key, k -> new LinkedHashMap<>());
             String prop = districtCatalog.toPropForDetail(ticket.getDistrict());
             districtMap.merge(prop, 1L, Long::sum);
@@ -1697,8 +1700,9 @@ public class WaterHotlineStatsService {
     }
 
     private Map<String, Long> countByCategory(List<Ticket> tickets) {
+        Map<String, String> labels = bizOptionLabels();
         return tickets.stream()
-            .collect(Collectors.groupingBy(t -> defaultText(t.getBizCategory(), "其他"), Collectors.counting()));
+            .collect(Collectors.groupingBy(t -> resolveBizLabel(t.getBizCategory(), labels), Collectors.counting()));
     }
 
     private List<Map<String, Object>> categoryMix(long consult, long repair, long feedback, long complain) {

@@ -6,8 +6,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.AiAgent;
 import org.dromara.ai.mapper.AiAgentMapper;
+import org.dromara.common.core.domain.model.LoginUser;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
+import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.form.domain.FormBusinessType;
 import org.dromara.customer.form.domain.FormTemplate;
@@ -27,6 +29,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -88,7 +93,25 @@ public class WaterVisitPolicyService {
         entity.setFormalUrgencyCodesJson(JsonUtils.toJsonString(formalUrgencyCodes));
         entity.setIntakeTemplateId(resolveIntakeTemplateId(request.getIntakeTemplateId()));
         entity.setSimpleReconcileDays(normalizeSimpleReconcileDays(request.getSimpleReconcileDays()));
-        List<WaterVisitPolicyDtos.ConditionItem> cleaned = normalizeConditions(request.getConditions());
+        // 回访分流页可不改条件；null 表示保持原条件池
+        if (request.getConditions() != null) {
+            List<WaterVisitPolicyDtos.ConditionItem> cleaned =
+                mergeConditions(request.getConditions(), readConditions(entity.getConditionsJson()));
+            entity.setConditionsJson(JsonUtils.toJsonString(cleaned));
+        }
+        policyMapper.updateById(entity);
+        return toView(entity);
+    }
+
+    /** 分流条件页：只更新共用条件池（总开关仍由回访分流页控制） */
+    @Transactional(rollbackFor = Exception.class)
+    public WaterVisitPolicyDtos.PolicyView saveConditions(WaterVisitPolicyDtos.ConditionsSaveRequest request) {
+        if (request == null) {
+            throw new ServiceException("缺少分流条件");
+        }
+        WaterVisitPolicy entity = requireOrCreate();
+        List<WaterVisitPolicyDtos.ConditionItem> cleaned =
+            mergeConditions(request.getConditions(), readConditions(entity.getConditionsJson()));
         entity.setConditionsJson(JsonUtils.toJsonString(cleaned));
         policyMapper.updateById(entity);
         return toView(entity);
@@ -435,18 +458,63 @@ public class WaterVisitPolicyService {
         return agent.getId();
     }
 
-    private List<WaterVisitPolicyDtos.ConditionItem> normalizeConditions(List<WaterVisitPolicyDtos.ConditionItem> raw) {
+    private List<WaterVisitPolicyDtos.ConditionItem> mergeConditions(
+        List<WaterVisitPolicyDtos.ConditionItem> incoming,
+        List<WaterVisitPolicyDtos.ConditionItem> existing) {
+        Map<String, WaterVisitPolicyDtos.ConditionItem> byId = new LinkedHashMap<>();
+        Map<String, WaterVisitPolicyDtos.ConditionItem> byText = new LinkedHashMap<>();
+        if (existing != null) {
+            for (WaterVisitPolicyDtos.ConditionItem item : existing) {
+                if (item == null || !StringUtils.hasText(item.getText())) {
+                    continue;
+                }
+                if (StringUtils.hasText(item.getId())) {
+                    byId.put(item.getId().trim(), item);
+                }
+                byText.putIfAbsent(item.getText().trim(), item);
+            }
+        }
         List<WaterVisitPolicyDtos.ConditionItem> list = new ArrayList<>();
-        if (raw == null) {
+        Set<String> seenText = new LinkedHashSet<>();
+        String actorName = currentOperatorName();
+        Long actorId = currentOperatorId();
+        String now = OffsetDateTime.now(ZoneId.systemDefault()).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        if (incoming == null) {
             return list;
         }
-        for (WaterVisitPolicyDtos.ConditionItem item : raw) {
+        for (WaterVisitPolicyDtos.ConditionItem item : incoming) {
             if (item == null || !StringUtils.hasText(item.getText())) {
                 continue;
             }
+            String text = item.getText().trim();
+            if (!seenText.add(text)) {
+                continue;
+            }
+            WaterVisitPolicyDtos.ConditionItem prev = null;
+            if (StringUtils.hasText(item.getId())) {
+                prev = byId.get(item.getId().trim());
+            }
+            if (prev == null) {
+                prev = byText.get(text);
+            }
             WaterVisitPolicyDtos.ConditionItem row = new WaterVisitPolicyDtos.ConditionItem();
-            row.setId(StringUtils.hasText(item.getId()) ? item.getId().trim() : newConditionId());
-            row.setText(item.getText().trim());
+            row.setId(StringUtils.hasText(item.getId())
+                ? item.getId().trim()
+                : (prev != null && StringUtils.hasText(prev.getId()) ? prev.getId() : newConditionId()));
+            row.setText(text);
+            if (prev != null && StringUtils.hasText(prev.getCreatedByName())) {
+                row.setCreatedBy(prev.getCreatedBy());
+                row.setCreatedByName(prev.getCreatedByName());
+                row.setCreatedAt(prev.getCreatedAt());
+            } else if (StringUtils.hasText(item.getCreatedByName())) {
+                row.setCreatedBy(item.getCreatedBy());
+                row.setCreatedByName(item.getCreatedByName().trim());
+                row.setCreatedAt(StringUtils.hasText(item.getCreatedAt()) ? item.getCreatedAt().trim() : now);
+            } else {
+                row.setCreatedBy(actorId);
+                row.setCreatedByName(actorName);
+                row.setCreatedAt(now);
+            }
             list.add(row);
         }
         return list;
@@ -459,21 +527,77 @@ public class WaterVisitPolicyService {
         try {
             List<WaterVisitPolicyDtos.ConditionItem> list = JsonUtils.parseObject(json, new TypeReference<>() {
             });
-            return normalizeConditions(list);
+            return sanitizeConditions(list);
         } catch (Exception ignored) {
             return new ArrayList<>();
         }
     }
 
+    private List<WaterVisitPolicyDtos.ConditionItem> sanitizeConditions(List<WaterVisitPolicyDtos.ConditionItem> raw) {
+        List<WaterVisitPolicyDtos.ConditionItem> list = new ArrayList<>();
+        if (raw == null) {
+            return list;
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        for (WaterVisitPolicyDtos.ConditionItem item : raw) {
+            if (item == null || !StringUtils.hasText(item.getText())) {
+                continue;
+            }
+            String text = item.getText().trim();
+            if (!seen.add(text)) {
+                continue;
+            }
+            WaterVisitPolicyDtos.ConditionItem row = new WaterVisitPolicyDtos.ConditionItem();
+            row.setId(StringUtils.hasText(item.getId()) ? item.getId().trim() : newConditionId());
+            row.setText(text);
+            row.setCreatedBy(item.getCreatedBy());
+            row.setCreatedByName(StringUtils.hasText(item.getCreatedByName()) ? item.getCreatedByName().trim() : null);
+            row.setCreatedAt(StringUtils.hasText(item.getCreatedAt()) ? item.getCreatedAt().trim() : null);
+            list.add(row);
+        }
+        return list;
+    }
+
     private List<WaterVisitPolicyDtos.ConditionItem> defaultConditions() {
         List<WaterVisitPolicyDtos.ConditionItem> list = new ArrayList<>();
+        String now = OffsetDateTime.now(ZoneId.systemDefault()).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
         for (WaterVisitLexicon.SampleCondition sample : lexicon.sampleConditions()) {
             WaterVisitPolicyDtos.ConditionItem item = new WaterVisitPolicyDtos.ConditionItem();
             item.setId(sample.id());
             item.setText(sample.text());
+            item.setCreatedByName("系统");
+            item.setCreatedAt(now);
             list.add(item);
         }
         return list;
+    }
+
+    private Long currentOperatorId() {
+        try {
+            return LoginHelper.isLogin() ? LoginHelper.getUserId() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String currentOperatorName() {
+        try {
+            LoginUser user = LoginHelper.getLoginUser();
+            if (user != null && StringUtils.hasText(user.getNickname())) {
+                return user.getNickname().trim();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        try {
+            String username = LoginHelper.getUsername();
+            if (StringUtils.hasText(username)) {
+                return username.trim();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        return "系统";
     }
 
     private String newConditionId() {

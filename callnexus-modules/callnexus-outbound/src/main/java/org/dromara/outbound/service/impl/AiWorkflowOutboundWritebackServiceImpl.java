@@ -95,8 +95,8 @@ public class AiWorkflowOutboundWritebackServiceImpl implements AiWorkflowOutboun
                 .set(OutboundAttempt::getResultRemark, resultRemark));
         }
         if (member.getCustomerId() != null && Boolean.TRUE.equals(task.getResultWritebackEnabled())) {
-            String content = "自动外呼任务“" + task.getTaskName() + "”由 AI 工作流判定为：" + resultLabel(resultCode)
-                + "，通话ID：" + businessCallId
+            // 坐席侧跟进不写通话 UUID
+            String content = "自动回访任务“" + task.getTaskName() + "”由 AI 工作流判定为：" + resultLabel(resultCode)
                 + (callback ? "，预计30分钟后回访" : "");
             customerService.recordOutboundResult(member.getCustomerId(), attempt == null ? null : attempt.getId(),
                 content, resultTag(task, resultCode));

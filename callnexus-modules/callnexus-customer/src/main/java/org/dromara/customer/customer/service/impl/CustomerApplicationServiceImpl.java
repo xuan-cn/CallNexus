@@ -585,7 +585,7 @@ public class CustomerApplicationServiceImpl implements CustomerApplicationServic
             CustomerFollowUp followUp = new CustomerFollowUp();
             followUp.setCustomerId(customerId);
             followUp.setContent(content);
-            followUp.setFollowUpByName("自动外呼");
+            followUp.setFollowUpByName("自动回访");
             followUp.setSourceType("AUTO_OUTBOUND");
             followUp.setSourceId(attemptId);
             try {

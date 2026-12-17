@@ -18,7 +18,7 @@ public class WaterVisitPolicy extends TenantEntity {
     private Boolean aiEnabled;
     /** 分流判定使用的 AI 机器人（取其聊天模型） */
     private Long aiAgentId;
-    /** [{id,text}] */
+    /** [{id,text,createdBy,createdByName,createdAt}] */
     private String conditionsJson;
     /** 兼容旧字段 REPORT | RESOLVED */
     private String triggerStage;

@@ -677,7 +677,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
 
     public void sendRawCommand(EslEndpoint endpoint, String command) {
         if (command == null || command.isBlank()) {
-            throw new ServiceException("话务服务 ESL 命令不能为空");
+            throw new ServiceException("话务服务命令不能为空");
         }
         sendCommand(endpoint, command);
     }
@@ -716,7 +716,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     private EslFrame executeCommands(EslEndpoint endpoint, List<String> commands, boolean validateResponses) {
         requireEndpoint(endpoint);
         if (commands.isEmpty() || commands.stream().anyMatch(command -> command == null || command.isBlank())) {
-            throw new ServiceException("话务服务 ESL 命令不能为空");
+            throw new ServiceException("话务服务命令不能为空");
         }
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(endpoint.host(), endpoint.port()), CONNECT_TIMEOUT_MILLIS);
@@ -739,7 +739,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             }
         } catch (IOException exception) {
             log.error("FreeSWITCH ESL command failed, host={}, port={}", endpoint.host(), endpoint.port(), exception);
-            throw new ServiceException("连接话务服务 ESL 失败");
+            throw new ServiceException("连接话务服务失败");
         }
     }
 
@@ -764,10 +764,10 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     private void requireEndpoint(EslEndpoint endpoint) {
         if (endpoint.host() == null || endpoint.host().isBlank() || endpoint.port() <= 0 || endpoint.port() > 65535
             || endpoint.password() == null || endpoint.password().isBlank()) {
-            throw new ServiceException("话务服务节点 ESL 未配置");
+            throw new ServiceException("话务服务节点接口未配置");
         }
         if (endpoint.password().contains("\r") || endpoint.password().contains("\n")) {
-            throw new ServiceException("话务服务 ESL 密码错误");
+            throw new ServiceException("话务服务密码错误");
         }
     }
 
@@ -794,9 +794,9 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
         log.warn("Unexpected FreeSWITCH ESL greeting, host={}, port={}, contentType={}, headers={}, body={}",
             endpoint.host(), endpoint.port(), contentType, greeting.headers(), greeting.body());
         if ("text/disconnect-notice".equalsIgnoreCase(contentType) || "text/rude-rejection".equalsIgnoreCase(contentType)) {
-            throw new ServiceException("话务服务 ESL 鉴权被拒绝");
+            throw new ServiceException("话务服务鉴权被拒绝");
         }
-        throw new ServiceException("未收到话务服务 ESL 鉴权请求");
+        throw new ServiceException("未收到话务服务鉴权请求");
     }
 
     private void requireDialValue(String value) {
@@ -909,9 +909,14 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             response = frame.body();
         }
         if (!isSuccessResponse(response)) {
-            log.warn("FreeSWITCH ESL 命令执行失败，command={}，response={}", command, response);
-            throw new ServiceException("话务服务 ESL 命令执行失败，命令=" + safeCommandSummary(command)
-                + "，响应=" + errorSummary(response, errorCode));
+            log.warn("FreeSWITCH ESL 命令执行失败，errorCode={}，command={}，response={}",
+                errorCode, command, response);
+            // 坐席/跟进侧只给业务可懂结论，密码/节点等运维细节留在日志
+            if ("FREESWITCH_ESL_AUTH_FAILED".equals(errorCode)
+                || (command != null && command.trim().toLowerCase().startsWith("auth"))) {
+                throw new ServiceException("话务服务暂时不可用，请稍后重试或联系管理员");
+            }
+            throw new ServiceException("话务服务暂时不可用，请稍后重试或联系管理员");
         }
         log.info("FreeSWITCH ESL 命令执行成功，command={}，response={}", command, response);
     }

@@ -101,8 +101,14 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .like(safeQuery.getAssignDeptName() != null && !safeQuery.getAssignDeptName().isBlank(), Ticket::getAssignDeptName, safeQuery.getAssignDeptName())
             .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
             .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd);
+        applyCallSourceFilter(wrapper, safeQuery.getCallSource());
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
         applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
+        if (Boolean.TRUE.equals(safeQuery.getAiSource())) {
+            wrapper.and(w -> w.likeRight(Ticket::getSourceType, "AI")
+                .or()
+                .isNotNull(Ticket::getAiAgentId));
+        }
         if (Boolean.TRUE.equals(safeQuery.getVisitOnly())) {
             wrapper.and(w -> w.in(Ticket::getVisitMode, List.of("MANUAL", "AI"))
                 .or()
@@ -326,12 +332,19 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setResolvedAt(resolvedAt);
         ticketDeadlineService.complete(ticket, resolvedAt);
         ticketMapper.updateById(ticket);
-        // 强制落库回访字段，避免 updateById 策略漏更
+        // 强制落库回访字段，避免 updateById 策略漏更；已成功回访的不降级为待回访
         if ("AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), ""))) {
+            String status = blankTo(ticket.getVisitStatus(), "PENDING").toUpperCase();
+            // 仅 PENDING/空态可被满意度兜成 DONE；FAILED/INCOMPLETE 保持原终态
+            if (("PENDING".equals(status) || "IN_PROGRESS".equals(status) || "NONE".equals(status) || status.isBlank())
+                && StringUtils.hasText(ticket.getAiSatisfaction())) {
+                status = "DONE";
+            }
             ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
                 .eq(Ticket::getId, ticket.getId())
                 .set(Ticket::getVisitMode, "AI")
-                .set(Ticket::getVisitStatus, blankTo(ticket.getVisitStatus(), "PENDING")));
+                .set(Ticket::getVisitStatus, status));
+            ticket.setVisitStatus(status);
         }
         publishAiVisitArmIfNeeded(ticket);
     }
@@ -831,12 +844,20 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     public static String resolveVisitStatus(String visitMode, String visitStatus, String satisfaction) {
         String mode = visitMode == null ? "" : visitMode.trim().toUpperCase();
         String status = visitStatus == null ? "" : visitStatus.trim().toUpperCase();
-        // FAILED/INCOMPLETE/进行中等以库值为准，避免有满意度文案时把未完成盖成已回访
-        if ("FAILED".equals(status) || "INCOMPLETE".equals(status) || "IN_PROGRESS".equals(status)
-            || "PENDING".equals(status) || "DONE".equals(status)) {
+        boolean hasSatisfaction = satisfaction != null && !satisfaction.isBlank();
+        // 终态以库值为准；失败/未完成不因满意度文案盖成已回访
+        if ("FAILED".equals(status) || "INCOMPLETE".equals(status) || "DONE".equals(status)) {
             return status;
         }
-        if (satisfaction != null && !satisfaction.isBlank()) {
+        // 待回访/回访中若已采到满意度，按已回访展示（兜底：成功后又被误写回 PENDING）
+        if (hasSatisfaction && ("PENDING".equals(status) || "IN_PROGRESS".equals(status)
+            || status.isEmpty() || "NONE".equals(status))) {
+            return "DONE";
+        }
+        if ("PENDING".equals(status) || "IN_PROGRESS".equals(status)) {
+            return status;
+        }
+        if (hasSatisfaction) {
             return "DONE";
         }
         if (!status.isEmpty() && !"NONE".equals(status)) {
@@ -860,6 +881,24 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             return "PENDING";
         }
         return "NONE";
+    }
+
+    private void applyCallSourceFilter(LambdaQueryWrapper<Ticket> wrapper, String callSource) {
+        if (callSource == null || callSource.isBlank()) {
+            return;
+        }
+        String source = callSource.trim();
+        if ("GOV".equalsIgnoreCase(source) || "GOVERNMENT".equalsIgnoreCase(source)) {
+            wrapper.and(w -> w.eq(Ticket::getCallSource, "GOV_12345")
+                .or()
+                .like(Ticket::getCallSource, "12345")
+                .or()
+                .like(Ticket::getCallSource, "市政")
+                .or()
+                .like(Ticket::getCallSource, "政府"));
+            return;
+        }
+        wrapper.eq(Ticket::getCallSource, source);
     }
 
     private void applyTicketKindFilter(LambdaQueryWrapper<Ticket> wrapper, String ticketKind) {
@@ -982,8 +1021,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (ticket.getCallSource() == null || ticket.getCallSource().isBlank()) {
             ticket.setCallSource("USER");
         }
-        String source = ticket.getCallSource().toUpperCase();
-        if ("GOV_12345".equals(source) || "MEDIA".equals(source)) {
+        if (isPriorityCallSource(ticket.getCallSource())) {
             if (ticket.getAuditStatus() == null || ticket.getAuditStatus().isBlank()) {
                 ticket.setAuditStatus("PENDING");
             }
@@ -1009,6 +1047,22 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         // 简易自动回访开启时：创建即落智能体（前端漏传 NONE 也补上）
         applySimpleAutoCallbackIfNeeded(ticket);
         ticket.setVisitStatus(visitStatusFromMode(ticket.getVisitMode()));
+    }
+
+    /** 兼容系统码与模板自定义文案（市政府/12345/媒体等） */
+    private static boolean isPriorityCallSource(String callSource) {
+        if (callSource == null || callSource.isBlank()) {
+            return false;
+        }
+        String raw = callSource.trim();
+        String upper = raw.toUpperCase();
+        if ("GOV_12345".equals(upper) || "MEDIA".equals(upper)) {
+            return true;
+        }
+        return raw.contains("12345")
+            || raw.contains("媒体")
+            || raw.contains("市政")
+            || raw.contains("政府");
     }
 
     private String firstText(String preferred, String fallback) {

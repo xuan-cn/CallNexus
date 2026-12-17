@@ -2,6 +2,8 @@ package org.dromara.outbound.home;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.RequiredArgsConstructor;
+import org.dromara.ai.domain.AiRealtimeCallSession;
+import org.dromara.ai.mapper.AiRealtimeCallSessionMapper;
 import org.dromara.call.domain.CallSession;
 import org.dromara.call.domain.VoiceMailMessage;
 import org.dromara.call.mapper.CallSessionMapper;
@@ -14,22 +16,32 @@ import org.dromara.customer.customer.mapper.CustomerMapper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.water.domain.WaterDispatchStatuses;
+import org.dromara.customer.water.domain.WaterTicketDispatch;
+import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
+import org.dromara.outbound.domain.OutboundMember;
 import org.dromara.outbound.domain.response.AutoOutboundTaskResponse;
 import org.dromara.outbound.domain.response.OutboundTaskResponse;
+import org.dromara.outbound.mapper.OutboundMemberMapper;
 import org.dromara.outbound.service.AutoOutboundTaskService;
 import org.dromara.outbound.service.OutboundTaskService;
+import org.dromara.outbound.service.impl.TicketCallbackService;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * 系统首页业务概览聚合：客户、工单、呼入呼出。
+ * 系统首页业务概览聚合：话务、工单分类/节点、智能体。
  */
 @Service
 @RequiredArgsConstructor
@@ -38,10 +50,26 @@ public class HomeBusinessOverviewService {
     private final CustomerMapper customerMapper;
     private final CustomerAssignmentMapper customerAssignmentMapper;
     private final TicketMapper ticketMapper;
+    private final WaterTicketDispatchMapper waterTicketDispatchMapper;
     private final CallSessionMapper callSessionMapper;
     private final VoiceMailMessageMapper voiceMailMessageMapper;
+    private final AiRealtimeCallSessionMapper aiRealtimeCallSessionMapper;
+    private final OutboundMemberMapper outboundMemberMapper;
     private final OutboundTaskService outboundTaskService;
     private final AutoOutboundTaskService autoOutboundTaskService;
+
+    /** 首页「工单·按节点」展示顺序（与正式工单列表筛选项一致） */
+    private static final List<String> HOME_TICKET_NODES = List.of(
+        WaterDispatchStatuses.FILTER_NOT_PUSHED,
+        WaterDispatchStatuses.PENDING_SIGN,
+        WaterDispatchStatuses.SIGNED,
+        WaterDispatchStatuses.ASSIGNED,
+        WaterDispatchStatuses.ARRIVED,
+        WaterDispatchStatuses.PROCESSING,
+        WaterDispatchStatuses.REPORTED,
+        WaterDispatchStatuses.CLOSED,
+        WaterDispatchStatuses.TERMINATED
+    );
 
     public HomeBusinessOverviewResponse overview(String beginDate, String endDate) {
         ZoneId zone = ZoneId.systemDefault();
@@ -58,7 +86,8 @@ public class HomeBusinessOverviewService {
         HomeBusinessOverviewResponse response = new HomeBusinessOverviewResponse();
         fillCustomer(response, rangeStartDate, rangeEndDate);
         fillTicket(response, rangeStartDate, rangeEndDate);
-        fillCall(response, rangeStart, rangeEndExclusive);
+        fillCall(response, rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate);
+        fillAi(response, rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate);
         fillOutboundTasks(response);
         fillVoicemail(response);
         return response;
@@ -89,6 +118,24 @@ public class HomeBusinessOverviewService {
             long processing = countTicket(TicketStatus.PROCESSING);
             long resolved = countTicket(TicketStatus.RESOLVED);
             long closed = countTicket(TicketStatus.CLOSED);
+            long simple = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
+                .and(w -> w.eq(Ticket::getTicketKind, "simple")
+                    .or()
+                    .eq(Ticket::getTicketKind, "feedback"))));
+            long formal = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
+                .and(w -> w.eq(Ticket::getTicketKind, "formal")
+                    .or()
+                    .isNull(Ticket::getTicketKind)
+                    .or()
+                    .eq(Ticket::getTicketKind, ""))));
+            long gov = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
+                .and(w -> w.eq(Ticket::getCallSource, "GOV_12345")
+                    .or()
+                    .like(Ticket::getCallSource, "12345")
+                    .or()
+                    .like(Ticket::getCallSource, "市政")
+                    .or()
+                    .like(Ticket::getCallSource, "政府"))));
             long periodNew = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
                 .ge(Ticket::getCreateTime, rangeStart)
                 .lt(Ticket::getCreateTime, rangeEnd)));
@@ -96,16 +143,170 @@ public class HomeBusinessOverviewService {
             response.setTicketProcessing(processing);
             response.setTicketResolved(resolved);
             response.setTicketClosed(closed);
+            response.setTicketSimple(simple);
+            response.setTicketFormal(formal);
+            response.setTicketGov(gov);
             response.setTicketTotal(open + processing + resolved + closed);
             response.setTicketPeriodNew(periodNew);
+            // 待回访：已选回访方式且状态为待回访/进行中/失败
+            response.setTicketVisitPending(nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
+                .in(Ticket::getVisitMode, "AI", "MANUAL")
+                .in(Ticket::getVisitStatus, "PENDING", "IN_PROGRESS", "FAILED", "INCOMPLETE"))));
+            // 待流转：正式单仍待处理（未推送/待签收等）
+            response.setTicketFlowPending(nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
+                .eq(Ticket::getTicketStatus, TicketStatus.OPEN)
+                .and(w -> w.eq(Ticket::getTicketKind, "formal")
+                    .or()
+                    .isNull(Ticket::getTicketKind)
+                    .or()
+                    .eq(Ticket::getTicketKind, "")))));
+            // 待办结：处理中
+            response.setTicketResolvePending(processing);
+            response.setTicketNodes(countFormalTicketNodes());
         } catch (Exception ignored) {
             // keep zeros
         }
     }
 
+    /**
+     * 正式工单按「当前节点」计数，口径对齐列表：
+     * dispatchStatus 有值用节点；否则有二级单号视为待签收，否则未推送。
+     */
+    private List<HomeBusinessOverviewResponse.TicketNodeCount> countFormalTicketNodes() {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        for (String node : HOME_TICKET_NODES) {
+            counts.put(node, 0L);
+        }
+        List<Ticket> formals = ticketMapper.selectList(new LambdaQueryWrapper<Ticket>()
+            .select(Ticket::getId, Ticket::getExternalTicketNo)
+            .and(w -> w.eq(Ticket::getTicketKind, "formal")
+                .or()
+                .isNull(Ticket::getTicketKind)
+                .or()
+                .eq(Ticket::getTicketKind, "")));
+        if (formals == null || formals.isEmpty()) {
+            return toNodeCounts(counts);
+        }
+        Map<Long, String> statusByTicket = new HashMap<>();
+        List<WaterTicketDispatch> dispatches = waterTicketDispatchMapper.selectList(
+            new LambdaQueryWrapper<WaterTicketDispatch>()
+                .select(WaterTicketDispatch::getTicketId, WaterTicketDispatch::getDispatchStatus)
+                .isNotNull(WaterTicketDispatch::getTicketId));
+        if (dispatches != null) {
+            for (WaterTicketDispatch row : dispatches) {
+                if (row.getTicketId() == null) {
+                    continue;
+                }
+                String status = row.getDispatchStatus() == null ? "" : row.getDispatchStatus().trim();
+                if (!status.isEmpty()) {
+                    statusByTicket.put(row.getTicketId(), status);
+                }
+            }
+        }
+        for (Ticket ticket : formals) {
+            String node = resolveDisplayNode(statusByTicket.get(ticket.getId()), ticket.getExternalTicketNo());
+            counts.merge(node, 1L, Long::sum);
+        }
+        return toNodeCounts(counts);
+    }
+
+    private String resolveDisplayNode(String dispatchStatus, String externalTicketNo) {
+        String status = dispatchStatus == null ? "" : dispatchStatus.trim();
+        if (status.isEmpty()) {
+            return StringUtils.isNotBlank(externalTicketNo)
+                ? WaterDispatchStatuses.PENDING_SIGN
+                : WaterDispatchStatuses.FILTER_NOT_PUSHED;
+        }
+        if (WaterDispatchStatuses.isClosed(status)) {
+            return WaterDispatchStatuses.CLOSED;
+        }
+        if (WaterDispatchStatuses.TERMINATED.equals(status) || status.contains(WaterDispatchStatuses.TERMINATED)) {
+            return WaterDispatchStatuses.TERMINATED;
+        }
+        for (String stage : WaterDispatchStatuses.FLOW_ORDER) {
+            if (stage.equals(status) || status.contains(stage)) {
+                return stage;
+            }
+        }
+        // 未知节点仍展示，避免漏数
+        return status;
+    }
+
+    private List<HomeBusinessOverviewResponse.TicketNodeCount> toNodeCounts(Map<String, Long> counts) {
+        Set<String> known = new HashSet<>(HOME_TICKET_NODES);
+        List<HomeBusinessOverviewResponse.TicketNodeCount> ordered = new ArrayList<>();
+        for (String node : HOME_TICKET_NODES) {
+            ordered.add(new HomeBusinessOverviewResponse.TicketNodeCount(node, counts.getOrDefault(node, 0L)));
+        }
+        for (Map.Entry<String, Long> entry : counts.entrySet()) {
+            if (!known.contains(entry.getKey())) {
+                ordered.add(new HomeBusinessOverviewResponse.TicketNodeCount(
+                    entry.getKey(), entry.getValue() == null ? 0L : entry.getValue()));
+            }
+        }
+        return ordered;
+    }
+
+    private void fillAi(HomeBusinessOverviewResponse response,
+                        LocalDateTime rangeStart,
+                        LocalDateTime rangeEndExclusive,
+                        Date rangeStartDate,
+                        Date rangeEndDate) {
+        try {
+            response.setAiAnswerCount(countAiSessions(rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate));
+            response.setAiTransferCount(countAiTransfers(rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate));
+            response.setAiTicketCount(nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
+                .ge(Ticket::getCreateTime, rangeStartDate)
+                .lt(Ticket::getCreateTime, rangeEndDate)
+                .and(w -> w.likeRight(Ticket::getSourceType, "AI")
+                    .or()
+                    .isNotNull(Ticket::getAiAgentId)))));
+        } catch (Exception ignored) {
+            // keep zeros
+        }
+    }
+
+    private long countAiSessions(LocalDateTime rangeStart, LocalDateTime rangeEndExclusive,
+                                 Date rangeStartDate, Date rangeEndDate) {
+        Long byConnected = aiRealtimeCallSessionMapper.selectCount(new LambdaQueryWrapper<AiRealtimeCallSession>()
+            .ge(AiRealtimeCallSession::getConnectedAt, rangeStart)
+            .lt(AiRealtimeCallSession::getConnectedAt, rangeEndExclusive));
+        if (byConnected != null && byConnected > 0) {
+            return byConnected;
+        }
+        return nz(aiRealtimeCallSessionMapper.selectCount(new LambdaQueryWrapper<AiRealtimeCallSession>()
+            .ge(AiRealtimeCallSession::getCreateTime, rangeStartDate)
+            .lt(AiRealtimeCallSession::getCreateTime, rangeEndDate)));
+    }
+
+    private long countAiTransfers(LocalDateTime rangeStart, LocalDateTime rangeEndExclusive,
+                                  Date rangeStartDate, Date rangeEndDate) {
+        Long byConnected = aiRealtimeCallSessionMapper.selectCount(new LambdaQueryWrapper<AiRealtimeCallSession>()
+            .ge(AiRealtimeCallSession::getConnectedAt, rangeStart)
+            .lt(AiRealtimeCallSession::getConnectedAt, rangeEndExclusive)
+            .and(this::aiTransferCondition));
+        if (byConnected != null && byConnected > 0) {
+            return byConnected;
+        }
+        return nz(aiRealtimeCallSessionMapper.selectCount(new LambdaQueryWrapper<AiRealtimeCallSession>()
+            .ge(AiRealtimeCallSession::getCreateTime, rangeStartDate)
+            .lt(AiRealtimeCallSession::getCreateTime, rangeEndDate)
+            .and(this::aiTransferCondition)));
+    }
+
+    private void aiTransferCondition(LambdaQueryWrapper<AiRealtimeCallSession> w) {
+        w.like(AiRealtimeCallSession::getFailureReason, "TRANSFER")
+            .or()
+            .eq(AiRealtimeCallSession::getSessionState, "TRANSFERRED")
+            .or()
+            .eq(AiRealtimeCallSession::getSessionState, "TRANSFERRING");
+    }
+
     private void fillCall(HomeBusinessOverviewResponse response,
                           LocalDateTime rangeStart,
-                          LocalDateTime rangeEndExclusive) {
+                          LocalDateTime rangeEndExclusive,
+                          Date rangeStartDate,
+                          Date rangeEndDate) {
         try {
             long inbound = countSessions(rangeStart, rangeEndExclusive, true);
             long outbound = countSessions(rangeStart, rangeEndExclusive, false);
@@ -113,13 +314,37 @@ public class HomeBusinessOverviewService {
                 .ge(CallSession::getStartedAt, rangeStart)
                 .lt(CallSession::getStartedAt, rangeEndExclusive)
                 .isNotNull(CallSession::getAnsweredAt)));
+            long agentAnswer = nz(callSessionMapper.selectCount(new LambdaQueryWrapper<CallSession>()
+                .ge(CallSession::getStartedAt, rangeStart)
+                .lt(CallSession::getStartedAt, rangeEndExclusive)
+                .isNotNull(CallSession::getAnsweredAt)
+                .isNotNull(CallSession::getAgentId)
+                .and(w -> w.eq(CallSession::getDirection, "INBOUND")
+                    .or()
+                    .isNull(CallSession::getDirection)
+                    .or()
+                    .eq(CallSession::getDirection, ""))));
             response.setInboundCount(inbound);
             response.setOutboundCount(outbound);
             response.setAnsweredCount(answered);
             response.setAnswerRate(inbound <= 0 ? 0 : (int) Math.round(answeredInbound(rangeStart, rangeEndExclusive) * 100.0 / inbound));
+            response.setAgentAnswerCount(agentAnswer);
+            response.setAutoCallbackCount(countAutoCallbacks(rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate));
         } catch (Exception ignored) {
             // keep zeros
         }
+    }
+
+    /** 自动回访：工单回访名单在时段内完成或新建 */
+    private long countAutoCallbacks(LocalDateTime rangeStart, LocalDateTime rangeEndExclusive,
+                                    Date rangeStartDate, Date rangeEndDate) {
+        return nz(outboundMemberMapper.selectCount(new LambdaQueryWrapper<OutboundMember>()
+            .eq(OutboundMember::getSourceType, TicketCallbackService.SOURCE)
+            .and(w -> w
+                .and(a -> a.ge(OutboundMember::getCompletedAt, rangeStart)
+                    .lt(OutboundMember::getCompletedAt, rangeEndExclusive))
+                .or(b -> b.ge(OutboundMember::getCreateTime, rangeStartDate)
+                    .lt(OutboundMember::getCreateTime, rangeEndDate)))));
     }
 
     private long answeredInbound(LocalDateTime rangeStart, LocalDateTime rangeEndExclusive) {

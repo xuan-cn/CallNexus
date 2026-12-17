@@ -15,6 +15,18 @@ public final class WaterVisitPolicyDtos {
     public static class ConditionItem {
         private String id;
         private String text;
+        /** 添加人用户 ID */
+        private Long createdBy;
+        /** 添加人展示名 */
+        private String createdByName;
+        /** 添加时间 ISO-8601 */
+        private String createdAt;
+    }
+
+    /** 全员可维护的分流条件（总开关仍在回访分流页控制） */
+    @Data
+    public static class ConditionsSaveRequest {
+        private List<ConditionItem> conditions = new ArrayList<>();
     }
 
     @Data
@@ -54,7 +66,8 @@ public final class WaterVisitPolicyDtos {
         @NotNull
         private Boolean aiEnabled;
         private Long aiAgentId;
-        private List<ConditionItem> conditions = new ArrayList<>();
+        /** null = 不改条件池；有值则按合并规则覆盖 */
+        private List<ConditionItem> conditions;
         /** 兼容旧字段 REPORT | RESOLVED */
         private String triggerStage;
         /** 二级触发分流节点，如：上报 */
