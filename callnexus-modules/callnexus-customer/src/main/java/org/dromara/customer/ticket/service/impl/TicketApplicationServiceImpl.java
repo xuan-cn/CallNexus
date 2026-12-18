@@ -47,6 +47,7 @@ import org.dromara.call.service.CallBusinessAssociationService;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.event.TicketCreatedNoticeEvent;
+import org.dromara.customer.ticket.event.TicketInternalNoticeEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -445,6 +446,19 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             ticket.getCallSource(),
             ticket.getCreateBy()
         ));
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())
+            && StringUtils.hasText(ticket.getAssignDeptCode())) {
+            eventPublisher.publishEvent(new TicketInternalNoticeEvent(
+                TicketInternalNoticeEvent.ASSIGN_DEPT,
+                ticket.getId(),
+                ticket.getTicketNo(),
+                ticket.getAssignDeptCode(),
+                ticket.getAssignDeptName(),
+                null,
+                null,
+                ticket.getCreateBy()
+            ));
+        }
         return ticket.getId();
     }
 

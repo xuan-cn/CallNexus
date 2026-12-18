@@ -16,6 +16,7 @@ import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
 import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.dromara.customer.ticket.event.TicketInternalNoticeEvent;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
@@ -95,8 +96,9 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("缺少操作类型");
         }
         Ticket ticket = requireTicket(ticketId);
-        ticketClaimService.assertWritable(ticket);
+        // Dept check before claim, so wrong-dept auto-claim does not mask the real error
         assertInternalTicketOperable(ticket);
+        ticketClaimService.assertWritable(ticket);
         String action = request.getAction().trim().toUpperCase(Locale.ROOT);
         if ("ACCEPT".equals(action)) {
             action = "SIGN";
@@ -356,6 +358,18 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             extra.put("skipArrival", Boolean.TRUE.equals(ticket.getSkipArrival()));
         }
         appendEvent(ticket, "INTERNAL_NODE", title, content, extra);
+        if ("DISPATCH".equals(action) && ticket.getInternalHandlerId() != null) {
+            eventPublisher.publishEvent(new TicketInternalNoticeEvent(
+                TicketInternalNoticeEvent.ASSIGN_HANDLER,
+                ticket.getId(),
+                ticket.getTicketNo(),
+                ticket.getAssignDeptCode(),
+                ticket.getAssignDeptName(),
+                ticket.getInternalHandlerId(),
+                ticket.getInternalHandlerName(),
+                safeOperatorId()
+            ));
+        }
         // 上报/处理中/办结到达策略触发节点后，按同一套回访条件分流人工/智能体
         if ("REPORT".equals(action) || "PROCESS".equals(action) || "CLOSE".equals(action)) {
             maybeApplyInternalVisitPolicy(ticket);
@@ -865,6 +879,18 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             extra.put("scope", "INTERNAL");
             resetInternalAfterTerminate(ticket);
             appendEvent(ticket, "REDISPATCH", "重新派发", content, extra);
+            if (StringUtils.hasText(ticket.getAssignDeptCode())) {
+                eventPublisher.publishEvent(new TicketInternalNoticeEvent(
+                    TicketInternalNoticeEvent.ASSIGN_DEPT,
+                    ticket.getId(),
+                    ticket.getTicketNo(),
+                    ticket.getAssignDeptCode(),
+                    ticket.getAssignDeptName(),
+                    null,
+                    null,
+                    safeOperatorId()
+                ));
+            }
             return ticketApplicationService.get(ticket.getId());
         }
         extra.put("scope", "SECONDARY");
