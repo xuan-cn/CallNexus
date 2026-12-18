@@ -34,6 +34,8 @@ public class TicketResponse {
     private String accountNo;
     private String assignDeptCode;
     private String assignDeptName;
+    /** SECONDARY | INTERNAL */
+    private String handlePath;
     private String suggestedDeptName;
     private String externalTicketNo;
     /** 二级办理环节：待签收→已签收→派工→进场→处理中→上报→办结（或终止） */
@@ -77,6 +79,48 @@ public class TicketResponse {
     private LocalDateTime claimAt;
     /** 当前登录用户是否为认领人 */
     private Boolean claimedByMe;
+    /** 内部派工操作人用户ID */
+    private Long internalHandlerId;
+    /** 内部派工操作人姓名 */
+    private String internalHandlerName;
+    /** 内部处理情况 */
+    private String handleResult;
+    /** 内部处理附件 OSS ID（逗号分隔） */
+    private String handleAttachments;
+    /** 内部进场时间 */
+    private LocalDateTime arrivalAt;
+    /** 内部进场情况 */
+    private String arrivalNote;
+    /** 内部进场附件 OSS ID（逗号分隔） */
+    private String arrivalAttachments;
+    private String signPerson;
+    private LocalDateTime signTime;
+    private LocalDateTime assignTime;
+    private String responsiblePhone;
+    private LocalDateTime expectedArrivalAt;
+    private LocalDateTime expectedArrivalSystemAt;
+    private LocalDateTime actualArrivalSystemAt;
+    private String eventCause;
+    private String handleMeasure;
+    private LocalDateTime reportTime;
+    private String reporterName;
+    /** 内部：无需进场 */
+    private Boolean skipArrival;
+    private String arrivalOnTime;
+    private String overtimeFlag;
+    private String qualifiedFlag;
+    private String resentFlag;
+    private String terminatedFlag;
+    private String urgedFlag;
+    private String misjudgedFlag;
+    private java.math.BigDecimal workHours;
+    private String closeSatisfaction;
+    private String closeResponsibility;
+    private String closeUserOpinion;
+    private String closeRemark;
+    private String closerName;
+    /** 内部办理跟进（对齐二级 PDF 跟进信息） */
+    private java.util.List<InternalFollowUpItem> internalFollowUps;
     private Map<String, Object> formData;
     /**
      * 模板 fieldCode → 系统投影列（来自转派策略），详情兜底与下游读取用，禁止用中文名猜字段。
@@ -93,5 +137,16 @@ public class TicketResponse {
         private String reasonField;
         private String accountField;
         private String phoneField;
+    }
+
+    @lombok.Data
+    @lombok.AllArgsConstructor
+    @lombok.NoArgsConstructor
+    public static class InternalFollowUpItem {
+        private String content;
+        private String operatedAt;
+        private String operatorName;
+        private String deptName;
+        private String attachments;
     }
 }

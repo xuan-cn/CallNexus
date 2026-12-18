@@ -33,6 +33,10 @@ public class CreateTicketRequest {
     private String accountNo;
     private String assignDeptCode;
     private String assignDeptName;
+    /**
+     * SECONDARY | INTERNAL；空则按转办部门名自动判定（管网管理部→SECONDARY）
+     */
+    private String handlePath;
     private Boolean outageHit;
     /** USER | GOV_12345 | MEDIA | DEPT */
     private String callSource;

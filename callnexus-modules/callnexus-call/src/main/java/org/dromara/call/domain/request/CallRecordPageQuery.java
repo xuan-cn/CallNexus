@@ -10,6 +10,8 @@ import java.util.Set;
 public class CallRecordPageQuery {
     private Long customerId;
     private Long ticketId;
+    /** 业务通话号（与工单 sourceCallId 对应） */
+    private String businessCallId;
     private String participantNumber;
     private String callerNumber;
     private String calledNumber;

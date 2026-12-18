@@ -119,6 +119,7 @@ public class CallRecordApplicationServiceImpl implements CallRecordApplicationSe
         LambdaQueryWrapper<CallSession> wrapper = new LambdaQueryWrapper<CallSession>()
             .eq(query.getCustomerId() != null, CallSession::getCustomerId, query.getCustomerId())
             .eq(query.getTicketId() != null, CallSession::getTicketId, query.getTicketId())
+            .eq(StringUtils.isNotBlank(query.getBusinessCallId()), CallSession::getBusinessCallId, query.getBusinessCallId())
             .and(StringUtils.isNotBlank(query.getParticipantNumber()), condition -> condition
                 .eq(CallSession::getCallerNumber, query.getParticipantNumber())
                 .or()

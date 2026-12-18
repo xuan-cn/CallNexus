@@ -151,6 +151,10 @@ public class WaterVisitPolicyService {
             return view;
         }
         WaterTicketDispatch effective = dispatch != null ? dispatch : findDispatch(ticket);
+        if (effective == null && ticket != null
+            && org.dromara.customer.ticket.support.TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            effective = asJudgeDispatch(ticket);
+        }
         return llmJudge.judge(ticket, effective, conditions, policy.getAiAgentId(), currentJudgeFields(policy));
     }
 
@@ -165,6 +169,39 @@ public class WaterVisitPolicyService {
 
     public boolean hasJudgeFieldValue(WaterTicketDispatch dispatch) {
         return WaterVisitJudgeFields.hasAllValues(dispatch, currentJudgeFields());
+    }
+
+    /** 内部工单：判定字段取自主单（处理结果等），不依赖二级派单表 */
+    public boolean hasJudgeFieldValue(Ticket ticket) {
+        return WaterVisitJudgeFields.hasAllValues(asJudgeDispatch(ticket), currentJudgeFields());
+    }
+
+    /** 将内部工单字段投影为判定用派单视图 */
+    public WaterTicketDispatch asJudgeDispatch(Ticket ticket) {
+        WaterTicketDispatch row = new WaterTicketDispatch();
+        if (ticket == null) {
+            return row;
+        }
+        row.setTicketId(ticket.getId());
+        row.setTicketNo(ticket.getTicketNo());
+        row.setDispatchStatus(blankTo(ticket.getCurrentNodeName(), ""));
+        row.setHandleResult(ticket.getHandleResult());
+        row.setHandleMeasure(ticket.getHandleMeasure());
+        row.setEventCause(ticket.getEventCause());
+        row.setUserOpinion(firstNonBlank(ticket.getCloseUserOpinion(), ticket.getAiCustomerOpinion()));
+        row.setRemark(ticket.getCloseRemark());
+        return row;
+    }
+
+    private static String blankTo(String value, String fallback) {
+        return StringUtils.hasText(value) ? value.trim() : fallback;
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (StringUtils.hasText(a)) {
+            return a.trim();
+        }
+        return StringUtils.hasText(b) ? b.trim() : null;
     }
 
     private List<String> currentJudgeFields(WaterVisitPolicy policy) {

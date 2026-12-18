@@ -440,6 +440,9 @@ public class WaterIntegrationService {
         Ticket ticket = findTicketByNo(request.getTicketNo());
         if (ticket != null) {
             ticketClaimService.assertWritable(ticket);
+            if (org.dromara.customer.ticket.support.TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+                throw new ServiceException("内部工单不可推送二级，请在内部工单菜单按节点办理");
+            }
         }
         boolean useTicketDepartment = !StringUtils.hasText(request.getSuggestedDeptCode());
         if (ticket != null && !jdbc.queryForList("""

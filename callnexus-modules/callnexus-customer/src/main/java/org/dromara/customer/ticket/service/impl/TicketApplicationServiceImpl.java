@@ -36,9 +36,11 @@ import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.service.TicketDeadlineService;
 import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
 import org.dromara.customer.ticket.support.GovTicketSourceFilter;
+import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
+import org.dromara.customer.water.domain.dto.WaterVisitPolicyDtos;
 import org.dromara.customer.water.service.WaterVisitPolicyService;
 import org.dromara.customer.water.support.WaterVisitSupport;
 import org.dromara.call.service.CallBusinessAssociationService;
@@ -46,6 +48,7 @@ import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
 import org.dromara.customer.ticket.event.TicketCreatedNoticeEvent;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.annotation.Transactional;
@@ -88,6 +91,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private final ApplicationEventPublisher eventPublisher;
     private final TicketClaimService ticketClaimService;
     private final GovTicketSourceFilter govTicketSourceFilter;
+    private final JdbcTemplate jdbcTemplate;
 
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
@@ -112,6 +116,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         applyCallSourceFilter(wrapper, safeQuery.getCallSource());
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
         applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
+        applyHandlePathFilter(wrapper, safeQuery.getHandlePath());
         if (Boolean.TRUE.equals(safeQuery.getAiSource())) {
             wrapper.and(w -> w.likeRight(Ticket::getSourceType, "AI")
                 .or()
@@ -127,7 +132,14 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (!dynamicCondition.isEmpty()) {
             wrapper.apply(dynamicCondition.sql(), dynamicCondition.parameters());
         }
-        DispatchNodeFilter dispatchFilter = normalizeDispatchStatusFilter(safeQuery.getDispatchStatus());
+        boolean internalList = TicketHandlePaths.INTERNAL.equals(TicketHandlePaths.normalize(safeQuery.getHandlePath()));
+        if (internalList && StringUtils.hasText(safeQuery.getDispatchStatus())) {
+            // 内部列表「当前节点」落在 current_node_name
+            wrapper.eq(Ticket::getCurrentNodeName, safeQuery.getDispatchStatus().trim());
+        }
+        DispatchNodeFilter dispatchFilter = internalList
+            ? null
+            : normalizeDispatchStatusFilter(safeQuery.getDispatchStatus());
         // 列表排序 / 节点 EXISTS 均在 TicketMapper.xml，避免 Java 拼 SQL
         Page<Ticket> page;
         if (dispatchFilter == null) {
@@ -150,7 +162,12 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         List<TicketResponse> responses = page.getRecords().stream().map(ticket -> {
             TicketResponse response = toResponse(ticket);
             response.setFormData(formDataByTicket.getOrDefault(ticket.getId(), Map.of()));
-            response.setDispatchStatus(dispatchStatusByTicket.get(ticket.getId()));
+            if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+                // 内部单：环节用 currentNodeName，不跟二级回传
+                response.setDispatchStatus(TicketHandlePaths.normalizeInternalNode(ticket.getCurrentNodeName()));
+            } else {
+                response.setDispatchStatus(dispatchStatusByTicket.get(ticket.getId()));
+            }
             response.setSuggestedDeptName(suggestedDeptByTicket.get(ticket.getId()));
             applyBusinessLabels(response, optionsByTicket.getOrDefault(ticket.getId(), List.of()));
             return response;
@@ -158,16 +175,180 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return new TableDataInfo<>(responses, page.getTotal());
     }
 
+    /**
+     * SECONDARY：含历史 NULL；INTERNAL：本系统节点单，并按转办部门/建单人收窄。
+     */
+    private void applyHandlePathFilter(LambdaQueryWrapper<Ticket> wrapper, String handlePath) {
+        String path = TicketHandlePaths.normalize(handlePath);
+        if (path.isEmpty()) {
+            return;
+        }
+        if (TicketHandlePaths.INTERNAL.equals(path)) {
+            wrapper.eq(Ticket::getHandlePath, TicketHandlePaths.INTERNAL);
+            applyInternalDeptVisibility(wrapper);
+            return;
+        }
+        if (TicketHandlePaths.SECONDARY.equals(path)) {
+            wrapper.and(w -> w.eq(Ticket::getHandlePath, TicketHandlePaths.SECONDARY)
+                .or()
+                .isNull(Ticket::getHandlePath)
+                .or()
+                .eq(Ticket::getHandlePath, ""));
+        }
+    }
+
+    /** 内部工单：转办部门下人员或建单人可见；超管不过滤。 */
+    private void applyInternalDeptVisibility(LambdaQueryWrapper<Ticket> wrapper) {
+        if (!LoginHelper.isLogin() || LoginHelper.isSuperAdmin()) {
+            return;
+        }
+        Long deptId = resolveLoginDeptId();
+        Long userId = resolveLoginUserId();
+        String deptCode = deptId == null ? null : String.valueOf(deptId);
+        wrapper.and(w -> {
+            if (StringUtils.hasText(deptCode)) {
+                w.eq(Ticket::getAssignDeptCode, deptCode);
+            } else {
+                w.apply("1 = 0");
+            }
+            if (userId != null) {
+                w.or().eq(Ticket::getCreateBy, userId);
+            }
+        });
+    }
+
+    /**
+     * Prefer sys_user.dept_id (source of truth). Session/token dept may be parent(100)
+     * or lose snowflake precision.
+     */
+    private Long resolveLoginDeptId() {
+        Long userId = resolveLoginUserId();
+        Long dbDeptId = loadUserDeptId(userId);
+        if (dbDeptId != null) {
+            return dbDeptId;
+        }
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user != null && user.getDeptId() != null) {
+                return user.getDeptId();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        return LoginHelper.getDeptId();
+    }
+
+    private Long loadUserDeptId(Long userId) {
+        if (userId == null || jdbcTemplate == null) {
+            return null;
+        }
+        try {
+            List<Long> rows = jdbcTemplate.query(
+                "SELECT dept_id FROM sys_user WHERE user_id = ? AND del_flag = '0' LIMIT 1",
+                (rs, i) -> rs.getObject(1) == null ? null : rs.getLong(1),
+                userId);
+            return rows.isEmpty() ? null : rows.get(0);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Long resolveLoginUserId() {
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user != null && user.getUserId() != null) {
+                return user.getUserId();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        return LoginHelper.getUserId();
+    }
+
     @Override
     public TicketResponse get(Long id) {
         Ticket ticket = requireReadableTicket(id);
+        assertInternalTicketVisible(ticket);
+        // 已上报但尚未分流的历史单：进详情时按策略补一次（与二级回写触发一致）
+        ticket = catchUpInternalVisitPolicy(ticket);
         TicketResponse response = toResponse(ticket);
         response.setFormData(formSubmissionService.getFormData(FormBusinessType.TICKET, id));
-        response.setDispatchStatus(loadDispatchStatusMap(List.of(id)).get(id));
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            response.setDispatchStatus(TicketHandlePaths.normalizeInternalNode(ticket.getCurrentNodeName()));
+        } else {
+            response.setDispatchStatus(loadDispatchStatusMap(List.of(id)).get(id));
+        }
         response.setSuggestedDeptName(loadSuggestedDeptMap(List.of(id)).get(id));
         applyBusinessLabels(response, loadBusinessOptions(List.of(id)).getOrDefault(id, List.of()));
         applyFieldMapping(response, ticket.getTemplateId());
         return response;
+    }
+
+    /** 内部正式单到达触发节点后，按业务配置自动分流人工/智能体回访 */
+    private Ticket catchUpInternalVisitPolicy(Ticket ticket) {
+        if (ticket == null || !TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            return ticket;
+        }
+        if (!WaterVisitSupport.isFormalTicket(ticket) || !WaterVisitSupport.isVisitUnset(ticket.getVisitMode())) {
+            return ticket;
+        }
+        String status = TicketHandlePaths.normalizeInternalNode(
+            ticket.getCurrentNodeName() == null ? "" : ticket.getCurrentNodeName());
+        if (!waterVisitPolicyService.isVisitTriggerReady(status)) {
+            return ticket;
+        }
+        if (!waterVisitPolicyService.hasJudgeFieldValue(ticket)) {
+            return ticket;
+        }
+        WaterVisitPolicyDtos.DecisionView decision = waterVisitPolicyService.decide(
+            ticket, waterVisitPolicyService.asJudgeDispatch(ticket));
+        if (decision == null) {
+            return ticket;
+        }
+        String visitMode = WaterVisitSupport.normalizeChannel(decision.getChannel());
+        ticket.setVisitMode(visitMode);
+        ticket.setVisitStatus(visitStatusFromMode(visitMode));
+        ticketMapper.updateById(ticket);
+        TicketProcessEvent event = new TicketProcessEvent();
+        event.setTicketId(ticket.getId());
+        event.setTicketNo(ticket.getTicketNo());
+        event.setEventType("VISIT");
+        event.setTitle("回访分流（策略自动）");
+        event.setContent("内部节点「" + status + "」触发建议：" + WaterVisitSupport.modeLabel(visitMode));
+        event.setExtraJson(JsonUtils.toJsonString(java.util.Map.of(
+            "visitMode", visitMode,
+            "auto", true,
+            "reason", decision.getReason() == null ? "" : decision.getReason(),
+            "dispatchStatus", status,
+            "scope", "INTERNAL",
+            "catchUp", true
+        )));
+        event.setOperatorId(0L);
+        event.setOperatorName("系统");
+        ticketProcessEventMapper.insert(event);
+        if ("AI".equalsIgnoreCase(visitMode)) {
+            eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
+        }
+        return ticket;
+    }
+
+    /** 内部工单详情：非转办部门且非建单人不可见。 */
+    private void assertInternalTicketVisible(Ticket ticket) {
+        if (ticket == null || !TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            return;
+        }
+        if (!LoginHelper.isLogin() || LoginHelper.isSuperAdmin()) {
+            return;
+        }
+        Long deptId = resolveLoginDeptId();
+        Long userId = resolveLoginUserId();
+        String deptCode = deptId == null ? "" : String.valueOf(deptId);
+        boolean sameDept = StringUtils.hasText(ticket.getAssignDeptCode())
+            && ticket.getAssignDeptCode().equals(deptCode);
+        boolean creator = userId != null && userId.equals(ticket.getCreateBy());
+        if (!sameDept && !creator) {
+            throw new ServiceException("工单不存在或无权访问");
+        }
     }
 
     private void applyFieldMapping(TicketResponse response, Long templateId) {
@@ -821,6 +1002,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         response.setAccountNo(ticket.getAccountNo());
         response.setAssignDeptCode(ticket.getAssignDeptCode());
         response.setAssignDeptName(ticket.getAssignDeptName());
+        response.setHandlePath(ticket.getHandlePath());
         response.setExternalTicketNo(ticket.getExternalTicketNo());
         response.setOutageHit(ticket.getOutageHit());
         response.setCallSource(ticket.getCallSource());
@@ -857,7 +1039,86 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         response.setClaimUserName(ticket.getClaimUserName());
         response.setClaimAt(toLocalDateTime(ticket.getClaimAt()));
         response.setClaimedByMe(ticketClaimService.isClaimedByMe(ticket));
+        response.setInternalHandlerId(ticket.getInternalHandlerId());
+        response.setInternalHandlerName(ticket.getInternalHandlerName());
+        response.setHandleResult(ticket.getHandleResult());
+        response.setHandleAttachments(ticket.getHandleAttachments());
+        response.setArrivalAt(toLocalDateTime(ticket.getArrivalAt()));
+        response.setArrivalNote(ticket.getArrivalNote());
+        response.setArrivalAttachments(ticket.getArrivalAttachments());
+        response.setSignPerson(ticket.getSignPerson());
+        response.setSignTime(toLocalDateTime(ticket.getSignTime()));
+        response.setAssignTime(toLocalDateTime(ticket.getAssignTime()));
+        response.setResponsiblePhone(ticket.getResponsiblePhone());
+        response.setExpectedArrivalAt(toLocalDateTime(ticket.getExpectedArrivalAt()));
+        response.setExpectedArrivalSystemAt(toLocalDateTime(ticket.getExpectedArrivalSystemAt()));
+        response.setActualArrivalSystemAt(toLocalDateTime(ticket.getActualArrivalSystemAt()));
+        response.setEventCause(ticket.getEventCause());
+        response.setHandleMeasure(ticket.getHandleMeasure());
+        response.setReportTime(toLocalDateTime(ticket.getReportTime()));
+        response.setReporterName(ticket.getReporterName());
+        response.setSkipArrival(ticket.getSkipArrival());
+        response.setArrivalOnTime(ticket.getArrivalOnTime());
+        response.setOvertimeFlag(ticket.getOvertimeFlag());
+        response.setQualifiedFlag(ticket.getQualifiedFlag());
+        response.setResentFlag(ticket.getResentFlag());
+        response.setTerminatedFlag(ticket.getTerminatedFlag());
+        response.setUrgedFlag(ticket.getUrgedFlag());
+        response.setMisjudgedFlag(ticket.getMisjudgedFlag());
+        response.setWorkHours(ticket.getWorkHours());
+        response.setCloseSatisfaction(ticket.getCloseSatisfaction());
+        response.setCloseResponsibility(ticket.getCloseResponsibility());
+        response.setCloseUserOpinion(ticket.getCloseUserOpinion());
+        response.setCloseRemark(ticket.getCloseRemark());
+        response.setCloserName(ticket.getCloserName());
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            response.setInternalFollowUps(loadInternalFollowUps(ticket.getId()));
+        }
         return response;
+    }
+
+    private java.util.List<TicketResponse.InternalFollowUpItem> loadInternalFollowUps(Long ticketId) {
+        if (ticketId == null) {
+            return java.util.List.of();
+        }
+        java.util.List<TicketProcessEvent> events = ticketProcessEventMapper.selectList(
+            new LambdaQueryWrapper<TicketProcessEvent>()
+                .eq(TicketProcessEvent::getTicketId, ticketId)
+                .eq(TicketProcessEvent::getEventType, "INTERNAL_FOLLOW")
+                .orderByAsc(TicketProcessEvent::getCreateTime)
+                .orderByAsc(TicketProcessEvent::getId));
+        if (events == null || events.isEmpty()) {
+            return java.util.List.of();
+        }
+        java.util.List<TicketResponse.InternalFollowUpItem> items = new java.util.ArrayList<>();
+        for (TicketProcessEvent event : events) {
+            TicketResponse.InternalFollowUpItem item = new TicketResponse.InternalFollowUpItem();
+            item.setContent(event.getContent());
+            item.setOperatorName(event.getOperatorName());
+            item.setOperatedAt(event.getCreateTime() == null ? null
+                : toLocalDateTime(event.getCreateTime())
+                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+            if (StringUtils.hasText(event.getExtraJson())) {
+                try {
+                    @SuppressWarnings("unchecked")
+                    java.util.Map<String, Object> extra = JsonUtils.parseObject(event.getExtraJson(), java.util.Map.class);
+                    if (extra != null) {
+                        Object dept = extra.get("deptName");
+                        Object attach = extra.get("attachments");
+                        if (dept != null) {
+                            item.setDeptName(String.valueOf(dept));
+                        }
+                        if (attach != null) {
+                            item.setAttachments(String.valueOf(attach));
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // ignore malformed extra
+                }
+            }
+            items.add(item);
+        }
+        return items;
     }
 
     @Override
@@ -1023,6 +1284,16 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setAccountNo(firstText(request.getAccountNo(), formText(formData, "accountNo")));
         ticket.setAssignDeptCode(firstText(request.getAssignDeptCode(), formText(formData, "assignDeptCode", "suggestedDeptCode")));
         ticket.setAssignDeptName(firstText(request.getAssignDeptName(), formText(formData, "assignDeptName", "suggestedDeptName")));
+        String requestedPath = firstText(request.getHandlePath(), formText(formData, "handlePath"));
+        if (!isBlank(requestedPath)) {
+            ticket.setHandlePath(TicketHandlePaths.normalize(requestedPath));
+        } else if ("formal".equalsIgnoreCase(ticket.getTicketKind())) {
+            ticket.setHandlePath(TicketHandlePaths.resolveHandlePath(ticket.getAssignDeptName()));
+        }
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            ticket.setCurrentNodeCode("PENDING_SIGN");
+            ticket.setCurrentNodeName(TicketHandlePaths.NODE_PENDING_SIGN);
+        }
         if (isBlank(ticket.getCallerNumber())) {
             ticket.setCallerNumber(formText(formData, "callerNumber", "contactPhone", "phone"));
         }

@@ -136,6 +136,11 @@ public class Ticket extends TenantEntity {
     private String assignDeptName;
 
     /**
+     * 办理路径：SECONDARY=推二级管网；INTERNAL=本系统内部节点
+     */
+    private String handlePath;
+
+    /**
      * 【新增】客户二级系统工单号
      */
     private String externalTicketNo;
@@ -304,6 +309,92 @@ public class Ticket extends TenantEntity {
      * 认领时间
      */
     private Date claimAt;
+
+    /**
+     * 内部派工操作人用户ID
+     */
+    private Long internalHandlerId;
+
+    /**
+     * 内部派工操作人姓名
+     */
+    private String internalHandlerName;
+
+    /**
+     * 内部处理情况
+     */
+    private String handleResult;
+
+    /**
+     * 内部处理附件 OSS ID（逗号分隔）
+     */
+    private String handleAttachments;
+
+    /**
+     * 内部进场时间
+     */
+    private Date arrivalAt;
+
+    /**
+     * 内部进场情况
+     */
+    private String arrivalNote;
+
+    /**
+     * 内部进场附件 OSS ID（逗号分隔）
+     */
+    private String arrivalAttachments;
+
+    /** 内部签收人 */
+    private String signPerson;
+    /** 内部签收时间 */
+    private Date signTime;
+    /** 内部派工时间 */
+    private Date assignTime;
+    /** 内部责任人联系电话 */
+    private String responsiblePhone;
+    /** 内部预计进场时间 */
+    private Date expectedArrivalAt;
+    /** 内部预计进场系统时间 */
+    private Date expectedArrivalSystemAt;
+    /** 内部实际进场系统时间 */
+    private Date actualArrivalSystemAt;
+    /** 内部事件原因 */
+    private String eventCause;
+    /** 内部处理措施 */
+    private String handleMeasure;
+    /** 内部上报时间 */
+    private Date reportTime;
+    /** 内部上报人 */
+    private String reporterName;
+    /** 内部：无需进场 */
+    private Boolean skipArrival;
+    /** 办结：进场及时/未及时/无需进场 */
+    private String arrivalOnTime;
+    /** 办结：超时判定 */
+    private String overtimeFlag;
+    /** 办结：合格判定 */
+    private String qualifiedFlag;
+    /** 办结：是否重发 */
+    private String resentFlag;
+    /** 办结：是否终止 */
+    private String terminatedFlag;
+    /** 办结：是否催办 */
+    private String urgedFlag;
+    /** 办结：误判 */
+    private String misjudgedFlag;
+    /** 办结：工时 */
+    private java.math.BigDecimal workHours;
+    /** 办结：满意度 */
+    private String closeSatisfaction;
+    /** 办结：责任方 */
+    private String closeResponsibility;
+    /** 办结：反馈意见 */
+    private String closeUserOpinion;
+    /** 办结：备注 */
+    private String closeRemark;
+    /** 办结人 */
+    private String closerName;
 
     /**
      * 乐观锁版本

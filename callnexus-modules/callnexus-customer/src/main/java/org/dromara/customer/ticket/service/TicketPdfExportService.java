@@ -8,13 +8,18 @@ import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.font.PDType0Font;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.file.FileUtils;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
+import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.dto.WaterDtos;
 import org.dromara.customer.water.service.WaterDistrictCatalog;
 import org.dromara.customer.water.service.WaterIntegrationService;
+import org.dromara.system.domain.vo.SysOssVo;
+import org.dromara.system.service.ISysOssService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -24,10 +29,15 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URI;
+import java.net.URLConnection;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 工单 PDF 导出：表格带框版式，对齐客户二级工单模版。
@@ -36,16 +46,16 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class TicketPdfExportService {
 
-    private static final float MARGIN = 28f;
+    private static final float MARGIN = 26f;
     private static final float FONT_SIZE = 9f;
     private static final float TITLE_SIZE = 11f;
-    private static final float PAD_X = 4f;
-    private static final float PAD_Y = 4f;
-    private static final float ROW_H = 20f;
-    private static final float SECTION_W = 52f;
-    private static final Color BORDER = new Color(0xB0, 0xB8, 0xC4);
-    private static final Color SECTION_BG = new Color(0xF2, 0xF5, 0xF9);
-    private static final Color HEADER_BG = new Color(0xE8, 0xEE, 0xF5);
+    private static final float PAD_X = 5f;
+    private static final float PAD_Y = 5f;
+    private static final float ROW_H = 22f;
+    private static final float SECTION_W = 48f;
+    private static final Color BORDER = new Color(0xC5, 0xCB, 0xD3);
+    private static final Color SECTION_BG = new Color(0xF5, 0xF7, 0xFA);
+    private static final Color HEADER_BG = new Color(0xEE, 0xF2, 0xF7);
     private static final Color STEP_DONE = new Color(0x3D, 0xA7, 0x5A);
     private static final Color STEP_IDLE = new Color(0xC5, 0xCD, 0xD8);
     private static final DateTimeFormatter DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -53,6 +63,7 @@ public class TicketPdfExportService {
     private final TicketApplicationService ticketApplicationService;
     private final WaterIntegrationService waterIntegrationService;
     private final WaterDistrictCatalog districtCatalog;
+    private final ObjectProvider<ISysOssService> ossServiceProvider;
 
     public void exportPdf(Long ticketId, HttpServletResponse response) {
         TicketResponse ticket = ticketApplicationService.get(ticketId);
@@ -79,8 +90,14 @@ public class TicketPdfExportService {
             ctx.y = drawSectionTable(ctx, "来电信息", intakeCells(ticket), false);
             ctx.y = drawSectionTable(ctx, "工单内容", contentCells(ticket, dispatch), false);
             if (isFormal(ticket)) {
-                ctx.y = drawSectionTable(ctx, "办理内容", handleCells(dispatch, ticket), false);
-                ctx.y = drawSectionTable(ctx, "办结内容", closeCells(dispatch), true);
+                if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+                    ctx.y = drawSectionTable(ctx, "办理内容", internalHandleCells(ticket), false);
+                    ctx.y = drawAttachmentImages(ctx, ticket);
+                    ctx.y = drawSectionTable(ctx, "办结内容", internalCloseCells(ticket), true);
+                } else {
+                    ctx.y = drawSectionTable(ctx, "办理内容", handleCells(dispatch, ticket), false);
+                    ctx.y = drawSectionTable(ctx, "办结内容", closeCells(dispatch), true);
+                }
             }
             drawFooter(ctx);
             ctx.closeStream();
@@ -127,11 +144,12 @@ public class TicketPdfExportService {
         // flow steps
         if (isFormal(ticket)) {
             String[] steps = {"待签收", "已签收", "派工", "进场", "处理中", "上报", "办结"};
-            String dispatchStatus = first(
-                dispatch == null ? null : dispatch.getStatus(),
-                ticket.getDispatchStatus());
+            boolean internal = TicketHandlePaths.isInternal(ticket.getHandlePath());
+            String dispatchStatus = internal
+                ? first(ticket.getCurrentNodeName(), ticket.getDispatchStatus())
+                : first(dispatch == null ? null : dispatch.getStatus(), ticket.getDispatchStatus());
             int active = resolveActiveStep(dispatchStatus);
-            if (active < 0 && !StringUtils.hasText(ticket.getExternalTicketNo())
+            if (!internal && active < 0 && !StringUtils.hasText(ticket.getExternalTicketNo())
                 && (dispatch == null || !StringUtils.hasText(dispatch.getExternalTicketNo()))) {
                 writeText(ctx, FONT_SIZE, MARGIN + 160, yTop - 34, "环节：未推送二级");
             } else {
@@ -222,8 +240,8 @@ public class TicketPdfExportService {
             }
             strokeRect(ctx.cs, cursor, yBottom, w, height);
             String text = encodeSafe(ctx.font, sanitize(row.cells[i]));
-            boolean wrapCell = row.wideValue && (
-                (row.cells.length == 4 && i == 1) || (row.cells.length != 4 && i == row.cells.length - 1));
+            boolean isLabel = label;
+            boolean wrapCell = !isLabel && (row.wideValue || text.length() > 22);
             if (wrapCell) {
                 writeWrappedInBox(ctx, text, cursor + PAD_X, yBottom, w - PAD_X * 2, height);
             } else {
@@ -238,25 +256,17 @@ public class TicketPdfExportService {
     private float measureRowHeight(PDFont font, CellRow row, float contentW) throws IOException {
         float max = ROW_H;
         for (int i = 0; i < row.cells.length; i++) {
-            if (!row.wideValue && !(row.labelFlags != null && i < row.labelFlags.length && !row.labelFlags[i]
-                && row.cells[i] != null && row.cells[i].length() > 18)) {
+            boolean isLabel = row.labelFlags != null && i < row.labelFlags.length && row.labelFlags[i];
+            String cell = row.cells[i] == null ? "" : row.cells[i];
+            if (isLabel) {
+                continue;
+            }
+            if (!row.wideValue && cell.length() <= 22) {
                 continue;
             }
             float cellW = Math.max(20f, contentW * row.ratios[i] - PAD_X * 2);
-            List<String> lines = wrap(font, FONT_SIZE, row.cells[i], cellW);
+            List<String> lines = wrap(font, FONT_SIZE, cell, cellW);
             max = Math.max(max, lines.size() * (FONT_SIZE + 3) + PAD_Y * 2);
-        }
-        if (row.wideValue) {
-            float valueW = contentW * row.ratios[row.ratios.length - 1] - PAD_X * 2;
-            // 跟进行：跟进信息在第 2 列
-            if (row.cells.length == 4) {
-                valueW = contentW * row.ratios[1] - PAD_X * 2;
-                List<String> lines = wrap(font, FONT_SIZE, row.cells[1], valueW);
-                max = Math.max(max, lines.size() * (FONT_SIZE + 3) + PAD_Y * 2);
-            } else {
-                List<String> lines = wrap(font, FONT_SIZE, row.cells[row.cells.length - 1], valueW);
-                max = Math.max(max, lines.size() * (FONT_SIZE + 3) + PAD_Y * 2);
-            }
         }
         return max;
     }
@@ -396,10 +406,10 @@ public class TicketPdfExportService {
         rows.add(CellRow.full("*事件原因", safe(d.getEventCause(), "-")));
         rows.add(CellRow.full("*处理措施", safe(d.getHandleMeasure(), "-")));
         rows.add(CellRow.full("*处理结果", safe(d.getHandleResult(), "-")));
-        rows.add(CellRow.triple(
-            "附件", "-",
+        rows.add(CellRow.pair(
             "上报时间", safe(d.getReportTime(), "-"),
             "上报人", safe(d.getReporter(), "-")));
+        rows.add(CellRow.full("附件", formatAttachments(d.getAttachments())));
         return rows;
     }
 
@@ -425,6 +435,78 @@ public class TicketPdfExportService {
             "责任方", safe(d.getResponsibility(), "-")));
         rows.add(CellRow.full("反馈意见", safe(d.getUserOpinion(), "-")));
         rows.add(CellRow.full("备注", safe(d.getRemark(), "-")));
+        return rows;
+    }
+
+    /** 内部工单办理内容（对齐二级 PDF 字段） */
+    private List<CellRow> internalHandleCells(TicketResponse ticket) {
+        List<CellRow> rows = new ArrayList<>();
+        String dept = safe(ticket.getAssignDeptName(), safe(ticket.getSuggestedDeptName(), "-"));
+        rows.add(CellRow.banner("【1】" + ("-".equals(dept) ? "办理部门" : dept)));
+        rows.add(CellRow.full("未签收(部门)", dept));
+
+        rows.add(CellRow.followHeader());
+        if (ticket.getInternalFollowUps() != null && !ticket.getInternalFollowUps().isEmpty()) {
+            for (TicketResponse.InternalFollowUpItem item : ticket.getInternalFollowUps()) {
+                rows.add(CellRow.follow(
+                    "跟进",
+                    safe(item.getContent(), "-"),
+                    safe(item.getOperatedAt(), "-"),
+                    formatAttachments(item.getAttachments())));
+            }
+        } else {
+            rows.add(CellRow.follow("跟进", "-", "-", "-"));
+        }
+
+        rows.add(CellRow.triple(
+            "签收(部门)", dept,
+            "签收人", safe(ticket.getSignPerson(), "-"),
+            "签收时间", formatTime(ticket.getSignTime())));
+        rows.add(CellRow.quad(
+            "派工(部门)", dept,
+            "*派工时间", formatTime(ticket.getAssignTime()),
+            "责任人", safe(ticket.getInternalHandlerName(), "-"),
+            "*联系电话", safe(ticket.getResponsiblePhone(), "-")));
+        rows.add(CellRow.pair("预计进场", formatTime(ticket.getExpectedArrivalAt()),
+            "预计系统时间", formatTime(ticket.getExpectedArrivalSystemAt())));
+        String actualArrival = Boolean.TRUE.equals(ticket.getSkipArrival())
+            ? "无需进场"
+            : formatTime(ticket.getArrivalAt());
+        String actualArrivalSys = Boolean.TRUE.equals(ticket.getSkipArrival())
+            ? "-"
+            : formatTime(ticket.getActualArrivalSystemAt());
+        rows.add(CellRow.pair("实际进场", actualArrival, "实际系统时间", actualArrivalSys));
+        if (StringUtils.hasText(ticket.getArrivalNote())) {
+            rows.add(CellRow.full("进场情况", ticket.getArrivalNote().trim()));
+        }
+        rows.add(CellRow.full("*事件原因", safe(ticket.getEventCause(), "-")));
+        rows.add(CellRow.full("*处理措施", safe(ticket.getHandleMeasure(), "-")));
+        rows.add(CellRow.full("*处理结果", safe(ticket.getHandleResult(), "-")));
+        rows.add(CellRow.pair("上报时间", formatTime(ticket.getReportTime()),
+            "上报人", safe(ticket.getReporterName(), "-")));
+        String attachText = formatAttachments(mergeRawIds(ticket.getArrivalAttachments(), ticket.getHandleAttachments()));
+        rows.add(CellRow.full("附件", attachText));
+        return rows;
+    }
+
+    private List<CellRow> internalCloseCells(TicketResponse ticket) {
+        List<CellRow> rows = new ArrayList<>();
+        rows.add(CellRow.quad(
+            "进场", safe(ticket.getArrivalOnTime(), "-"),
+            "超时", safe(ticket.getOvertimeFlag(), "-"),
+            "合格", safe(ticket.getQualifiedFlag(), "-"),
+            "误判", safe(ticket.getMisjudgedFlag(), "-")));
+        rows.add(CellRow.quad(
+            "重发", safe(ticket.getResentFlag(), "-"),
+            "终止", safe(ticket.getTerminatedFlag(), "-"),
+            "催办", safe(ticket.getUrgedFlag(), "-"),
+            "满意", safe(ticket.getCloseSatisfaction(), "-")));
+        rows.add(CellRow.triple(
+            "办结时间", formatTime(ticket.getClosedAt() != null ? ticket.getClosedAt() : ticket.getResolvedAt()),
+            "办结人", safe(ticket.getCloserName(), "-"),
+            "责任方", safe(ticket.getCloseResponsibility(), "-")));
+        rows.add(CellRow.full("反馈意见", safe(ticket.getCloseUserOpinion(), "-")));
+        rows.add(CellRow.full("备注", safe(ticket.getCloseRemark(), "-")));
         return rows;
     }
 
@@ -679,6 +761,192 @@ public class TicketPdfExportService {
         return StringUtils.hasText(value) ? value.trim() : fallback;
     }
 
+    private static String mergeRawIds(String... parts) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (parts != null) {
+            for (String part : parts) {
+                if (!StringUtils.hasText(part)) {
+                    continue;
+                }
+                for (String token : part.split("[,;\\s]+")) {
+                    String id = token.trim();
+                    if (StringUtils.hasText(id)) {
+                        ids.add(id);
+                    }
+                }
+            }
+        }
+        return ids.isEmpty() ? "" : String.join(",", ids);
+    }
+
+    /** MinIO OSS ID → 文件名 + 访问路径；已是 URL 则原样返回 */
+    private String formatAttachments(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "-";
+        }
+        String text = raw.trim();
+        if (text.startsWith("http://") || text.startsWith("https://") || text.contains("/")) {
+            return text;
+        }
+        List<SysOssVo> list = loadOssList(text);
+        if (list.isEmpty()) {
+            return text;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (SysOssVo oss : list) {
+            if (sb.length() > 0) {
+                sb.append("；");
+            }
+            String name = first(oss.getOriginalName(), oss.getFileName());
+            if (StringUtils.hasText(name) && !"-".equals(name)) {
+                sb.append(name);
+            }
+            if (StringUtils.hasText(oss.getUrl())) {
+                if (sb.length() > 0 && !sb.toString().endsWith("；") && sb.charAt(sb.length() - 1) != ' ') {
+                    sb.append(' ');
+                }
+                sb.append(oss.getUrl().trim());
+            }
+        }
+        return sb.length() == 0 ? text : sb.toString();
+    }
+
+    private List<SysOssVo> loadOssList(String rawIds) {
+        ISysOssService ossService = ossServiceProvider.getIfAvailable();
+        if (ossService == null || !StringUtils.hasText(rawIds)) {
+            return List.of();
+        }
+        List<Long> ids = new ArrayList<>();
+        for (String token : rawIds.split("[,;\\s]+")) {
+            String t = token.trim();
+            if (!StringUtils.hasText(t) || t.startsWith("http")) {
+                continue;
+            }
+            try {
+                ids.add(Long.parseLong(t));
+            } catch (NumberFormatException ignored) {
+                // skip non-id
+            }
+        }
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        try {
+            List<SysOssVo> list = ossService.listByIds(ids);
+            return list == null ? List.of() : list;
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private boolean isImageOss(SysOssVo oss) {
+        if (oss == null) {
+            return false;
+        }
+        String suffix = blankLower(oss.getFileSuffix());
+        String name = blankLower(first(oss.getOriginalName(), oss.getFileName()));
+        String url = blankLower(oss.getUrl());
+        return suffix.matches(".*\\.(png|jpe?g|gif|webp|bmp)$")
+            || name.matches(".*\\.(png|jpe?g|gif|webp|bmp)$")
+            || url.matches(".*\\.(png|jpe?g|gif|webp|bmp)(\\?.*)?$");
+    }
+
+    private static String blankLower(String value) {
+        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /** 办理附件图片：缩略嵌入 PDF，并保留可核对路径 */
+    private float drawAttachmentImages(PageCtx ctx, TicketResponse ticket) throws IOException {
+        String raw = mergeRawIds(ticket.getArrivalAttachments(), ticket.getHandleAttachments());
+        if (ticket.getInternalFollowUps() != null) {
+            for (TicketResponse.InternalFollowUpItem item : ticket.getInternalFollowUps()) {
+                raw = mergeRawIds(raw, item.getAttachments());
+            }
+        }
+        List<SysOssVo> images = loadOssList(raw).stream().filter(this::isImageOss).limit(6).toList();
+        if (images.isEmpty()) {
+            return ctx.y;
+        }
+
+        float pageW = ctx.page.getMediaBox().getWidth();
+        float tableW = pageW - MARGIN * 2;
+        float gap = 8f;
+        float boxW = (tableW - gap) / 2f;
+        float boxH = 118f;
+        int rows = (images.size() + 1) / 2;
+        float titleH = 18f;
+        float blockH = titleH + rows * (boxH + gap) + 4f;
+        ensureSpace(ctx, blockH + 6);
+
+        float yTop = ctx.y;
+        ctx.cs.setNonStrokingColor(SECTION_BG);
+        ctx.cs.addRect(MARGIN, yTop - titleH, tableW, titleH);
+        ctx.cs.fill();
+        strokeRect(ctx.cs, MARGIN, yTop - titleH, tableW, titleH);
+        writeText(ctx, FONT_SIZE, MARGIN + PAD_X, yTop - titleH + 5f, "附件图片（MinIO）");
+
+        float y = yTop - titleH - gap;
+        for (int i = 0; i < images.size(); i++) {
+            int col = i % 2;
+            if (col == 0 && i > 0) {
+                y -= boxH + gap;
+            }
+            float x = MARGIN + col * (boxW + gap);
+            SysOssVo oss = images.get(i);
+            strokeRect(ctx.cs, x, y - boxH, boxW, boxH);
+            String caption = first(oss.getOriginalName(), oss.getFileName());
+            String url = safe(oss.getUrl(), "-");
+            writeText(ctx, 7.5f, x + 3, y - 11,
+                trimToWidth(ctx.font, 7.5f, caption, boxW - 6));
+            writeText(ctx, 6.5f, x + 3, y - 21,
+                trimToWidth(ctx.font, 6.5f, url, boxW - 6));
+            byte[] bytes = downloadBytes(url);
+            if (bytes != null && bytes.length > 0) {
+                try {
+                    PDImageXObject image = PDImageXObject.createFromByteArray(ctx.document, bytes,
+                        "att-" + oss.getOssId());
+                    float maxW = boxW - 10;
+                    float maxH = boxH - 30;
+                    float scale = Math.min(maxW / image.getWidth(), maxH / image.getHeight());
+                    float drawW = image.getWidth() * scale;
+                    float drawH = image.getHeight() * scale;
+                    float imgX = x + (boxW - drawW) / 2f;
+                    float imgY = y - boxH + 4;
+                    ctx.cs.drawImage(image, imgX, imgY, drawW, drawH);
+                } catch (Exception ignored) {
+                    writeText(ctx, 8f, x + 8, y - boxH / 2f, "图片加载失败");
+                }
+            } else {
+                writeText(ctx, 8f, x + 8, y - boxH / 2f, "无图片数据");
+            }
+        }
+        return y - boxH - 8f;
+    }
+
+    private byte[] downloadBytes(String url) {
+        if (!StringUtils.hasText(url) || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return null;
+        }
+        try {
+            URLConnection conn = URI.create(url.trim()).toURL().openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(8000);
+            try (InputStream in = conn.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 8 * 1024 * 1024) {
+                        break;
+                    }
+                }
+                return out.toByteArray();
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static String first(String primary, Map<String, Object> form, String... keys) {
         if (StringUtils.hasText(primary)) {
             return primary.trim();
@@ -729,24 +997,24 @@ public class TicketPdfExportService {
         }
 
         static CellRow pair(String l1, String v1, String l2, String v2) {
-            return new CellRow(new String[]{l1, v1, l2, v2}, new float[]{0.14f, 0.36f, 0.14f, 0.36f},
+            return new CellRow(new String[]{l1, v1, l2, v2}, new float[]{0.16f, 0.34f, 0.16f, 0.34f},
                 new boolean[]{true, false, true, false}, false);
         }
 
         static CellRow triple(String l1, String v1, String l2, String v2, String l3, String v3) {
             return new CellRow(new String[]{l1, v1, l2, v2, l3, v3},
-                new float[]{0.11f, 0.22f, 0.11f, 0.23f, 0.11f, 0.22f},
+                new float[]{0.12f, 0.21f, 0.12f, 0.22f, 0.12f, 0.21f},
                 new boolean[]{true, false, true, false, true, false}, false);
         }
 
         static CellRow quad(String l1, String v1, String l2, String v2, String l3, String v3, String l4, String v4) {
             return new CellRow(new String[]{l1, v1, l2, v2, l3, v3, l4, v4},
-                new float[]{0.09f, 0.16f, 0.10f, 0.15f, 0.10f, 0.20f, 0.08f, 0.12f},
+                new float[]{0.11f, 0.16f, 0.11f, 0.16f, 0.10f, 0.18f, 0.08f, 0.10f},
                 new boolean[]{true, false, true, false, true, false, true, false}, false);
         }
 
         static CellRow full(String label, String value) {
-            return new CellRow(new String[]{label, value}, new float[]{0.14f, 0.86f},
+            return new CellRow(new String[]{label, value}, new float[]{0.16f, 0.84f},
                 new boolean[]{true, false}, true);
         }
 
