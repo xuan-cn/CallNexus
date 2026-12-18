@@ -14,6 +14,7 @@ import org.dromara.ai.service.AiTicketSampleClassificationService;
 import org.dromara.ai.service.AiAgentAssistStreamService;
 import org.dromara.ai.service.GuidedVoiceDraftService;
 import org.dromara.ai.domain.response.AiTicketDraftResponse;
+import org.dromara.ai.event.AiTicketDraftReadyNoticeEvent;
 import org.dromara.ai.service.model.AiTicketModelOutput;
 import org.dromara.ai.service.model.AiTicketTemplateContext;
 import org.dromara.ai.service.model.AiWorkflowTicketDraftEvent;
@@ -22,6 +23,7 @@ import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
 import org.dromara.common.json.utils.JsonUtils;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,6 +57,7 @@ public class AiTicketDraftGenerator {
     private final ObjectProvider<AiTicketBusinessContextProvider> contextProviders;
     private final AiTicketSampleClassificationService sampleClassification;
     private final GuidedVoiceDraftService guidedDrafts;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Transactional(rollbackFor = Exception.class)
     public void generate(AiTicketDraftTask task) {
@@ -411,6 +414,25 @@ public class AiTicketDraftGenerator {
         }
         AiTicketDraft saved = draftMapper.selectById(draft.getId());
         publishAfterCommit(task.getBusinessCallId(), response(saved));
+        publishDraftReadyNotice(saved);
+    }
+    /** Notify agents when draft is pending review; skip if already created. */
+    private void publishDraftReadyNotice(AiTicketDraft draft) {
+        if (draft == null || draft.getId() == null || draft.getFormalTicketId() != null) {
+            return;
+        }
+        String status = draft.getStatus() == null ? "" : draft.getStatus().trim().toUpperCase();
+        if (!"PENDING_REVIEW".equals(status) && !"LOW_CONFIDENCE".equals(status)) {
+            return;
+        }
+        eventPublisher.publishEvent(new AiTicketDraftReadyNoticeEvent(
+            draft.getId(),
+            draft.getTitle(),
+            draft.getCallerNumber(),
+            draft.getStatus(),
+            draft.getVersion(),
+            draft.getSourceCallId()
+        ));
     }
 
     private void publishAfterCommit(String businessCallId, AiTicketDraftResponse response) {

@@ -16,6 +16,7 @@ import org.dromara.customer.ticket.domain.request.UpdateTicketUrgencyRequest;
 import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.service.TicketApplicationService;
+import org.dromara.customer.ticket.service.TicketPdfExportService;
 import org.dromara.customer.ticket.service.TicketProcessService;
 import org.dromara.customer.form.service.BusinessDataExportService;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -27,6 +28,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.PutMapping;
 
+import jakarta.servlet.http.HttpServletResponse;
 import java.util.List;
 import java.util.Map;
 
@@ -39,6 +41,7 @@ public class TicketController {
     private final TicketApplicationService applicationService;
     private final TicketProcessService processService;
     private final BusinessDataExportService exportService;
+    private final TicketPdfExportService ticketPdfExportService;
 
     @GetMapping
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
@@ -62,6 +65,18 @@ public class TicketController {
     @GetMapping("/{id}")
     public R<TicketResponse> get(@PathVariable Long id) {
         return R.ok(applicationService.get(id));
+    }
+
+    /** 进处理页自动认领：无人则占用；已占用则返回当前认领信息 */
+    @PostMapping("/{id}/claim")
+    public R<TicketResponse> claim(@PathVariable Long id) {
+        return R.ok(applicationService.claim(id));
+    }
+
+    /** 工单详情 PDF 导出（预留：版式对齐客户分区，字段有值则输出） */
+    @GetMapping("/{id}/export-pdf")
+    public void exportPdf(@PathVariable Long id, HttpServletResponse response) {
+        ticketPdfExportService.exportPdf(id, response);
     }
 
     @PostMapping

@@ -69,6 +69,14 @@ public class TicketResponse {
     private org.dromara.customer.ticket.domain.TicketDeadlineStatus deadlineStatus;
     private Long remainingSeconds;
     private LocalDateTime createTime;
+    /** 认领人用户ID */
+    private Long claimUserId;
+    /** 认领人姓名 */
+    private String claimUserName;
+    /** 认领时间 */
+    private LocalDateTime claimAt;
+    /** 当前登录用户是否为认领人 */
+    private Boolean claimedByMe;
     private Map<String, Object> formData;
     /**
      * 模板 fieldCode → 系统投影列（来自转派策略），详情兜底与下游读取用，禁止用中文名猜字段。

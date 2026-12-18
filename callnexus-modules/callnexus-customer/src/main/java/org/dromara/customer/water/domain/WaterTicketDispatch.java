@@ -21,14 +21,20 @@ public class WaterTicketDispatch extends TenantEntity {
     private String ticketNo;
     private String externalTicketNo;
     private String dispatchStatus;
+    /** 未签收部门（推送后、签收前） */
+    private String pendingSignDept;
     private String signDept;
     private String signPerson;
     private Date signTime;
+    /** 派工部门 */
+    private String assignDept;
     private Date assignTime;
     private String responsiblePerson;
     private String responsiblePhone;
     private Date expectedArrivalTime;
     private String expectedArrivalNote;
+    /** 预计进场系统时间（对方系统落库时间） */
+    private Date expectedArrivalSystemTime;
     private Date actualArrivalTime;
     private Date actualArrivalSystemTime;
     private String eventCause;

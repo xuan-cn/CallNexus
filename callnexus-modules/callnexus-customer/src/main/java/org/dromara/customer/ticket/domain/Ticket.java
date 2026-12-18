@@ -291,6 +291,21 @@ public class Ticket extends TenantEntity {
     private Date overdueRemindedAt;
 
     /**
+     * 认领人用户ID（先进处理页自动占用）
+     */
+    private Long claimUserId;
+
+    /**
+     * 认领人姓名
+     */
+    private String claimUserName;
+
+    /**
+     * 认领时间
+     */
+    private Date claimAt;
+
+    /**
      * 乐观锁版本
      */
     @Version

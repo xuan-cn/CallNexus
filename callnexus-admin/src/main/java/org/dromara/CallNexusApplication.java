@@ -1,9 +1,15 @@
 package org.dromara;
 
+import org.dromara.common.mail.config.MailConfig;
+import org.dromara.common.mail.config.properties.MailProperties;
 import org.dromara.common.mybatis.config.MybatisPlusConfig;
+import org.dromara.common.sse.config.SseAutoConfiguration;
+import org.dromara.common.web.config.CaptchaConfig;
+import org.dromara.common.web.config.properties.CaptchaProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.metrics.buffering.BufferingApplicationStartup;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Import;
 
 /**
@@ -13,7 +19,8 @@ import org.springframework.context.annotation.Import;
  */
 
 @SpringBootApplication
-@Import(MybatisPlusConfig.class)
+@Import({MybatisPlusConfig.class, CaptchaConfig.class, MailConfig.class, SseAutoConfiguration.class})
+@EnableConfigurationProperties({CaptchaProperties.class, MailProperties.class})
 public class CallNexusApplication {
 
     public static void main(String[] args) {

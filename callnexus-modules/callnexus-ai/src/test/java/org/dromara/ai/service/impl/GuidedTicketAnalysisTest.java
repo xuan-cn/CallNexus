@@ -1,5 +1,10 @@
 package org.dromara.ai.service.impl;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
+
 import cn.hutool.extra.spring.SpringUtil;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.dromara.ai.domain.*;
@@ -33,6 +38,11 @@ import static org.mockito.Mockito.*;
 @Tag("dev")
 @ExtendWith(MockitoExtension.class)
 class GuidedTicketAnalysisTest {
+    @BeforeAll
+    static void initDraftMetadata() {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "guided-analysis"), AiTicketDraft.class);
+    }
+
     private final ObjectMapper json = new ObjectMapper();
     private final AiTicketTemplateContext template = new AiTicketTemplateContext(null, "", "登记", List.of(
         new Field("place", "地点", "INPUT", true, null, List.of()),
@@ -109,7 +119,8 @@ class GuidedTicketAnalysisTest {
         try (var spring = mockStatic(SpringUtil.class)) {
             spring.when(() -> SpringUtil.getBean(ObjectMapper.class)).thenReturn(json);
             var tasks = mock(AiTicketDraftTaskMapper.class);
-            var service = new GuidedVoiceDraftService(null, drafts, audits, contexts, tasks, samples, agents, null);
+            var events = mock(org.springframework.context.ApplicationEventPublisher.class);
+            var service = new GuidedVoiceDraftService(null, drafts, audits, contexts, tasks, samples, agents, null, events);
             when(contexts.getIfAvailable()).thenReturn(context);
             var agent = new AiAgent();
             agent.setTicketAnalysisModelId(32L);
@@ -124,6 +135,7 @@ class GuidedTicketAnalysisTest {
                 && GuidedVoiceDraftService.CONFIRMED_RETAIN.equals(t.getTriggerType())));
             agent.setTicketAnalysisModelId(null);
             assertFalse(service.retainOnHangup(setup, "other", 1L).isAnalysisPending());
+            verify(events, times(2)).publishEvent(any(org.dromara.ai.event.AiTicketDraftReadyNoticeEvent.class));
             verifyNoMoreInteractions(tasks);
         }
     }
