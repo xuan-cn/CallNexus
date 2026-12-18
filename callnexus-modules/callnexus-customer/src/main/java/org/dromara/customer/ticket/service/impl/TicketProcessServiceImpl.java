@@ -76,6 +76,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             case "URGE" -> urge(ticket, request);
             case "RESEND" -> resend(ticket, request);
             case "TERMINATE" -> terminate(ticket, request);
+            case "REDISPATCH" -> redispatch(ticket, request);
             case "FOLLOW" -> follow(ticket, request);
             case "AUDIT" -> audit(ticket, request);
             case "RETURN" -> returnSource(ticket, request);
@@ -848,6 +849,131 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         }
         if ("是".equals(blankTo(ticket.getTerminatedFlag(), ""))) {
             throw new ServiceException("工单已终止，不可再操作");
+        }
+    }
+
+    /**
+     * 终止后重新派发：
+     * - 内部：重开为待签收，清空办理进度，可再次签收/派工
+     * - 二级：重开为待处理并清空外业单号，可再次推送二级
+     */
+    private TicketResponse redispatch(Ticket ticket, TicketProcessActionRequest request) {
+        assertTerminatedForRedispatch(ticket);
+        String content = firstNonBlank(request.getContent(), "终止后重新派发");
+        Map<String, Object> extra = secondaryExtra(request, null, null);
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            extra.put("scope", "INTERNAL");
+            resetInternalAfterTerminate(ticket);
+            appendEvent(ticket, "REDISPATCH", "重新派发", content, extra);
+            return ticketApplicationService.get(ticket.getId());
+        }
+        extra.put("scope", "SECONDARY");
+        resetSecondaryAfterTerminate(ticket);
+        appendEvent(ticket, "REDISPATCH", "重新派发", content, extra);
+        return ticketApplicationService.get(ticket.getId());
+    }
+
+    private void assertTerminatedForRedispatch(Ticket ticket) {
+        boolean terminatedFlag = "是".equals(blankTo(ticket.getTerminatedFlag(), ""));
+        boolean terminatedNode = "终止".equals(blankTo(ticket.getCurrentNodeName(), ""));
+        WaterTicketDispatch dispatch = findDispatch(ticket);
+        boolean terminatedDispatch = dispatch != null
+            && ("是".equals(blankTo(dispatch.getIsTerminated(), ""))
+            || "终止".equals(blankTo(dispatch.getDispatchStatus(), "")));
+        if (!(terminatedFlag || terminatedNode || terminatedDispatch)) {
+            throw new ServiceException("仅已终止的工单可重新派发");
+        }
+        if (TicketHandlePaths.NODE_CLOSED.equals(blankTo(ticket.getCurrentNodeName(), ""))
+            && ticket.getTicketStatus() == TicketStatus.RESOLVED
+            && !terminatedFlag && !terminatedDispatch) {
+            throw new ServiceException("已办结工单不可重新派发，仅终止单可重新派发");
+        }
+    }
+
+    private void resetInternalAfterTerminate(Ticket ticket) {
+        LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getTicketStatus, TicketStatus.OPEN)
+            .set(Ticket::getProcessStatus, null)
+            .set(Ticket::getTerminatedFlag, "否")
+            .set(Ticket::getClosedAt, null)
+            .set(Ticket::getCloserName, null)
+            .set(Ticket::getResolvedAt, null)
+            .set(Ticket::getCurrentNodeCode, "PENDING_SIGN")
+            .set(Ticket::getCurrentNodeName, TicketHandlePaths.NODE_PENDING_SIGN)
+            .set(Ticket::getSignPerson, null)
+            .set(Ticket::getSignTime, null)
+            .set(Ticket::getAssignTime, null)
+            .set(Ticket::getInternalHandlerId, null)
+            .set(Ticket::getInternalHandlerName, null)
+            .set(Ticket::getResponsiblePhone, null)
+            .set(Ticket::getExpectedArrivalAt, null)
+            .set(Ticket::getExpectedArrivalSystemAt, null)
+            .set(Ticket::getArrivalAt, null)
+            .set(Ticket::getActualArrivalSystemAt, null)
+            .set(Ticket::getArrivalNote, null)
+            .set(Ticket::getArrivalAttachments, null)
+            .set(Ticket::getSkipArrival, false)
+            .set(Ticket::getEventCause, null)
+            .set(Ticket::getHandleMeasure, null)
+            .set(Ticket::getHandleResult, null)
+            .set(Ticket::getHandleAttachments, null)
+            .set(Ticket::getReportTime, null)
+            .set(Ticket::getReporterName, null)
+            .set(Ticket::getVisitMode, "NONE")
+            .set(Ticket::getVisitStatus, "NONE")
+            .set(Ticket::getUrgedFlag, "否")
+            .set(Ticket::getResentFlag, "否");
+        ticketMapper.update(null, update);
+        ticket.setTicketStatus(TicketStatus.OPEN);
+        ticket.setTerminatedFlag("否");
+        ticket.setCurrentNodeName(TicketHandlePaths.NODE_PENDING_SIGN);
+        ticket.setCurrentNodeCode("PENDING_SIGN");
+    }
+
+    private void resetSecondaryAfterTerminate(Ticket ticket) {
+        LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getTicketStatus, TicketStatus.OPEN)
+            .set(Ticket::getProcessStatus, null)
+            .set(Ticket::getTerminatedFlag, "否")
+            .set(Ticket::getClosedAt, null)
+            .set(Ticket::getCloserName, null)
+            .set(Ticket::getResolvedAt, null)
+            .set(Ticket::getExternalTicketNo, null)
+            .set(Ticket::getVisitMode, "NONE")
+            .set(Ticket::getVisitStatus, "NONE")
+            .set(Ticket::getUrgedFlag, "否")
+            .set(Ticket::getResentFlag, "否");
+        ticketMapper.update(null, update);
+        ticket.setTicketStatus(TicketStatus.OPEN);
+        ticket.setTerminatedFlag("否");
+        ticket.setExternalTicketNo(null);
+
+        WaterTicketDispatch dispatch = findDispatch(ticket);
+        if (dispatch != null) {
+            LambdaUpdateWrapper<WaterTicketDispatch> dispatchUpdate = new LambdaUpdateWrapper<WaterTicketDispatch>()
+                .eq(WaterTicketDispatch::getId, dispatch.getId())
+                .set(WaterTicketDispatch::getIsTerminated, "否")
+                .set(WaterTicketDispatch::getDispatchStatus, "未推送")
+                .set(WaterTicketDispatch::getExternalTicketNo, null)
+                .set(WaterTicketDispatch::getCloseTime, null)
+                .set(WaterTicketDispatch::getCloser, null)
+                .set(WaterTicketDispatch::getUrged, "否")
+                .set(WaterTicketDispatch::getResent, "否");
+            dispatchMapper.update(null, dispatchUpdate);
+        }
+        // 允许再次手动推送：清空自动派单占用态
+        if (jdbcTemplate != null && ticket.getId() != null) {
+            try {
+                jdbcTemplate.update("""
+                    UPDATE cc_ticket_routing_result
+                    SET auto_dispatch_state = NULL, auto_dispatch_department = NULL, auto_dispatch_time = NULL
+                    WHERE ticket_id = ?
+                    """, ticket.getId());
+            } catch (Exception ignored) {
+                // 无路由表或无记录时忽略
+            }
         }
     }
 
