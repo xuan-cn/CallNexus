@@ -244,9 +244,16 @@ public final class WaterDtos {
         private String accountNo;
         private String address;
         private String contactName;
-        /** 一级业务类别（如业务报修） */
+        /** 片区/区域 → 对方 QY */
+        private String district;
+        /** USER | GOV_12345 | MEDIA | DEPT → 对方 LY */
+        private String callSource;
+        private String callSourceLabel;
+        /** 来电时间 yyyy-MM-dd HH:mm:ss → LDSJ */
+        private String callTime;
+        /** 一级业务类别（如业务报修）→ WTLX */
         private String bizCategory;
-        /** 二级业务主题（如管道故障） */
+        /** 二级业务主题（如管道故障）→ YWZT */
         private String bizTopic;
         @NotBlank
         private String issueDescription;
@@ -296,6 +303,38 @@ public final class WaterDtos {
         private Boolean accepted;
         private String message;
         private String externalOpNo;
+    }
+
+    /**
+     * 二级/热线「更新状态」回调（对齐 SynOrderState 字段名，仅 URL 换成我方）。
+     * responseID=工单编号，responseState=工单状态，responseUpdateTime=yyyyMMddHHmmss
+     */
+    @Data
+    public static class HotlineSynOrderStateRequest {
+        private String responseID;
+        private String responseState;
+        private String responseUpdateTime;
+    }
+
+    @Data
+    public static class HotlineSynOrderStateResponse {
+        /** 0 成功，非 0 失败 */
+        private String code;
+        private String msg;
+
+        public static HotlineSynOrderStateResponse ok() {
+            HotlineSynOrderStateResponse r = new HotlineSynOrderStateResponse();
+            r.setCode("0");
+            r.setMsg("成功");
+            return r;
+        }
+
+        public static HotlineSynOrderStateResponse fail(String message) {
+            HotlineSynOrderStateResponse r = new HotlineSynOrderStateResponse();
+            r.setCode("1");
+            r.setMsg(message == null || message.isBlank() ? "失败" : message);
+            return r;
+        }
     }
 
     @Data

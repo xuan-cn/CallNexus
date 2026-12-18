@@ -5,7 +5,9 @@ import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.customer.water.domain.WaterIntegrationConfig;
 import org.dromara.customer.water.domain.dto.WaterDtos;
 import org.dromara.customer.water.support.WaterDefaults;
+import org.dromara.customer.water.support.WaterUnibpmTicketMapper;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -108,7 +110,183 @@ public class WaterHttpClient {
     }
 
     public WaterDtos.TicketPushResult ticketPush(WaterIntegrationConfig config, WaterDtos.TicketPushRequest request) {
+        String path = pathOf(config, "ticketPush");
+        WaterDtos.PlatformConfig platform = platformOf(config, "ticketPush");
+        String remark = platform == null ? null : platform.getRemark();
+        if (WaterUnibpmTicketMapper.isUnibpmPath(path) || isUnibpmAdapter(remark)) {
+            return ticketPushUnibpm(config, request, path, remark);
+        }
         return post(config, "ticketPush", request, WaterDtos.TicketPushResult.class);
+    }
+
+    /**
+     * 管网二级：POST /hddev/api/unibpm/task/:code/start.json
+     * Header: Authorization Bearer + Uniwaterutoken；Body 为对方字段编码。
+     */
+    private WaterDtos.TicketPushResult ticketPushUnibpm(WaterIntegrationConfig config,
+                                                       WaterDtos.TicketPushRequest request,
+                                                       String path,
+                                                       String remark) {
+        Map<String, Object> remarkMap = parseRemarkMap(remark);
+        String processCode = WaterUnibpmTicketMapper.resolveProcessCode(path,
+            str(remarkMap.get("processCode")));
+        if (!StringUtils.hasText(processCode)) {
+            throw new ServiceException("管网二级推送未配置流程编码 processCode（平台 PIPE 的 remark 或接口 path）");
+        }
+        String creatorId = firstRemark(remarkMap, "creatorId", "creator_id", "HTUserID");
+        String creatorName = firstRemark(remarkMap, "creatorName", "creator_nm", "person");
+        if (!StringUtils.hasText(creatorId)) {
+            throw new ServiceException("管网二级推送未配置 creatorId（统一平台用户 ID，写在平台 PIPE 的 remark）");
+        }
+        if (!StringUtils.hasText(creatorName)) {
+            creatorName = "智能客服";
+        }
+        Map<String, Object> body;
+        try {
+            body = WaterUnibpmTicketMapper.toStartBody(request, creatorId, creatorName);
+        } catch (IllegalArgumentException ex) {
+            throw new ServiceException(ex.getMessage());
+        }
+        String resolvedPath = WaterUnibpmTicketMapper.applyProcessCode(path, processCode);
+        ResolvedTarget target = resolveTarget(config, "ticketPush");
+        String url = buildUrlWithPath(target, resolvedPath);
+        String token = resolveBearerToken(target);
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(Duration.ofMillis(target.timeoutMs()))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8));
+        if (hasText(token)) {
+            builder.header("Authorization", "Bearer " + token);
+            String uniHeader = firstRemark(remarkMap, "uniwaterTokenHeader", "uniwaterHeader");
+            if (!hasText(uniHeader)) {
+                uniHeader = "Uniwaterutoken";
+            }
+            builder.header(uniHeader, token);
+        }
+        String raw;
+        try {
+            raw = sendRaw(builder.build(), target.timeoutMs());
+        } catch (ServiceException ex) {
+            if (!isUnauthorized(ex) || !canRefreshPasswordLogin(target)) {
+                throw ex;
+            }
+            invalidateCachedToken(target);
+            token = resolveBearerToken(target);
+            HttpRequest.Builder retry = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofMillis(target.timeoutMs()))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8));
+            if (hasText(token)) {
+                retry.header("Authorization", "Bearer " + token);
+                retry.header("Uniwaterutoken", token);
+            }
+            raw = sendRaw(retry.build(), target.timeoutMs());
+        }
+        Object parsed = JsonUtils.parseObject(raw, Object.class);
+        WaterDtos.TicketPushResult result = new WaterDtos.TicketPushResult();
+        boolean ok = WaterUnibpmTicketMapper.looksAccepted(parsed, 200);
+        result.setAccepted(ok);
+        result.setExternalTicketNo(WaterUnibpmTicketMapper.extractExternalTicketNo(parsed, request.getTicketNo()));
+        if (parsed instanceof Map<?, ?> map && map.get("msg") != null) {
+            result.setMessage(String.valueOf(map.get("msg")));
+        } else {
+            result.setMessage(ok ? "发起流程成功" : abbreviate(raw));
+        }
+        if (!ok) {
+            throw new ServiceException("管网二级发起流程失败: " + result.getMessage());
+        }
+        return result;
+    }
+
+    private String resolveBearerToken(ResolvedTarget target) {
+        String type = target.authType() == null ? "NONE" : target.authType().trim().toUpperCase();
+        if ("BEARER".equals(type) && hasText(target.authSecret())) {
+            return target.authSecret();
+        }
+        if ("PASSWORD_LOGIN".equals(type)) {
+            if (hasText(target.authSecret())) {
+                return target.authSecret();
+            }
+            return obtainAccessToken(target);
+        }
+        if (hasText(target.authSecret())) {
+            return target.authSecret();
+        }
+        return null;
+    }
+
+    private String buildUrlWithPath(ResolvedTarget target, String path) {
+        if (path != null && (path.startsWith("http://") || path.startsWith("https://"))) {
+            return path;
+        }
+        String base = target.baseUrl() == null ? "" : target.baseUrl().replaceAll("/$", "");
+        if (!hasText(base)) {
+            throw new ServiceException("管网二级平台未配置 baseUrl");
+        }
+        String p = path == null ? "" : path.trim();
+        return base + (p.isEmpty() ? "" : (p.startsWith("/") ? p : "/" + p));
+    }
+
+    private WaterDtos.PlatformConfig platformOf(WaterIntegrationConfig config, String apiKey) {
+        WaterDtos.EndpointConfig endpoint = parseEndpoints(config.getEndpointsJson()).stream()
+            .filter(item -> apiKey.equals(item.getKey()))
+            .findFirst()
+            .orElse(null);
+        String platformCode = endpoint == null ? null : endpoint.getPlatformCode();
+        if (!hasText(platformCode)) {
+            return null;
+        }
+        return parsePlatforms(config.getPlatformsJson()).stream()
+            .filter(item -> platformCode.equals(item.getCode()))
+            .findFirst()
+            .orElse(null);
+    }
+
+    private boolean isUnibpmAdapter(String remark) {
+        Map<String, Object> map = parseRemarkMap(remark);
+        Object adapter = map.get("adapter");
+        return adapter != null && "unibpm".equalsIgnoreCase(String.valueOf(adapter).trim());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseRemarkMap(String remark) {
+        if (!hasText(remark) || !remark.trim().startsWith("{")) {
+            return Map.of();
+        }
+        try {
+            Object parsed = JsonUtils.parseObject(remark, Object.class);
+            if (parsed instanceof Map<?, ?> map) {
+                Map<String, Object> out = new java.util.LinkedHashMap<>();
+                map.forEach((k, v) -> {
+                    if (k != null) {
+                        out.put(String.valueOf(k), v);
+                    }
+                });
+                return out;
+            }
+        } catch (Exception ignored) {
+            // plain remark
+        }
+        return Map.of();
+    }
+
+    private String firstRemark(Map<String, Object> map, String... keys) {
+        if (map == null || keys == null) {
+            return "";
+        }
+        for (String key : keys) {
+            Object value = map.get(key);
+            if (value != null && StringUtils.hasText(String.valueOf(value))) {
+                return String.valueOf(value).trim();
+            }
+        }
+        return "";
+    }
+
+    private String str(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
     }
 
     public WaterDtos.TicketSecondaryOpResult ticketSecondaryOp(WaterIntegrationConfig config,

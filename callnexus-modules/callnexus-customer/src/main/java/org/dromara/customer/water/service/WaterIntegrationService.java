@@ -62,6 +62,7 @@ import java.util.regex.Pattern;
 @Slf4j
 public class WaterIntegrationService {
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter HOTLINE_TS = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
     private static final String SECRET_MASK = "********";
 
     private final WaterIntegrationConfigMapper configMapper;
@@ -559,8 +560,8 @@ public class WaterIntegrationService {
 
     private boolean autoPushConfigured(WaterIntegrationConfig config) {
         return config != null && "REAL".equalsIgnoreCase(config.getMode())
-            && StringUtils.hasText(config.getBaseUrl()) && !config.getBaseUrl().contains("example.com")
-            && httpClient.endpointEnabled(config, "ticketPush");
+            && httpClient.endpointEnabled(config, "ticketPush")
+            && httpClient.isRemoteReady(config, "ticketPush");
     }
 
     static void fillPushDepartment(WaterDtos.TicketPushRequest request, Ticket ticket, TicketMapper.DispatchDepartment routing) {
@@ -613,15 +614,85 @@ public class WaterIntegrationService {
         if (!StringUtils.hasText(request.getBizTopic()) && StringUtils.hasText(ticket.getBizTopic())) {
             request.setBizTopic(ticket.getBizTopic());
         }
+        if (!StringUtils.hasText(request.getDistrict()) && StringUtils.hasText(ticket.getDistrict())) {
+            // 对方 QY=EventAreaTxt：保留工单片区，推送时再映射为东区/西区/多巴等下拉值
+            request.setDistrict(ticket.getDistrict().trim());
+        }
+        if (!StringUtils.hasText(request.getCallSource()) && StringUtils.hasText(ticket.getCallSource())) {
+            request.setCallSource(ticket.getCallSource());
+        }
+        if (!StringUtils.hasText(request.getCallSourceLabel()) && StringUtils.hasText(ticket.getCallSource())) {
+            request.setCallSourceLabel(callSourceLabel(ticket.getCallSource()));
+        }
         if (!StringUtils.hasText(request.getIssueDescription()) && StringUtils.hasText(ticket.getCallReason())) {
             request.setIssueDescription(ticket.getCallReason());
         }
         if (!StringUtils.hasText(request.getUrgency()) && StringUtils.hasText(ticket.getUrgencyName())) {
             request.setUrgency(ticket.getUrgencyName());
         }
+        if (!StringUtils.hasText(request.getCallTime()) && ticket.getCreateTime() != null) {
+            request.setCallTime(LocalDateTime.ofInstant(ticket.getCreateTime().toInstant(),
+                ZoneId.systemDefault()).format(TS));
+        }
+        enrichPushFromForm(request, ticket);
         if (!StringUtils.hasText(request.getRecordingUrl())) {
             request.setRecordingUrl(resolveRecordingUrl(ticket.getSourceCallId()));
         }
+    }
+
+    /** 从表单补区域/联系人/地址；区域(EventAreaTxt→QY)优先补全 */
+    private void enrichPushFromForm(WaterDtos.TicketPushRequest request, Ticket ticket) {
+        if (ticket == null || ticket.getId() == null) {
+            return;
+        }
+        try {
+            List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT form_data FROM cc_form_submission
+                WHERE tenant_id = ? AND business_type = 'TICKET' AND business_id = ? AND deleted = 0
+                ORDER BY create_time DESC LIMIT 1
+                """, ticket.getTenantId(), ticket.getId());
+            if (rows.isEmpty() || rows.get(0).get("form_data") == null) {
+                return;
+            }
+            Object parsed = JsonUtils.parseObject(String.valueOf(rows.get(0).get("form_data")), Object.class);
+            if (!(parsed instanceof Map<?, ?> form)) {
+                return;
+            }
+            // 区域最关键：EventAreaTxt / QY / district
+            if (!StringUtils.hasText(request.getDistrict())) {
+                Object district = firstForm(form, "EventAreaTxt", "eventAreaTxt", "QY", "district", "region", "area");
+                if (district != null) {
+                    request.setDistrict(String.valueOf(district).trim());
+                }
+            }
+            if (!StringUtils.hasText(request.getContactName())) {
+                Object name = firstForm(form, "CustomerName", "customerName", "contactName", "LXR", "callerName");
+                if (name != null) {
+                    request.setContactName(String.valueOf(name).trim());
+                }
+            }
+            if (!StringUtils.hasText(request.getAddress())) {
+                Object addr = firstForm(form, "CustomerAddress", "customerAddress", "address", "contactAddress", "DZ", "waterAddress");
+                if (addr != null) {
+                    request.setAddress(String.valueOf(addr).trim());
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("推送补全表单字段失败 ticketId={}: {}", ticket.getId(), ex.getMessage());
+        }
+    }
+
+    private static Object firstForm(Map<?, ?> form, String... keys) {
+        if (form == null || keys == null) {
+            return null;
+        }
+        for (String key : keys) {
+            Object value = form.get(key);
+            if (value != null && StringUtils.hasText(String.valueOf(value))) {
+                return value;
+            }
+        }
+        return null;
     }
 
     private String resolveRecordingUrl(String businessCallId) {
@@ -704,6 +775,71 @@ public class WaterIntegrationService {
         });
     }
 
+    /**
+     * 热线 SynOrderState 兼容入口：字段不变，仅 URL 为我方回调地址。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public WaterDtos.DispatchStatusView applyHotlineSynOrderState(String tenantId,
+                                                                  String callbackSecret,
+                                                                  WaterDtos.HotlineSynOrderStateRequest body) {
+        if (body == null || !StringUtils.hasText(body.getResponseID())) {
+            throw new ServiceException("缺少 responseID（工单编号）");
+        }
+        if (!StringUtils.hasText(body.getResponseState())) {
+            throw new ServiceException("缺少 responseState（工单状态）");
+        }
+        if (!StringUtils.hasText(tenantId)) {
+            throw new ServiceException("缺少租户 tenantId");
+        }
+        return TenantHelper.dynamic(tenantId, () -> {
+            WaterIntegrationConfig config = requireConfig();
+            ensureEnabled(config, "ticketCallback");
+            String expected = config.getCallbackSecret();
+            if (StringUtils.hasText(expected) && !Objects.equals(expected, callbackSecret)) {
+                throw new ServiceException("回调验签失败");
+            }
+            return persistDispatchFromRemote(mapHotlineSynOrderState(body), true);
+        });
+    }
+
+    /** 热线 SynOrderState 字段 → 内部派单状态视图 */
+    private WaterDtos.DispatchStatusView mapHotlineSynOrderState(WaterDtos.HotlineSynOrderStateRequest body) {
+        WaterDtos.DispatchStatusView payload = new WaterDtos.DispatchStatusView();
+        String id = body.getResponseID().trim();
+        Ticket byTicketNo = findTicketByNo(id);
+        if (byTicketNo != null) {
+            payload.setTicketNo(byTicketNo.getTicketNo());
+            if (StringUtils.hasText(byTicketNo.getExternalTicketNo())) {
+                payload.setExternalTicketNo(byTicketNo.getExternalTicketNo());
+            }
+        } else {
+            WaterTicketDispatch byExternal = findDispatch(null, id);
+            if (byExternal != null) {
+                payload.setTicketNo(byExternal.getTicketNo());
+                payload.setExternalTicketNo(byExternal.getExternalTicketNo());
+            } else {
+                payload.setTicketNo(id);
+                payload.setExternalTicketNo(id);
+            }
+        }
+        payload.setStatus(body.getResponseState().trim());
+        payload.setUpdatedAt(normalizeHotlineUpdateTime(body.getResponseUpdateTime()));
+        return payload;
+    }
+
+    /** yyyyMMddHHmmss → yyyy-MM-dd HH:mm:ss；已是标准格式则原样 */
+    private static String normalizeHotlineUpdateTime(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return LocalDateTime.now().format(TS);
+        }
+        String text = raw.trim();
+        if (text.length() == 14 && text.chars().allMatch(Character::isDigit)) {
+            return text.substring(0, 4) + "-" + text.substring(4, 6) + "-" + text.substring(6, 8)
+                + " " + text.substring(8, 10) + ":" + text.substring(10, 12) + ":" + text.substring(12, 14);
+        }
+        return text;
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public WaterDtos.DispatchStatusView mockAdvance(String ticketNo) {
         WaterIntegrationConfig config = requireConfig();
@@ -759,11 +895,13 @@ public class WaterIntegrationService {
                     req.setCallerNumber(param(params, "callerNumber", "13909710001"));
                     req.setAccountNo(param(params, "accountNo", "0101028831"));
                     req.setAddress(param(params, "address", "城东区五四大街12号"));
-                    req.setContactName(param(params, "contactName", ""));
+                    req.setContactName(param(params, "contactName", "张三"));
+                    req.setDistrict(param(params, "district", "城东区"));
+                    req.setCallSource(param(params, "callSource", "USER"));
                     req.setBizCategory(param(params, "bizCategory", "业务报修"));
                     req.setBizTopic(param(params, "bizTopic", "管道故障"));
                     req.setIssueDescription(param(params, "issueDescription", "配置页连通性试推送"));
-                    req.setUrgency(param(params, "urgency", "普通"));
+                    req.setUrgency(param(params, "urgency", "一般"));
                     req.setSuggestedDeptCode(param(params, "suggestedDeptCode", "D220"));
                     req.setSuggestedDeptName(param(params, "suggestedDeptName", "管网管理部"));
                     req.setRecordingUrl(blankToNull(param(params, "recordingUrl", "")));
@@ -793,16 +931,16 @@ public class WaterIntegrationService {
                     yield pushSecondaryOp(req);
                 }
                 case "ticketCallback" -> {
-                    WaterDtos.DispatchStatusView cb = new WaterDtos.DispatchStatusView();
-                    cb.setTicketNo(param(params, "ticketNo", "DEMO0001"));
-                    cb.setExternalTicketNo(param(params, "externalTicketNo", "W2-DEMO0001"));
-                    cb.setStatus(param(params, "status", "已签收"));
-                    cb.setSignDept(param(params, "signDept", "管网管理部"));
-                    cb.setSignPerson(param(params, "signPerson", "试调员"));
-                    cb.setSignTime(param(params, "signTime", LocalDateTime.now().format(TS)));
-                    cb.setHandleResult(blankToNull(param(params, "handleResult", "")));
-                    cb.setAttachments(blankToNull(param(params, "attachments", "")));
-                    yield persistDispatchFromRemote(cb, true);
+                    WaterDtos.HotlineSynOrderStateRequest body = new WaterDtos.HotlineSynOrderStateRequest();
+                    body.setResponseID(param(params, "responseID", param(params, "ticketNo", "DEMO0001")));
+                    body.setResponseState(param(params, "responseState", param(params, "status", "已签收")));
+                    String updateTime = param(params, "responseUpdateTime", "");
+                    if (!StringUtils.hasText(updateTime)) {
+                        updateTime = LocalDateTime.now().format(HOTLINE_TS);
+                    }
+                    body.setResponseUpdateTime(updateTime);
+                    ensureEnabled(config, "ticketCallback");
+                    yield persistDispatchFromRemote(mapHotlineSynOrderState(body), true);
                 }
                 default -> throw new ServiceException("未知接口: " + apiKey);
             };
@@ -1411,11 +1549,24 @@ public class WaterIntegrationService {
             WaterDtos.EndpointConfig base = defaults.getOrDefault(item.getKey(), item);
             WaterDtos.EndpointConfig merged = new WaterDtos.EndpointConfig();
             merged.setKey(item.getKey());
-            merged.setName(StringUtils.hasText(item.getName()) ? item.getName() : base.getName());
             merged.setEnabled(item.getEnabled() == null || item.getEnabled());
-            merged.setPath(StringUtils.hasText(item.getPath()) ? item.getPath() : base.getPath());
-            merged.setDirection(StringUtils.hasText(item.getDirection()) ? item.getDirection() : base.getDirection());
-            merged.setPlatformCode(StringUtils.hasText(item.getPlatformCode()) ? item.getPlatformCode().trim() : null);
+            // 回调 / 管网发起流程：以平台默认为准，避免旧配置仍停留在占位 path
+            if ("ticketCallback".equals(item.getKey()) || "ticketPush".equals(item.getKey())) {
+                merged.setName(StringUtils.hasText(base.getName()) ? base.getName() : item.getName());
+                merged.setPath(StringUtils.hasText(base.getPath()) ? base.getPath() : item.getPath());
+                merged.setDirection(StringUtils.hasText(base.getDirection()) ? base.getDirection() : item.getDirection());
+                if ("ticketPush".equals(item.getKey()) && StringUtils.hasText(base.getPlatformCode())
+                    && !StringUtils.hasText(item.getPlatformCode())) {
+                    merged.setPlatformCode(base.getPlatformCode());
+                } else {
+                    merged.setPlatformCode(StringUtils.hasText(item.getPlatformCode()) ? item.getPlatformCode().trim() : null);
+                }
+            } else {
+                merged.setName(StringUtils.hasText(item.getName()) ? item.getName() : base.getName());
+                merged.setPath(StringUtils.hasText(item.getPath()) ? item.getPath() : base.getPath());
+                merged.setDirection(StringUtils.hasText(item.getDirection()) ? item.getDirection() : base.getDirection());
+                merged.setPlatformCode(StringUtils.hasText(item.getPlatformCode()) ? item.getPlatformCode().trim() : null);
+            }
             defaults.put(item.getKey(), merged);
         }
         return List.copyOf(defaults.values());
