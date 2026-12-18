@@ -285,10 +285,6 @@ public class WaterHttpClient {
         return "";
     }
 
-    private String str(Object value) {
-        return value == null ? "" : String.valueOf(value).trim();
-    }
-
     public WaterDtos.TicketSecondaryOpResult ticketSecondaryOp(WaterIntegrationConfig config,
                                                                String apiKey,
                                                                WaterDtos.TicketSecondaryOpRequest request) {
