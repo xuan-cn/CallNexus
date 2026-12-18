@@ -276,6 +276,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     @Override
     public TicketResponse get(Long id) {
         Ticket ticket = requireReadableTicket(id);
+        ticket = healPipeNetworkAsSecondary(ticket);
         assertInternalTicketVisible(ticket);
         // 已上报但尚未分流的历史单：进详情时按策略补一次（与二级回写触发一致）
         ticket = catchUpInternalVisitPolicy(ticket);
@@ -296,6 +297,39 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         applyBusinessLabels(response, loadBusinessOptions(List.of(id)).getOrDefault(id, List.of()));
         applyFieldMapping(response, ticket.getTemplateId());
         return response;
+    }
+
+    /**
+     * 管网管理部只走二级推送：若误标为内部或残留签收节点，纠正为 SECONDARY。
+     */
+    private Ticket healPipeNetworkAsSecondary(Ticket ticket) {
+        if (ticket == null || !TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            return ticket;
+        }
+        boolean wrongPath = TicketHandlePaths.isInternal(ticket.getHandlePath());
+        boolean leftoverNode = StringUtils.hasText(ticket.getCurrentNodeName())
+            || StringUtils.hasText(ticket.getCurrentNodeCode())
+            || ticket.getSignTime() != null
+            || ticket.getInternalHandlerId() != null;
+        if (!wrongPath && !leftoverNode) {
+            return ticket;
+        }
+        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getHandlePath, TicketHandlePaths.SECONDARY)
+            .set(Ticket::getCurrentNodeCode, null)
+            .set(Ticket::getCurrentNodeName, null)
+            .set(Ticket::getSignPerson, null)
+            .set(Ticket::getSignTime, null)
+            .set(Ticket::getAssignTime, null)
+            .set(Ticket::getInternalHandlerId, null)
+            .set(Ticket::getInternalHandlerName, null)
+            .set(Ticket::getResponsiblePhone, null)
+            .set(Ticket::getClaimUserId, null)
+            .set(Ticket::getClaimUserName, null)
+            .set(Ticket::getClaimAt, null));
+        Ticket fixed = ticketMapper.selectById(ticket.getId());
+        return fixed != null ? fixed : ticket;
     }
 
     /** 内部正式单到达触发节点后，按业务配置自动分流人工/智能体回访 */

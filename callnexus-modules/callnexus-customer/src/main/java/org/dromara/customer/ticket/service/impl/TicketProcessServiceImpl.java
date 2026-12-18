@@ -564,8 +564,9 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private void assertInternalTicketOperable(Ticket ticket) {
-        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())) {
-            throw new ServiceException("仅内部工单支持节点推进");
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("仅内部工单支持节点推进；管网管理部请走二级推送");
         }
         if (ticket.getTicketStatus() == TicketStatus.CLOSED) {
             throw new ServiceException("工单已关闭");

@@ -369,11 +369,20 @@ public class TicketRoutingService {
                 ));
             }
         } else {
+            // 管网/二级：只走二级推送，清空内部签收·派工·进场等节点
             jdbc.update("""
                 UPDATE cc_ticket SET
                   assign_dept_code = ?, assign_dept_name = ?, handle_path = ?,
                   current_node_code = NULL, current_node_name = NULL,
-                  claim_user_id = NULL, claim_user_name = NULL, claim_at = NULL
+                  claim_user_id = NULL, claim_user_name = NULL, claim_at = NULL,
+                  sign_person = NULL, sign_time = NULL,
+                  assign_time = NULL, internal_handler_id = NULL, internal_handler_name = NULL,
+                  responsible_phone = NULL,
+                  expected_arrival_at = NULL, expected_arrival_system_at = NULL,
+                  arrival_at = NULL, actual_arrival_system_at = NULL,
+                  arrival_note = NULL, arrival_attachments = NULL, skip_arrival = 0,
+                  event_cause = NULL, handle_measure = NULL, handle_result = NULL,
+                  handle_attachments = NULL, report_time = NULL, reporter_name = NULL
                 WHERE tenant_id = ? AND id = ? AND deleted = 0
                 """, systemDeptId, deptName, handlePath, tenant, ticketId);
         }
