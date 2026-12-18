@@ -11,7 +11,9 @@ import org.dromara.customer.form.mapper.FormTemplateMapper;
 import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
+import org.dromara.customer.ticket.event.TicketInternalNoticeEvent;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.service.WaterDistrictCatalog;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.beans.factory.annotation.Value;
@@ -310,12 +312,18 @@ public class TicketRoutingService {
         if (ticket == null || !tenant.equals(ticket.getTenantId()) || ticket.getTicketStatus() != TicketStatus.OPEN
             || !configured(tenant, ticketId)) throw new ServiceException("当前工单不可确认转派部门");
         String code = identifier(rawCode, "部门编码");
-        List<String> names = jdbc.queryForList("""
-            SELECT d.dept_name FROM cc_ticket_routing_department r
+        List<Map<String, Object>> deptRows = jdbc.queryForList("""
+            SELECT CAST(r.system_dept_id AS CHAR) AS system_dept_id, d.dept_name AS dept_name
+            FROM cc_ticket_routing_department r
             JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = r.system_dept_id
             WHERE r.tenant_id = ? AND r.department_code = ? AND r.enabled = 1 AND d.status = '0' AND d.del_flag = '0' FOR UPDATE
-            """, String.class, tenant, code);
-        if (names.isEmpty()) throw new ServiceException("转派部门不存在或已停用");
+            """, tenant, code);
+        if (deptRows.isEmpty()) throw new ServiceException("转派部门不存在或已停用");
+        String systemDeptId = String.valueOf(deptRows.get(0).get("system_dept_id")).trim();
+        String deptName = String.valueOf(deptRows.get(0).get("dept_name")).trim();
+        if (systemDeptId.isEmpty() || "null".equalsIgnoreCase(systemDeptId) || deptName.isEmpty()) {
+            throw new ServiceException("转派部门未关联有效系统部门");
+        }
         // Serialize with workflow submission or closing, then recheck the ticket status before writing.
         List<String> statuses = jdbc.queryForList("""
             SELECT ticket_status FROM cc_ticket WHERE tenant_id = ? AND id = ? AND deleted = 0 FOR UPDATE
@@ -331,7 +339,53 @@ public class TicketRoutingService {
             VALUES (?, ?, JSON_ARRAY(), '人工确认', ?, ?, ?, CURRENT_TIMESTAMP(3))
             ON DUPLICATE KEY UPDATE confirmed_code = VALUES(confirmed_code), confirmed_name = VALUES(confirmed_name),
                 confirmed_by = VALUES(confirmed_by), confirmed_at = VALUES(confirmed_at)
-            """, tenant, ticketId, code, names.get(0), LoginHelper.getUserId());
+            """, tenant, ticketId, code, deptName, LoginHelper.getUserId());
+
+        // Sync ticket assign fields used by internal SIGN/claim (routing_result alone is not enough)
+        String handlePath = TicketHandlePaths.resolveHandlePath(deptName);
+        String oldAssignCode = ticket.getAssignDeptCode() == null ? "" : ticket.getAssignDeptCode().trim();
+        boolean deptChanged = !systemDeptId.equals(oldAssignCode);
+        if (TicketHandlePaths.isInternal(handlePath)) {
+            jdbc.update("""
+                UPDATE cc_ticket SET
+                  assign_dept_code = ?, assign_dept_name = ?, handle_path = ?,
+                  current_node_code = 'PENDING_SIGN', current_node_name = ?,
+                  claim_user_id = NULL, claim_user_name = NULL, claim_at = NULL,
+                  sign_person = NULL, sign_time = NULL,
+                  assign_time = NULL, internal_handler_id = NULL, internal_handler_name = NULL,
+                  responsible_phone = NULL
+                WHERE tenant_id = ? AND id = ? AND deleted = 0
+                """, systemDeptId, deptName, handlePath, TicketHandlePaths.NODE_PENDING_SIGN, tenant, ticketId);
+            if (deptChanged || oldAssignCode.isEmpty()) {
+                events.publishEvent(new TicketInternalNoticeEvent(
+                    TicketInternalNoticeEvent.ASSIGN_DEPT,
+                    ticketId,
+                    ticket.getTicketNo(),
+                    systemDeptId,
+                    deptName,
+                    null,
+                    null,
+                    LoginHelper.getUserId()
+                ));
+            }
+        } else {
+            // 管网/二级：只走二级推送，清空内部签收·派工·进场等节点
+            jdbc.update("""
+                UPDATE cc_ticket SET
+                  assign_dept_code = ?, assign_dept_name = ?, handle_path = ?,
+                  current_node_code = NULL, current_node_name = NULL,
+                  claim_user_id = NULL, claim_user_name = NULL, claim_at = NULL,
+                  sign_person = NULL, sign_time = NULL,
+                  assign_time = NULL, internal_handler_id = NULL, internal_handler_name = NULL,
+                  responsible_phone = NULL,
+                  expected_arrival_at = NULL, expected_arrival_system_at = NULL,
+                  arrival_at = NULL, actual_arrival_system_at = NULL,
+                  arrival_note = NULL, arrival_attachments = NULL, skip_arrival = 0,
+                  event_cause = NULL, handle_measure = NULL, handle_result = NULL,
+                  handle_attachments = NULL, report_time = NULL, reporter_name = NULL
+                WHERE tenant_id = ? AND id = ? AND deleted = 0
+                """, systemDeptId, deptName, handlePath, tenant, ticketId);
+        }
     }
 
     private boolean configured(String tenant, Long ticketId) {
