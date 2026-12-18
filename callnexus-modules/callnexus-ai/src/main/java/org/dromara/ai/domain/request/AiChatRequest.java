@@ -7,5 +7,7 @@ import lombok.Data;
 @Data
 public class AiChatRequest {
     private Long conversationId;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private boolean internalPrompt;
     @NotBlank @Size(max = 8000) private String message;
 }

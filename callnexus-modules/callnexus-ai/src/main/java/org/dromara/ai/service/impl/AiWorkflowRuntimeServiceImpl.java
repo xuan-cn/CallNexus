@@ -1277,6 +1277,8 @@ public class AiWorkflowRuntimeServiceImpl implements AiWorkflowRuntimeService, o
         }
         result.setText(context.pendingActionText);
         result.setTarget(context.pendingActionTarget);
+        result.setCustomerQuestion("KNOWLEDGE_QUERY".equals(context.pendingActionTarget)
+            && context.pendingActionText != null && context.pendingActionText.equals(context.lastInput));
         result.setFailureMessage(execution.getFailureMessage());
         AiWorkflowWait wait = activeWait(execution.getExecutionId());
         if (wait != null) result.setWaitingToken(wait.getWaitToken());

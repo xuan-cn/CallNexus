@@ -51,7 +51,9 @@ public class AiReplyNodeHandler implements AiWorkflowNodeHandler {
             ? agentService.chatOnceModel(context.aiAgentId(), conversationId, prompt)
             : context.node().path("config").path("knowledgeOnly").asBoolean(false)
                 ? agentService.chatOnceKnowledgeOnly(context.aiAgentId(), conversationId, prompt)
-                : agentService.chatOnce(context.aiAgentId(), conversationId, prompt);
+                : prompt.equals(currentInput.trim())
+                    ? agentService.chatOnce(context.aiAgentId(), conversationId, prompt)
+                    : agentService.chatOnceInternal(context.aiAgentId(), conversationId, prompt);
         Map<String, Object> updates = new LinkedHashMap<>();
         if (turn.conversationId() != null) {
             updates.put("ai.conversationId", turn.conversationId());

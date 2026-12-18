@@ -27,16 +27,20 @@ public interface AiAgentApplicationService {
     void streamChatModel(Long agentId, Long userId, AiChatRequest request, BiConsumer<String, Object> eventConsumer);
     AiConversationStartResponse startRealtimeConversation(Long agentId);
     AiChatTurnResult chatOnce(Long agentId, Long conversationId, String message);
+    AiChatTurnResult chatOnceInternal(Long agentId, Long conversationId, String prompt);
     AiChatTurnResult chatOnceKnowledgeOnly(Long agentId, Long conversationId, String message);
     AiChatTurnResult chatOnceModel(Long agentId, Long conversationId, String message);
     AiChatTurnResult previewMainDialogue(Long agentId, String message, List<HistoryTurn> history, PreviewMode mode);
     default GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                                 boolean allowSemanticConfirmation) {
-        return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation, List.of(), null, null);
+        return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation, List.of(), null, null).decision();
     }
-    GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
+    record GuidedTurn(GuidedTurnDecision decision, org.dromara.ai.domain.AiMessage faqQuestion,
+                      Double faqScore, Double documentScore) {}
+    GuidedTurn decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                        boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
                                        HistoryTurn previousTurn, String pendingCapabilityId);
     void recordGuidedReply(Long agentId, Long conversationId, String reply);
+    void recordGuidedReply(Long agentId, Long conversationId, String reply, GuidedTurn turn);
     void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply);
 }

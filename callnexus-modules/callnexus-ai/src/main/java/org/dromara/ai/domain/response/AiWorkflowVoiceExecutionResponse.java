@@ -11,6 +11,8 @@ public class AiWorkflowVoiceExecutionResponse {
     private String actionType;
     private String text;
     private String target;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private boolean customerQuestion;
     private String waitingToken;
     private String failureMessage;
     private String playbackNodeId;

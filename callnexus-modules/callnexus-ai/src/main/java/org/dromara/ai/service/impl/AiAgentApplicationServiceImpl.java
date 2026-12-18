@@ -302,9 +302,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             persistUsage(conversation.getId(), assistantMessage.getId(), provider, chatModel, result,
                 System.currentTimeMillis() - started, "SUCCESS", null);
             emitCitations(eventConsumer, retrieval.hits());
-            if ("MODEL".equals(retrieval.sourceType())) {
-                faqLearningService.captureFallbackAsync(TenantHelper.getTenantId(), agent, userMessage, assistantMessage,
-                    retrieval.bestFaqScore(), retrieval.bestDocumentScore(), userId != null && userId == 0L ? "VOICE" : "ONLINE_CHAT");
+            if (!request.isInternalPrompt() && knowledgeEnabled && retrieval.learningMiss()) {
+                captureFaq(agent, userMessage, assistantMessage, retrieval.bestFaqScore(), retrieval.bestDocumentScore(),
+                    userId != null && userId == 0L ? "VOICE" : "ONLINE_CHAT");
             }
             eventConsumer.accept("completed", Map.of("messageId", assistantMessage.getId(), "sourceType", retrieval.sourceType()));
             long completedAt = System.currentTimeMillis();
@@ -326,7 +326,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     }
 
     @Override
-    public GuidedTurnDecision decideGuidedTurn(Long agentId, Long conversationId, String text,
+    public GuidedTurn decideGuidedTurn(Long agentId, Long conversationId, String text,
                                                 GuidedIntake intake, String handoffGuidance, boolean allowSemanticConfirmation,
                                                 List<GuidedTurnDecision.Capability> capabilities, HistoryTurn previousTurn,
                                                 String pendingCapabilityId) {
@@ -353,8 +353,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，path=FAQ_DIRECT，retrievalMs={}，decisionTotalMs={}",
                 agentId, conversation.getId(), (retrievalFinished - retrievalStarted) / 1_000_000L,
                 (retrievalFinished - started) / 1_000_000L);
-            return new GuidedTurnDecision(GuidedCallPolicy.read(agent.getGuidedCallPolicyJson()).autoEnd()
+            var direct = new GuidedTurnDecision(GuidedCallPolicy.read(agent.getGuidedCallPolicyJson()).autoEnd()
                 ? GuidedTurnDecision.Action.CHECK_MORE : GuidedTurnDecision.Action.CHAT, retrieval.directAnswer(), Map.of(), null, null, null, null);
+            return new GuidedTurn(direct, null, null, null);
         }
         List<ChatMessage> messages = buildPrompt(agent, conversation.getId(), user, retrieval);
         String context = intake == null ? "本次不提供工单登记能力" : JsonUtils.toJsonString(Map.of(
@@ -435,7 +436,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
             (modelFinished - started) / 1_000_000L);
         try {
-            return JsonUtils.getObjectMapper().readValue(result.content(), GuidedTurnDecision.class);
+            var decision = JsonUtils.getObjectMapper().readValue(result.content(), GuidedTurnDecision.class);
+            boolean learn = retrieval.learningMiss() && !collecting && GuidedTurnRouting.isFaqAnswer(text, decision);
+            return new GuidedTurn(decision, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore());
         } catch (Exception exception) {
             throw new ServiceException("未取得有效的对话办事结果");
         }
@@ -471,19 +474,51 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     }
 
     @Override
+    public void recordGuidedReply(Long agentId, Long conversationId, String reply, GuidedTurn turn) {
+        recordGuidedExchange(agentId, conversationId, null, reply, turn);
+    }
+
+    @Override
     public void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply) {
+        recordGuidedExchange(agentId, conversationId, userText, reply, null);
+    }
+
+    private void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply, GuidedTurn turn) {
         AiAgent agent = requireEnabledAgent(agentId);
         AiConversation conversation = conversationMapper.selectById(conversationId);
         if (conversation == null || !Objects.equals(conversation.getAgentId(), agentId) || !Objects.equals(conversation.getUserId(), 0L)) {
             throw new ServiceException("对话办事会话与当前助手不匹配");
         }
         if (StringUtils.isNotBlank(userText)) saveMessage(conversation, agent, "USER", userText, "USER", "COMPLETED", null);
-        saveMessage(conversation, agent, "ASSISTANT", reply, "GUIDED", "COMPLETED", null);
+        AiMessage saved = saveMessage(conversation, agent, "ASSISTANT", reply, "GUIDED", "COMPLETED", null);
+        if (turn == null || turn.faqQuestion() == null || !Objects.equals(conversationId, turn.faqQuestion().getConversationId())
+            || !Objects.equals(agentId, turn.faqQuestion().getAgentId())) return;
+        // 只学习实际采用的答复，不带系统追加的结束询问，也不保存原始决策 JSON。
+        String answer = turn.decision().reply().strip();
+        if (!reply.strip().startsWith(answer)) return;
+        AiMessage candidate = new AiMessage();
+        candidate.setId(saved.getId());
+        candidate.setContent(answer);
+        captureFaq(agent, turn.faqQuestion(), candidate, turn.faqScore(), turn.documentScore(), "VOICE");
+    }
+
+    private void captureFaq(AiAgent agent, AiMessage question, AiMessage answer, Double faqScore, Double documentScore, String channel) {
+        if (!Boolean.TRUE.equals(agent.getFaqLearningEnabled()) || agent.getFaqLearningKnowledgeBaseId() == null) return;
+        try {
+            faqLearningService.captureFallbackAsync(TenantHelper.getTenantId(), agent, question, answer, faqScore, documentScore, channel);
+        } catch (RuntimeException e) {
+            log.warn("FAQ 学习任务提交失败，agentId={}，messageId={}", agent.getId(), question.getId(), e);
+        }
     }
 
     @Override
     public AiChatTurnResult chatOnce(Long agentId, Long conversationId, String message) {
         return chatOnce(agentId, conversationId, message, true);
+    }
+
+    @Override
+    public AiChatTurnResult chatOnceInternal(Long agentId, Long conversationId, String prompt) {
+        return chatOnce(agentId, conversationId, prompt, true, false, true);
     }
 
     @Override
@@ -501,7 +536,13 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     }
 
     private AiChatTurnResult chatOnce(Long agentId, Long conversationId, String message, boolean knowledgeEnabled, boolean knowledgeOnly) {
+        return chatOnce(agentId, conversationId, message, knowledgeEnabled, knowledgeOnly, false);
+    }
+
+    private AiChatTurnResult chatOnce(Long agentId, Long conversationId, String message, boolean knowledgeEnabled,
+                                      boolean knowledgeOnly, boolean internalPrompt) {
         AiChatRequest request = new AiChatRequest();
+        request.setInternalPrompt(internalPrompt);
         request.setConversationId(conversationId);
         request.setMessage(message);
         StringBuilder answer = new StringBuilder();
@@ -1183,6 +1224,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     private record Retrieval(String sourceType, String directAnswer, List<Hit> hits, boolean fallback,
                              Double bestFaqScore, Double bestDocumentScore, Double faqThreshold,
                              Double documentThreshold, String reason) {
+        boolean learningMiss() {
+            return "MODEL".equals(sourceType) && fallback && hits.isEmpty() && "BELOW_THRESHOLD".equals(reason);
+        }
 
         Map<String, Object> summary() {
             Map<String, Object> value = new LinkedHashMap<>();

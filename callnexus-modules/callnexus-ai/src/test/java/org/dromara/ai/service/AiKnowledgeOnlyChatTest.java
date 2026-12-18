@@ -27,9 +27,10 @@ class AiKnowledgeOnlyChatTest {
     private final AiModelMapper models = mock(AiModelMapper.class);
     private final AiModelProviderMapper providers = mock(AiModelProviderMapper.class);
     private final AiFaqLearningApplicationService learning = mock(AiFaqLearningApplicationService.class);
+    private final EmbeddingProviderRegistry embeddings = mock(EmbeddingProviderRegistry.class);
     private final AiAgentApplicationServiceImpl service = new AiAgentApplicationServiceImpl(agents, bindings, bases, faqs, versions,
         mock(AiKnowledgeFaqAliasMapper.class), models, providers, conversations, messages,
-        mock(AiMessageCitationMapper.class), mock(AiModelUsageMapper.class), mock(EmbeddingProviderRegistry.class), chat,
+        mock(AiMessageCitationMapper.class), mock(AiModelUsageMapper.class), embeddings, chat,
         mock(VectorStore.class), learning, mock(org.springframework.jdbc.core.JdbcTemplate.class), mock(AiAgentBusinessCapabilityMapper.class));
     private AiAgent setup(String policy) {
         var agent = new AiAgent(); agent.setId(8L); agent.setEnabled(true); agent.setRetrievalFailurePolicy(policy);
@@ -39,6 +40,73 @@ class AiKnowledgeOnlyChatTest {
         when(messages.insert(any(AiMessage.class))).thenAnswer(call -> { ((AiMessage) call.getArgument(0)).setId(100L); return 1; });
         return agent;
     }
+    private ChatProvider setupLearning() {
+        var agent = setup("FALLBACK_MODEL");
+        agent.setFaqLearningEnabled(true);
+        agent.setFaqLearningKnowledgeBaseId(1L);
+        agent.setHistoryMessageLimit(0);
+        agent.setTopK(3);
+        agent.setChatModelId(9L);
+        var binding = new AiAgentKnowledgeBase(); binding.setKnowledgeBaseId(1L);
+        binding.setPriority(1);
+        var base = new AiKnowledgeBase(); base.setId(1L); base.setEnabled(true);
+        base.setCollectionName("test"); base.setStatus("READY"); base.setEmbeddingModelId(7L);
+        when(bindings.selectList(any())).thenReturn(List.of(binding));
+        when(bases.selectById(1L)).thenReturn(base);
+        var provider = new AiModelProvider(); provider.setEnabled(true); provider.setProviderType("TEST");
+        when(providers.selectById(10L)).thenReturn(provider);
+        for (long id : List.of(7L, 9L)) {
+            var model = new AiModel(); model.setEnabled(true); model.setProviderId(10L);
+            model.setCapability(id == 7 ? "EMBEDDING" : "CHAT");
+            when(models.selectById(id)).thenReturn(model);
+        }
+        var embedding = mock(EmbeddingProvider.class);
+        when(embeddings.get("TEST")).thenReturn(embedding);
+        when(embedding.embed(any())).thenReturn(new EmbeddingResult(List.of(List.of(0.5)), 1));
+        var client = mock(ChatProvider.class);
+        when(chat.get("TEST")).thenReturn(client);
+        return client;
+    }
+
+    @Test void guidedMissLearnsOnlyTheFinalAnswerWithoutClosingPrompt() {
+        var client = setupLearning();
+        var conversation = new AiConversation();
+        conversation.setAgentId(8L); conversation.setUserId(0L); conversation.setId(99L);
+        when(conversations.selectById(99L)).thenReturn(conversation);
+        when(client.chat(any())).thenReturn(new ChatResult("""
+            {"action":"CHAT","reply":"请携带申请表。"}
+            """, null, null));
+        try (var tenant = mockStatic(org.dromara.common.tenant.helper.TenantHelper.class);
+             var spring = mockStatic(cn.hutool.extra.spring.SpringUtil.class)) {
+            tenant.when(org.dromara.common.tenant.helper.TenantHelper::getTenantId).thenReturn("test");
+            spring.when(() -> cn.hutool.extra.spring.SpringUtil.getBean(com.fasterxml.jackson.databind.ObjectMapper.class))
+                .thenReturn(new com.fasterxml.jackson.databind.ObjectMapper());
+            var turn = service.decideGuidedTurn(8L, null, "办理需要什么材料？", null, null, false, List.of(), null, null);
+            verifyNoInteractions(learning);
+            service.recordGuidedReply(8L, 99L, "请稍后再试。", turn);
+            verifyNoInteractions(learning);
+            service.recordGuidedReply(8L, 99L, "请携带申请表。还需要帮助吗？", turn);
+            verify(learning).captureFallbackAsync(eq("test"), any(), argThat(q -> "办理需要什么材料？".equals(q.getContent())),
+                argThat(a -> "请携带申请表。".equals(a.getContent()) && a.getId() != null), isNull(), isNull(), eq("VOICE"));
+        }
+    }
+
+    @Test void internalPromptsAndModelOnlyCallsDoNotLearn() {
+        var client = setupLearning();
+        when(client.stream(any(), any())).thenAnswer(call -> {
+            call.<java.util.function.Consumer<String>>getArgument(1).accept("答复");
+            return new ChatResult("答复", null, null);
+        });
+        try (var tenant = mockStatic(org.dromara.common.tenant.helper.TenantHelper.class)) {
+            tenant.when(org.dromara.common.tenant.helper.TenantHelper::getTenantId).thenReturn("test");
+            service.chatOnceModel(8L, null, "请判断意图");
+            service.chatOnceInternal(8L, null, "请根据上下文生成建议");
+            verifyNoInteractions(learning);
+            service.chatOnce(8L, null, "怎么申请？");
+            verify(learning).captureFallbackAsync(eq("test"), any(), any(), any(), isNull(), isNull(), eq("VOICE"));
+        }
+    }
+
     @Test void noHitDoesNotCallChatEvenWhenAssistantAllowsModelFallback() {
         setup("FALLBACK_MODEL");
         var result = service.chatOnceKnowledgeOnly(8L, null, "未知问题");

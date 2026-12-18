@@ -7,7 +7,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@org.junit.jupiter.api.Tag("dev")
 class GuidedTurnRoutingTest {
+    @Test
+    void learnsPublicQuestionsButNotFieldsOrWorkflowActions() {
+        var answer = new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT, "可以在线申请。", null, null, null, null, null);
+        assertTrue(GuidedTurnRouting.isFaqAnswer("如何申请？", answer));
+        for (var text : java.util.List.of("谢谢", "12345678", "东街小区", "你好", "可以查12345678吗？")) {
+            assertFalse(GuidedTurnRouting.isFaqAnswer(text, answer));
+        }
+        for (var action : java.util.List.of(GuidedTurnDecision.Action.COLLECT, GuidedTurnDecision.Action.TRANSFER,
+            GuidedTurnDecision.Action.START_CAPABILITY)) {
+            assertFalse(GuidedTurnRouting.isFaqAnswer("怎么办？",
+                new GuidedTurnDecision(action, "正在办理。", null, null, null, null, null)));
+        }
+    }
+
     @Test
     void keepsLocationAnswersInTheCurrentMatterWithoutBlockingExplicitNewRequests() {
         String question = "好的，请问具体在哪个小区？";

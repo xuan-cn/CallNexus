@@ -404,7 +404,7 @@ public class AiAgentAssistServiceImpl implements AiAgentAssistService {
         }
         long started = System.currentTimeMillis();
         try {
-            AiChatTurnResult result = agentApplicationService.chatOnce(
+            AiChatTurnResult result = agentApplicationService.chatOnceInternal(
                 session.getAssistAgentId(), session.getConversationId(), buildPrompt(session, suggestion));
             session.setConversationId(result.conversationId());
             sessionMapper.updateById(session);

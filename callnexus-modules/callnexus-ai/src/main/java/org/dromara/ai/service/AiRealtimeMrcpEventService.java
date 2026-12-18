@@ -1336,9 +1336,10 @@ public class AiRealtimeMrcpEventService {
             var previous = runtime.lastCompletedGuidedTurn;
             var capabilities = pending == null && previous != null && GuidedTurnRouting.answersLocationQuestion(text, previous.reply())
                 ? List.<GuidedTurnDecision.Capability>of() : businessSubflow.voiceCapabilities(runtime.agentId);
-            GuidedTurnDecision decision = agentService.decideGuidedTurn(runtime.agentId, runtime.entity.getConversationId(),
+            var guidedTurn = agentService.decideGuidedTurn(runtime.agentId, runtime.entity.getConversationId(),
                 text, intake, runtime.guidedHandoffGuidance, allowSemanticConfirmation, capabilities, previous,
                 pending == null ? null : pending.question().capabilityId());
+            GuidedTurnDecision decision = guidedTurn.decision();
             if (!isInputTaskCurrent(runtime, generation)) return;
             if (decision == null || decision.action() == null) throw new ServiceException("无有效的对话办事动作");
             if (runtime.consultationAutoCreate) {
@@ -1477,7 +1478,8 @@ public class AiRealtimeMrcpEventService {
                 reply = guardIntake(runtime, intake, reply, Objects.equals(reply, decision.reply()) ? decision.askingField() : null);
             }
             if (reply == null) return;
-            replyGuided(runtime, turn, reply);
+            agentService.recordGuidedReply(runtime.agentId, runtime.entity.getConversationId(), reply, guidedTurn);
+            completeIntentTurn(runtime, turn, reply, "GUIDED", null);
         } catch (RuntimeException exception) {
             if (isInputTaskCurrent(runtime, generation) && handoffOnVoiceFault(runtime, "AI_ERROR")) return;
             FailedPlayback failed = detachFailedPlayback(runtime, generation, turn);
@@ -3840,6 +3842,7 @@ public class AiRealtimeMrcpEventService {
         AiChatRequest request = new AiChatRequest();
         request.setConversationId(runtime.entity.getConversationId());
         request.setMessage(prompt);
+        request.setInternalPrompt(!action.isCustomerQuestion());
         StringBuilder fullAnswer = new StringBuilder();
         AtomicReference<Long> conversationId = new AtomicReference<>(runtime.entity.getConversationId());
         AtomicReference<String> sourceType = new AtomicReference<>("MODEL");

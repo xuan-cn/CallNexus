@@ -38,6 +38,17 @@ public final class GuidedTurnRouting {
     private GuidedTurnRouting() {
     }
 
+    public static boolean isFaqAnswer(String text, GuidedTurnDecision decision) {
+        if (decision == null || text == null || decision.reply() == null || decision.reply().isBlank()
+            || decision.action() != GuidedTurnDecision.Action.CHAT && decision.action() != GuidedTurnDecision.Action.CHECK_MORE
+            || decision.askingField() != null && !decision.askingField().isBlank()
+            || decision.capabilityId() != null && !decision.capabilityId().isBlank()
+            || decision.reply().strip().matches("(?s).*[？?]$")) return false;
+        return !text.matches("(?s).*[0-9]{7,}.*") && !decision.reply().matches("(?s).*[0-9]{7,}.*")
+            && (KNOWLEDGE_REQUEST.matcher(text).find() || PROCEDURE.matcher(text).matches()
+                || text.matches("(?s).*(?:请教|想了解|有哪些|什么|哪种|能否|是否|怎样|哪里|有何).*"));
+    }
+
     public enum Path { MODEL_NO_KNOWLEDGE, KNOWLEDGE_RETRIEVAL, PROCEDURE, LIVE_QUERY }
 
     public static Path select(String speech, boolean collecting) {
