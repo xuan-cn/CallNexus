@@ -164,12 +164,43 @@ public class WaterIntegrationController {
     @PostMapping("/callback/tickets")
     public R<WaterDtos.DispatchStatusView> callback(@RequestBody WaterDtos.DispatchStatusView payload,
                                                     HttpServletRequest request) {
+        String tenantId = resolveCallbackTenant(request);
+        String secret = firstHeader(request, "X-Callback-Secret", "X-Water-Callback-Secret");
+        return R.ok(waterIntegrationService.applyCallback(tenantId, secret, payload));
+    }
+
+    /**
+     * 热线风格状态回写（字段对齐对方 SynOrderState，URL 使用我方地址）。
+     * POST JSON: { "responseID","responseState","responseUpdateTime" }
+     * 返回: { "code":"0","msg":"成功" }
+     */
+    @SaIgnore
+    @PostMapping({"/callback/home/SynOrderState", "/home/SynOrderState"})
+    public WaterDtos.HotlineSynOrderStateResponse synOrderState(
+        @RequestBody WaterDtos.HotlineSynOrderStateRequest body,
+        HttpServletRequest request) {
+        try {
+            String tenantId = resolveCallbackTenant(request);
+            String secret = firstHeader(request, "X-Callback-Secret", "X-Water-Callback-Secret");
+            if (secret == null || secret.isBlank()) {
+                secret = request.getParameter("callbackSecret");
+            }
+            waterIntegrationService.applyHotlineSynOrderState(tenantId, secret, body);
+            return WaterDtos.HotlineSynOrderStateResponse.ok();
+        } catch (Exception ex) {
+            return WaterDtos.HotlineSynOrderStateResponse.fail(ex.getMessage());
+        }
+    }
+
+    private String resolveCallbackTenant(HttpServletRequest request) {
         String tenantId = firstHeader(request, "X-Tenant-Id", "tenant-id");
         if (tenantId == null || tenantId.isBlank()) {
             tenantId = request.getParameter("tenantId");
         }
-        String secret = firstHeader(request, "X-Callback-Secret", "X-Water-Callback-Secret");
-        return R.ok(waterIntegrationService.applyCallback(tenantId, secret, payload));
+        if (tenantId == null || tenantId.isBlank()) {
+            tenantId = "000000";
+        }
+        return tenantId.trim();
     }
 
     private WaterDtos.QueryContext context(String sourceCallId, String phone, String district) {

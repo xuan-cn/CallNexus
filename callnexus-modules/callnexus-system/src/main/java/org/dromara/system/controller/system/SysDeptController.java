@@ -1,6 +1,7 @@
 package org.dromara.system.controller.system;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import cn.hutool.core.convert.Convert;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.constant.SystemConstants;
@@ -35,8 +36,9 @@ public class SysDeptController extends BaseController {
 
     /**
      * 获取部门列表
+     * 坐席建单/派工只需只读部门树，允许 ticket:create 或 dept:query
      */
-    @SaCheckPermission("system:dept:list")
+    @SaCheckPermission(value = {"system:dept:list", "system:dept:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     @GetMapping("/list")
     public R<List<SysDeptVo>> list(SysDeptBo dept) {
         List<SysDeptVo> depts = deptService.selectDeptList(dept);
@@ -48,7 +50,7 @@ public class SysDeptController extends BaseController {
      *
      * @param deptId 部门ID
      */
-    @SaCheckPermission("system:dept:list")
+    @SaCheckPermission(value = {"system:dept:list", "system:dept:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     @GetMapping("/list/exclude/{deptId}")
     public R<List<SysDeptVo>> excludeChild(@PathVariable(value = "deptId", required = false) Long deptId) {
         List<SysDeptVo> depts = deptService.selectDeptList(new SysDeptBo());

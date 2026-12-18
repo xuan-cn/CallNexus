@@ -1,6 +1,7 @@
 package org.dromara.system.controller.system;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import cn.hutool.core.lang.tree.Tree;
 import cn.hutool.core.util.ArrayUtil;
 import cn.hutool.core.util.ObjectUtil;
@@ -59,8 +60,9 @@ public class SysUserController extends BaseController {
 
     /**
      * 获取用户列表
+     * 坐席选人（派工等）只读，允许 ticket:create 或 user:query
      */
-    @SaCheckPermission("system:user:list")
+    @SaCheckPermission(value = {"system:user:list", "system:user:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     @GetMapping("/list")
     public TableDataInfo<SysUserVo> list(SysUserBo user, PageQuery pageQuery) {
         return userService.selectPageUserList(user, pageQuery);
@@ -289,8 +291,9 @@ public class SysUserController extends BaseController {
 
     /**
      * 获取部门树列表
+     * 坐席建单/派工只读，允许 ticket:create 或 user:query
      */
-    @SaCheckPermission("system:user:list")
+    @SaCheckPermission(value = {"system:user:list", "system:user:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     @GetMapping("/deptTree")
     public R<List<Tree<Long>>> deptTree(SysDeptBo dept) {
         return R.ok(deptService.selectDeptTreeList(dept));
@@ -298,8 +301,9 @@ public class SysUserController extends BaseController {
 
     /**
      * 获取部门下的所有用户信息
+     * 内部工单派工选操作人用，允许 ticket:create 或 user:query
      */
-    @SaCheckPermission("system:user:list")
+    @SaCheckPermission(value = {"system:user:list", "system:user:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     @GetMapping("/list/dept/{deptId}")
     public R<List<SysUserVo>> listByDept(@PathVariable @NotNull Long deptId) {
         return R.ok(userService.selectUserListByDept(deptId));

@@ -5,7 +5,7 @@ import lombok.Data;
 
 @Data
 public class TicketProcessActionRequest {
-    /** URGE|RESEND|TERMINATE|FOLLOW|AUDIT|RETURN|MEDIA_CHECK|VISIT|SATISFACTION|EDIT */
+    /** URGE|RESEND|TERMINATE|REDISPATCH|FOLLOW|AUDIT|RETURN|MEDIA_CHECK|VISIT|SATISFACTION|EDIT */
     @NotBlank
     private String action;
     private String content;

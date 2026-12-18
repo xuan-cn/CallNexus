@@ -17,6 +17,7 @@ import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.support.GovTicketSourceFilter;
+import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
@@ -124,12 +125,11 @@ public class HomeBusinessOverviewService {
                 .and(w -> w.eq(Ticket::getTicketKind, "simple")
                     .or()
                     .eq(Ticket::getTicketKind, "feedback"))));
-            long formal = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
-                .and(w -> w.eq(Ticket::getTicketKind, "formal")
-                    .or()
-                    .isNull(Ticket::getTicketKind)
-                    .or()
-                    .eq(Ticket::getTicketKind, ""))));
+            long formal = nz(ticketMapper.selectCount(formalKindWrapper()));
+            long formalInternal = nz(ticketMapper.selectCount(formalKindWrapper()
+                .eq(Ticket::getHandlePath, TicketHandlePaths.INTERNAL)));
+            // 二级：显式 SECONDARY，或历史空 handle_path（默认推二级）
+            long formalSecondary = Math.max(0, formal - formalInternal);
             // Same rule as gov ticket list: template custom source options + form_data.
             long gov = nz(govTicketSourceFilter.countAll());
             long periodNew = nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
@@ -141,6 +141,8 @@ public class HomeBusinessOverviewService {
             response.setTicketClosed(closed);
             response.setTicketSimple(simple);
             response.setTicketFormal(formal);
+            response.setTicketFormalSecondary(formalSecondary);
+            response.setTicketFormalInternal(formalInternal);
             response.setTicketGov(gov);
             response.setTicketTotal(open + processing + resolved + closed);
             response.setTicketPeriodNew(periodNew);
@@ -148,14 +150,9 @@ public class HomeBusinessOverviewService {
             response.setTicketVisitPending(nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
                 .in(Ticket::getVisitMode, "AI", "MANUAL")
                 .in(Ticket::getVisitStatus, "PENDING", "IN_PROGRESS", "FAILED", "INCOMPLETE"))));
-            // 待流转：正式单仍待处理（未推送/待签收等）
-            response.setTicketFlowPending(nz(ticketMapper.selectCount(new LambdaQueryWrapper<Ticket>()
-                .eq(Ticket::getTicketStatus, TicketStatus.OPEN)
-                .and(w -> w.eq(Ticket::getTicketKind, "formal")
-                    .or()
-                    .isNull(Ticket::getTicketKind)
-                    .or()
-                    .eq(Ticket::getTicketKind, "")))));
+            // 待流转：正式单仍待处理（二级未推送/待签收 + 内部待签收等）
+            response.setTicketFlowPending(nz(ticketMapper.selectCount(formalKindWrapper()
+                .eq(Ticket::getTicketStatus, TicketStatus.OPEN))));
             // 待办结：处理中
             response.setTicketResolvePending(processing);
             response.setTicketNodes(countFormalTicketNodes());
@@ -164,22 +161,25 @@ public class HomeBusinessOverviewService {
         }
     }
 
+    private LambdaQueryWrapper<Ticket> formalKindWrapper() {
+        return new LambdaQueryWrapper<Ticket>()
+            .and(w -> w.eq(Ticket::getTicketKind, "formal")
+                .or()
+                .isNull(Ticket::getTicketKind)
+                .or()
+                .eq(Ticket::getTicketKind, ""));
+    }
+
     /**
-     * 正式工单按「当前节点」计数，口径对齐列表：
-     * dispatchStatus 有值用节点；否则有二级单号视为待签收，否则未推送。
+     * 正式工单按「当前节点」计数（二级看派单状态，内部看本系统节点）。
      */
     private List<HomeBusinessOverviewResponse.TicketNodeCount> countFormalTicketNodes() {
         Map<String, Long> counts = new LinkedHashMap<>();
         for (String node : HOME_TICKET_NODES) {
             counts.put(node, 0L);
         }
-        List<Ticket> formals = ticketMapper.selectList(new LambdaQueryWrapper<Ticket>()
-            .select(Ticket::getId, Ticket::getExternalTicketNo)
-            .and(w -> w.eq(Ticket::getTicketKind, "formal")
-                .or()
-                .isNull(Ticket::getTicketKind)
-                .or()
-                .eq(Ticket::getTicketKind, "")));
+        List<Ticket> formals = ticketMapper.selectList(formalKindWrapper()
+            .select(Ticket::getId, Ticket::getExternalTicketNo, Ticket::getHandlePath, Ticket::getCurrentNodeName));
         if (formals == null || formals.isEmpty()) {
             return toNodeCounts(counts);
         }
@@ -200,10 +200,32 @@ public class HomeBusinessOverviewService {
             }
         }
         for (Ticket ticket : formals) {
-            String node = resolveDisplayNode(statusByTicket.get(ticket.getId()), ticket.getExternalTicketNo());
+            String node;
+            if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+                node = resolveInternalDisplayNode(ticket.getCurrentNodeName());
+            } else {
+                node = resolveDisplayNode(statusByTicket.get(ticket.getId()), ticket.getExternalTicketNo());
+            }
             counts.merge(node, 1L, Long::sum);
         }
         return toNodeCounts(counts);
+    }
+
+    private String resolveInternalDisplayNode(String currentNodeName) {
+        String node = TicketHandlePaths.normalizeInternalNode(
+            currentNodeName == null ? "" : currentNodeName.trim());
+        if ("终止".equals(node) || node.contains("终止")) {
+            return WaterDispatchStatuses.TERMINATED;
+        }
+        if (TicketHandlePaths.NODE_CLOSED.equals(node) || node.contains("办结")) {
+            return WaterDispatchStatuses.CLOSED;
+        }
+        for (String stage : WaterDispatchStatuses.FLOW_ORDER) {
+            if (stage.equals(node) || node.contains(stage)) {
+                return stage;
+            }
+        }
+        return StringUtils.isNotBlank(node) ? node : WaterDispatchStatuses.PENDING_SIGN;
     }
 
     private String resolveDisplayNode(String dispatchStatus, String externalTicketNo) {

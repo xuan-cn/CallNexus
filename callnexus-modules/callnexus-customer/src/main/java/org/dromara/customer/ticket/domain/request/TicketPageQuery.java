@@ -40,6 +40,11 @@ public class TicketPageQuery {
     /** 转办部门名称（报表下钻） */
     private String assignDeptName;
     /**
+     * 办理路径：SECONDARY | INTERNAL；
+     * 正式工单列表传 SECONDARY（含历史 NULL）；内部工单菜单传 INTERNAL
+     */
+    private String handlePath;
+    /**
      * 来电来源：USER | GOV_12345 | MEDIA | DEPT | 模板自定义文案；
      * GOV / GOVERNMENT = 政府类（GOV_12345 / 12345 / 市政 / 政府）
      */

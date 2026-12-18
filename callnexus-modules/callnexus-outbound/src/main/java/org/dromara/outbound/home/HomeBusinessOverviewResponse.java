@@ -24,8 +24,12 @@ public class HomeBusinessOverviewResponse {
     private long ticketTotal;
     /** 简易工单（含历史 feedback） */
     private long ticketSimple;
-    /** 正式工单 */
+    /** 正式工单（二级推送 + 内部本地合计） */
     private long ticketFormal;
+    /** 正式·二级推送（管网） */
+    private long ticketFormalSecondary;
+    /** 正式·内部本地办理 */
+    private long ticketFormalInternal;
     /** 政府/12345 来源工单 */
     private long ticketGov;
     /** 待处理 */

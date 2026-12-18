@@ -9,6 +9,7 @@ import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
 import org.dromara.customer.ticket.domain.request.CreateTicketRequest;
 import org.dromara.customer.ticket.domain.request.TicketCloseRequest;
+import org.dromara.customer.ticket.domain.request.TicketInternalNodeRequest;
 import org.dromara.customer.ticket.domain.request.TicketPageQuery;
 import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
 import org.dromara.customer.ticket.domain.request.UpdateTicketDeadlineRequest;
@@ -128,6 +129,14 @@ public class TicketController {
     @SaCheckPermission("callcenter:ticket:create")
     public R<TicketResponse> process(@PathVariable Long id, @Valid @RequestBody TicketProcessActionRequest request) {
         return R.ok(processService.applyAction(id, request));
+    }
+
+    /** 内部工单节点：接单/审批通过/驳回/开始处理/办结 */
+    @PostMapping("/{id}/internal-node")
+    @SaCheckPermission("callcenter:ticket:create")
+    public R<TicketResponse> advanceInternalNode(@PathVariable Long id,
+                                                 @Valid @RequestBody TicketInternalNodeRequest request) {
+        return R.ok(processService.advanceInternalNode(id, request));
     }
 
     @PostMapping("/{id}/extract-opinion")

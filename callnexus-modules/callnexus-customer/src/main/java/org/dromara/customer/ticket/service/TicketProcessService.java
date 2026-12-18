@@ -1,5 +1,6 @@
 package org.dromara.customer.ticket.service;
 
+import org.dromara.customer.ticket.domain.request.TicketInternalNodeRequest;
 import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
 import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
@@ -8,6 +9,9 @@ import java.util.List;
 
 public interface TicketProcessService {
     TicketResponse applyAction(Long ticketId, TicketProcessActionRequest request);
+
+    /** 内部工单固定节点推进（不上工作流） */
+    TicketResponse advanceInternalNode(Long ticketId, TicketInternalNodeRequest request);
 
     List<TicketProcessEventResponse> listEvents(Long ticketId);
 
