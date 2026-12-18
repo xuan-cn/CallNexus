@@ -11,25 +11,34 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 管网二级「发起流程」字段映射（对齐第三方 SynOrder / UniBPM 文档）。
- * Body 字段名保持对方约定：LSH/JJCD/QY/WTLX/YWZT/LY/LXR/LXDH/DZ/...
+ * Pipe-network secondary UniBPM start-process field mapping.
+ * Body keys stay partner contract: LSH/JJCD/QY/WTLX/YWZT/LY/LXR/LXDH/DZ/...
  */
 public final class WaterUnibpmTicketMapper {
 
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-    private static final Set<String> URGENCY = Set.of("紧急", "加急", "一般", "非常紧急");
+    private static final Set<String> URGENCY = Set.of(
+        "\u7d27\u6025", "\u52a0\u6025", "\u4e00\u822c", "\u975e\u5e38\u7d27\u6025");
     private static final Set<String> WORK_TYPES = Set.of(
-        "业务反馈", "电话转接", "业务投诉", "业务咨询", "业务报修", "信息反馈", "其他投诉");
+        "\u4e1a\u52a1\u53cd\u9988", "\u7535\u8bdd\u8f6c\u63a5", "\u4e1a\u52a1\u6295\u8bc9", "\u4e1a\u52a1\u54a8\u8be2",
+        "\u4e1a\u52a1\u62a5\u4fee", "\u4fe1\u606f\u53cd\u9988", "\u5176\u4ed6\u6295\u8bc9");
     private static final Set<String> TOPICS = Set.of(
-        "表井故障", "管道故障", "其他报修", "协助停水", "水表计量", "非给水井故障", "表后问题",
-        "井盖井室问题", "IC卡表故障", "给水井故障", "欠费停水", "停水信息", "抄表收费", "服务态度",
-        "水质问题", "其他投诉", "路面修复", "长期水压问题", "无水、水压小", "工程质量", "水压恢复期",
-        "阀门故障", "井室冒水", "管线确认", "管线指位", "户表问题", "路面恢复", "进场反馈",
-        "工作内容反馈", "其他反馈", "窗口业务咨询", "供水政策法规咨询", "停水信息咨询", "号码查询",
-        "缴费信息咨询", "水质咨询", "其他咨询");
+        "\u8868\u4e95\u6545\u969c", "\u7ba1\u9053\u6545\u969c", "\u5176\u4ed6\u62a5\u4fee", "\u534f\u52a9\u505c\u6c34",
+        "\u6c34\u8868\u8ba1\u91cf", "\u975e\u7ed9\u6c34\u4e95\u6545\u969c", "\u8868\u540e\u95ee\u9898",
+        "\u4e95\u76d6\u4e95\u5ba4\u95ee\u9898", "IC\u5361\u8868\u6545\u969c", "\u7ed9\u6c34\u4e95\u6545\u969c",
+        "\u6b20\u8d39\u505c\u6c34", "\u505c\u6c34\u4fe1\u606f", "\u6284\u8868\u6536\u8d39", "\u670d\u52a1\u6001\u5ea6",
+        "\u6c34\u8d28\u95ee\u9898", "\u5176\u4ed6\u6295\u8bc9", "\u8def\u9762\u4fee\u590d", "\u957f\u671f\u6c34\u538b\u95ee\u9898",
+        "\u65e0\u6c34\u3001\u6c34\u538b\u5c0f", "\u5de5\u7a0b\u8d28\u91cf", "\u6c34\u538b\u6062\u590d\u671f",
+        "\u9600\u95e8\u6545\u969c", "\u4e95\u5ba4\u5192\u6c34", "\u7ba1\u7ebf\u786e\u8ba4", "\u7ba1\u7ebf\u6307\u4f4d",
+        "\u6237\u8868\u95ee\u9898", "\u8def\u9762\u6062\u590d", "\u8fdb\u573a\u53cd\u9988",
+        "\u5de5\u4f5c\u5185\u5bb9\u53cd\u9988", "\u5176\u4ed6\u53cd\u9988", "\u7a97\u53e3\u4e1a\u52a1\u54a8\u8be2",
+        "\u4f9b\u6c34\u653f\u7b56\u6cd5\u89c4\u54a8\u8be2", "\u505c\u6c34\u4fe1\u606f\u54a8\u8be2", "\u53f7\u7801\u67e5\u8be2",
+        "\u7f34\u8d39\u4fe1\u606f\u54a8\u8be2", "\u6c34\u8d28\u54a8\u8be2", "\u5176\u4ed6\u54a8\u8be2");
     private static final Set<String> AREAS = Set.of(
-        "东区", "西区", "北区", "城南新区", "经开区", "海湖新区", "生物园区", "装备园区", "其他", "中区", "多巴");
+        "\u4e1c\u533a", "\u897f\u533a", "\u5317\u533a", "\u57ce\u5357\u65b0\u533a", "\u7ecf\u5f00\u533a",
+        "\u6d77\u6e56\u65b0\u533a", "\u751f\u7269\u56ed\u533a", "\u88c5\u5907\u56ed\u533a", "\u5176\u4ed6",
+        "\u4e2d\u533a", "\u591a\u5df4");
 
     private WaterUnibpmTicketMapper() {
     }
@@ -39,28 +48,28 @@ public final class WaterUnibpmTicketMapper {
             return false;
         }
         String p = path.toLowerCase(Locale.ROOT);
-        return p.contains("unibpm") || p.contains("/task/") && p.contains("start.json");
+        return p.contains("unibpm") || (p.contains("/task/") && p.contains("start.json"));
     }
 
     public static Map<String, Object> toStartBody(WaterDtos.TicketPushRequest request,
                                                   String creatorId,
                                                   String creatorName) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        // 对方 JS：QY=EventAreaTxt（区域最关键，必须是对方下拉值）
+        // Partner: QY = EventAreaTxt (required dropdown)
         String qy = resolveAreaRequired(request.getDistrict(), request.getAddress());
+        Map<String, Object> body = new LinkedHashMap<>();
         body.put("LSH", text(request.getTicketNo()));
         body.put("JJCD", mapUrgency(request.getUrgency()));
         body.put("QY", qy);
-        // 对方样例里主题误写成第二个 WTLX；文档字段为 YWZT=EventTypeDetailTxt
+        // Partner sample wrongly reused WTLX for topic; docs use YWZT = EventTypeDetailTxt
         body.put("WTLX", mapWorkType(request.getBizCategory()));
         body.put("YWZT", mapTopic(request.getBizTopic(), request.getBizCategory()));
         body.put("LY", mapSource(request.getCallSource(), request.getCallSourceLabel()));
-        body.put("LXR", firstNonBlank(request.getContactName(), "用户"));
+        body.put("LXR", firstNonBlank(request.getContactName(), "\u7528\u6237"));
         body.put("LXDH", firstNonBlank(request.getCallerNumber(), ""));
         body.put("DZ", firstNonBlank(request.getAddress(), request.getDistrict(), ""));
-        body.put("creator_nm", firstNonBlank(creatorName, "智能客服"));
+        body.put("creator_nm", firstNonBlank(creatorName, "\u667a\u80fd\u5ba2\u670d"));
         body.put("creator_id", firstNonBlank(creatorId, ""));
-        body.put("WTMS", firstNonBlank(request.getIssueDescription(), request.getBizTopic(), "热线交办"));
+        body.put("WTMS", firstNonBlank(request.getIssueDescription(), request.getBizTopic(), "\u70ed\u7ebf\u4ea4\u529e"));
         String now = LocalDateTime.now().format(TS);
         body.put("LDSJ", firstNonBlank(request.getCallTime(), request.getPushedAt(), now));
         body.put("TJSJ", firstNonBlank(request.getPushedAt(), now));
@@ -68,17 +77,18 @@ public final class WaterUnibpmTicketMapper {
     }
 
     /**
-     * 区域 QY：只认对方下拉（东区/西区/北区/城南新区/经开区/海湖新区/生物园区/装备园区/其他/中区/多巴）。
-     * 有片区却映射不出时抛错，避免把错误区域推给二级。
+     * Area QY must be partner dropdown values.
+     * Refuse push when district missing and address cannot be recognized.
      */
     public static String resolveAreaRequired(String district, String address) {
         String mapped = mapArea(district, address);
-        if (!StringUtils.hasText(blank(district)) && "其他".equals(mapped) && !StringUtils.hasText(blank(address))) {
-            throw new IllegalArgumentException("缺少区域(QY/EventAreaTxt)，推送前请选择片区");
+        if (!StringUtils.hasText(blank(district)) && "\u5176\u4ed6".equals(mapped) && !StringUtils.hasText(blank(address))) {
+            throw new IllegalArgumentException(
+                "\u7f3a\u5c11\u533a\u57df(QY/EventAreaTxt)\uff0c\u63a8\u9001\u524d\u8bf7\u9009\u62e9\u7247\u533a");
         }
-        if (!StringUtils.hasText(blank(district)) && "其他".equals(mapped)) {
-            // 仅有地址且猜不出片区：仍拒绝，避免二级按「其他」错误分流
-            throw new IllegalArgumentException("无法识别区域(QY)，请填写对方认可的片区（如东区/西区/多巴）");
+        if (!StringUtils.hasText(blank(district)) && "\u5176\u4ed6".equals(mapped)) {
+            throw new IllegalArgumentException(
+                "\u65e0\u6cd5\u8bc6\u522b\u533a\u57df(QY)\uff0c\u8bf7\u586b\u5199\u5bf9\u65b9\u8ba4\u53ef\u7684\u7247\u533a\uff08\u5982\u4e1c\u533a/\u897f\u533a/\u591a\u5df4\uff09");
         }
         return mapped;
     }
@@ -90,7 +100,6 @@ public final class WaterUnibpmTicketMapper {
         if (!StringUtils.hasText(path)) {
             return "";
         }
-        // /hddev/api/unibpm/task/{code}/start.json 或 :code
         int taskIdx = path.toLowerCase(Locale.ROOT).indexOf("/task/");
         if (taskIdx < 0) {
             return "";
@@ -118,19 +127,15 @@ public final class WaterUnibpmTicketMapper {
         if (!StringUtils.hasText(code)) {
             return out;
         }
-        // 若 path 仍是 /task//start.json，插入 code
         if (out.toLowerCase(Locale.ROOT).contains("/task//")) {
             out = out.replace("/task//", "/task/" + code + "/");
         }
         return out;
     }
 
-    /**
-     * 从发起流程响应中尽量解析外部单号/流水。
-     */
     public static String extractExternalTicketNo(Object parsed, String fallbackTicketNo) {
         if (parsed instanceof Map<?, ?> map) {
-            Object direct = firstNonBlank(
+            Object direct = firstNonBlankObj(
                 map.get("externalTicketNo"), map.get("ticketNo"), map.get("LSH"),
                 map.get("lsh"), map.get("id"), map.get("taskId"), map.get("instanceId"),
                 map.get("processInstanceId"), map.get("businessKey"));
@@ -139,7 +144,7 @@ public final class WaterUnibpmTicketMapper {
             }
             Object data = map.get("data");
             if (data instanceof Map<?, ?> dataMap) {
-                Object nested = firstNonBlank(
+                Object nested = firstNonBlankObj(
                     dataMap.get("externalTicketNo"), dataMap.get("ticketNo"), dataMap.get("LSH"),
                     dataMap.get("lsh"), dataMap.get("id"), dataMap.get("taskId"),
                     dataMap.get("instanceId"), dataMap.get("processInstanceId"), dataMap.get("businessKey"));
@@ -148,7 +153,7 @@ public final class WaterUnibpmTicketMapper {
                 }
             }
             Object msg = map.get("msg");
-            if (msg != null && String.valueOf(msg).contains("成功") && StringUtils.hasText(fallbackTicketNo)) {
+            if (msg != null && String.valueOf(msg).contains("\u6210\u529f") && StringUtils.hasText(fallbackTicketNo)) {
                 return fallbackTicketNo;
             }
         }
@@ -157,7 +162,7 @@ public final class WaterUnibpmTicketMapper {
 
     public static boolean looksAccepted(Object parsed, int httpHintOk) {
         if (parsed instanceof Map<?, ?> map) {
-            Object code = firstNonBlank(map.get("code"), map.get("status"), map.get("errcode"));
+            Object code = firstNonBlankObj(map.get("code"), map.get("status"), map.get("errcode"));
             if (code != null) {
                 String c = String.valueOf(code).trim();
                 if ("0".equals(c) || "200".equals(c) || "success".equalsIgnoreCase(c) || "ok".equalsIgnoreCase(c)) {
@@ -172,7 +177,7 @@ public final class WaterUnibpmTicketMapper {
                 return b;
             }
             Object msg = map.get("msg");
-            if (msg != null && String.valueOf(msg).contains("成功")) {
+            if (msg != null && String.valueOf(msg).contains("\u6210\u529f")) {
                 return true;
             }
         }
@@ -184,23 +189,22 @@ public final class WaterUnibpmTicketMapper {
         if (URGENCY.contains(text)) {
             return text;
         }
-        if (text.contains("非常紧急") || text.contains("特急")) {
-            return "非常紧急";
+        if (text.contains("\u975e\u5e38\u7d27\u6025") || text.contains("\u7279\u6025")) {
+            return "\u975e\u5e38\u7d27\u6025";
         }
-        if (text.contains("加急")) {
-            return "加急";
+        if (text.contains("\u52a0\u6025")) {
+            return "\u52a0\u6025";
         }
-        if (text.contains("紧急") || text.contains("急")) {
-            return "紧急";
+        if (text.contains("\u7d27\u6025") || text.contains("\u6025")) {
+            return "\u7d27\u6025";
         }
-        if (text.contains("普通") || text.contains("一般") || text.isEmpty()) {
-            return "一般";
+        if (text.contains("\u666e\u901a") || text.contains("\u4e00\u822c") || text.isEmpty()) {
+            return "\u4e00\u822c";
         }
-        return "一般";
+        return "\u4e00\u822c";
     }
 
     static String mapArea(String district, String address) {
-        // 优先片区字段（EventAreaTxt），地址只做已知片区名抽取，不用「含东/西」模糊猜
         String fromDistrict = mapAreaToken(blank(district));
         if (fromDistrict != null) {
             return fromDistrict;
@@ -209,10 +213,10 @@ public final class WaterUnibpmTicketMapper {
         if (fromAddress != null) {
             return fromAddress;
         }
-        return "其他";
+        return "\u5176\u4ed6";
     }
 
-    /** @return 对方下拉值，无法识别返回 null */
+    /** @return partner dropdown value, or null if unrecognized */
     static String mapAreaToken(String text) {
         if (!StringUtils.hasText(text)) {
             return null;
@@ -220,44 +224,83 @@ public final class WaterUnibpmTicketMapper {
         if (AREAS.contains(text)) {
             return text;
         }
-        return switch (text) {
-            case "城东区", "东区", "城东" -> "东区";
-            case "城西区", "西区", "城西" -> "西区";
-            case "城北区", "北区", "城北" -> "北区";
-            case "城中区", "中区", "城中" -> "中区";
-            case "城南新区", "南区", "城南" -> "城南新区";
-            case "经济技术开发区", "经开区" -> "经开区";
-            case "海湖新区", "海湖" -> "海湖新区";
-            case "生物园区", "生物园" -> "生物园区";
-            case "装备园区", "装备园" -> "装备园区";
-            case "多巴", "多巴镇" -> "多巴";
-            case "其他", "未分区", "未知" -> "其他";
-            default -> {
-                // 复合文案如「城东区·朝阳」
-                if (text.startsWith("城东") || text.startsWith("东区")) yield "东区";
-                if (text.startsWith("城西") || text.startsWith("西区")) yield "西区";
-                if (text.startsWith("城北") || text.startsWith("北区")) yield "北区";
-                if (text.startsWith("城中") || text.startsWith("中区")) yield "中区";
-                if (text.startsWith("城南") || text.contains("城南新区")) yield "城南新区";
-                if (text.contains("多巴")) yield "多巴";
-                if (text.contains("海湖")) yield "海湖新区";
-                if (text.contains("经开") || text.contains("经济技术开发")) yield "经开区";
-                if (text.contains("生物园")) yield "生物园区";
-                if (text.contains("装备园")) yield "装备园区";
-                yield null;
-            }
-        };
+        // Explicit aliases (no duplicate case labels)
+        if (eqAny(text, "\u57ce\u4e1c\u533a", "\u4e1c\u533a", "\u57ce\u4e1c")) {
+            return "\u4e1c\u533a";
+        }
+        if (eqAny(text, "\u57ce\u897f\u533a", "\u897f\u533a", "\u57ce\u897f")) {
+            return "\u897f\u533a";
+        }
+        if (eqAny(text, "\u57ce\u5317\u533a", "\u5317\u533a", "\u57ce\u5317")) {
+            return "\u5317\u533a";
+        }
+        if (eqAny(text, "\u57ce\u4e2d\u533a", "\u4e2d\u533a", "\u57ce\u4e2d")) {
+            return "\u4e2d\u533a";
+        }
+        if (eqAny(text, "\u57ce\u5357\u65b0\u533a", "\u5357\u533a", "\u57ce\u5357")) {
+            return "\u57ce\u5357\u65b0\u533a";
+        }
+        if (eqAny(text, "\u7ecf\u6d4e\u6280\u672f\u5f00\u53d1\u533a", "\u7ecf\u5f00\u533a")) {
+            return "\u7ecf\u5f00\u533a";
+        }
+        if (eqAny(text, "\u6d77\u6e56\u65b0\u533a", "\u6d77\u6e56")) {
+            return "\u6d77\u6e56\u65b0\u533a";
+        }
+        if (eqAny(text, "\u751f\u7269\u56ed\u533a", "\u751f\u7269\u56ed")) {
+            return "\u751f\u7269\u56ed\u533a";
+        }
+        if (eqAny(text, "\u88c5\u5907\u56ed\u533a", "\u88c5\u5907\u56ed")) {
+            return "\u88c5\u5907\u56ed\u533a";
+        }
+        if (eqAny(text, "\u591a\u5df4", "\u591a\u5df4\u9547")) {
+            return "\u591a\u5df4";
+        }
+        if (eqAny(text, "\u5176\u4ed6", "\u672a\u5206\u533a", "\u672a\u77e5")) {
+            return "\u5176\u4ed6";
+        }
+        if (text.startsWith("\u57ce\u4e1c") || text.startsWith("\u4e1c\u533a")) {
+            return "\u4e1c\u533a";
+        }
+        if (text.startsWith("\u57ce\u897f") || text.startsWith("\u897f\u533a")) {
+            return "\u897f\u533a";
+        }
+        if (text.startsWith("\u57ce\u5317") || text.startsWith("\u5317\u533a")) {
+            return "\u5317\u533a";
+        }
+        if (text.startsWith("\u57ce\u4e2d") || text.startsWith("\u4e2d\u533a")) {
+            return "\u4e2d\u533a";
+        }
+        if (text.startsWith("\u57ce\u5357") || text.contains("\u57ce\u5357\u65b0\u533a")) {
+            return "\u57ce\u5357\u65b0\u533a";
+        }
+        if (text.contains("\u591a\u5df4")) {
+            return "\u591a\u5df4";
+        }
+        if (text.contains("\u6d77\u6e56")) {
+            return "\u6d77\u6e56\u65b0\u533a";
+        }
+        if (text.contains("\u7ecf\u5f00") || text.contains("\u7ecf\u6d4e\u6280\u672f\u5f00\u53d1")) {
+            return "\u7ecf\u5f00\u533a";
+        }
+        if (text.contains("\u751f\u7269\u56ed")) {
+            return "\u751f\u7269\u56ed\u533a";
+        }
+        if (text.contains("\u88c5\u5907\u56ed")) {
+            return "\u88c5\u5907\u56ed\u533a";
+        }
+        return null;
     }
 
     static String extractAreaFromAddress(String address) {
         if (!StringUtils.hasText(address)) {
             return null;
         }
-        // 长词优先，避免「西宁市城东」误伤
         String[] needles = {
-            "城南新区", "海湖新区", "生物园区", "装备园区", "经开区", "经济技术开发区",
-            "城东区", "城西区", "城北区", "城中区", "多巴镇", "多巴",
-            "东区", "西区", "北区", "中区"
+            "\u57ce\u5357\u65b0\u533a", "\u6d77\u6e56\u65b0\u533a", "\u751f\u7269\u56ed\u533a", "\u88c5\u5907\u56ed\u533a",
+            "\u7ecf\u5f00\u533a", "\u7ecf\u6d4e\u6280\u672f\u5f00\u53d1\u533a",
+            "\u57ce\u4e1c\u533a", "\u57ce\u897f\u533a", "\u57ce\u5317\u533a", "\u57ce\u4e2d\u533a",
+            "\u591a\u5df4\u9547", "\u591a\u5df4",
+            "\u4e1c\u533a", "\u897f\u533a", "\u5317\u533a", "\u4e2d\u533a"
         };
         for (String needle : needles) {
             if (address.contains(needle)) {
@@ -272,22 +315,22 @@ public final class WaterUnibpmTicketMapper {
         if (WORK_TYPES.contains(text)) {
             return text;
         }
-        if (text.contains("报修")) {
-            return "业务报修";
+        if (text.contains("\u62a5\u4fee")) {
+            return "\u4e1a\u52a1\u62a5\u4fee";
         }
-        if (text.contains("投诉")) {
-            return "业务投诉";
+        if (text.contains("\u6295\u8bc9")) {
+            return "\u4e1a\u52a1\u6295\u8bc9";
         }
-        if (text.contains("咨询")) {
-            return "业务咨询";
+        if (text.contains("\u54a8\u8be2")) {
+            return "\u4e1a\u52a1\u54a8\u8be2";
         }
-        if (text.contains("反馈")) {
-            return "业务反馈";
+        if (text.contains("\u53cd\u9988")) {
+            return "\u4e1a\u52a1\u53cd\u9988";
         }
-        if (text.contains("转接") || text.contains("转办")) {
-            return "电话转接";
+        if (text.contains("\u8f6c\u63a5") || text.contains("\u8f6c\u529e")) {
+            return "\u7535\u8bdd\u8f6c\u63a5";
         }
-        return StringUtils.hasText(text) ? text : "业务报修";
+        return StringUtils.hasText(text) ? text : "\u4e1a\u52a1\u62a5\u4fee";
     }
 
     static String mapTopic(String bizTopic, String bizCategory) {
@@ -296,45 +339,54 @@ public final class WaterUnibpmTicketMapper {
             return text;
         }
         for (String topic : TOPICS) {
-            if (text.contains(topic) || topic.contains(text) && text.length() >= 2) {
+            if (text.contains(topic) || (topic.contains(text) && text.length() >= 2)) {
                 return topic;
             }
         }
         String type = mapWorkType(bizCategory);
         return switch (type) {
-            case "业务报修" -> "其他报修";
-            case "业务投诉" -> "其他投诉";
-            case "业务咨询" -> "其他咨询";
-            case "信息反馈", "业务反馈" -> "其他反馈";
-            default -> StringUtils.hasText(text) ? text : "其他报修";
+            case "\u4e1a\u52a1\u62a5\u4fee" -> "\u5176\u4ed6\u62a5\u4fee";
+            case "\u4e1a\u52a1\u6295\u8bc9" -> "\u5176\u4ed6\u6295\u8bc9";
+            case "\u4e1a\u52a1\u54a8\u8be2" -> "\u5176\u4ed6\u54a8\u8be2";
+            case "\u4fe1\u606f\u53cd\u9988", "\u4e1a\u52a1\u53cd\u9988" -> "\u5176\u4ed6\u53cd\u9988";
+            default -> StringUtils.hasText(text) ? text : "\u5176\u4ed6\u62a5\u4fee";
         };
     }
 
     static String mapSource(String callSource, String callSourceLabel) {
         String label = blank(callSourceLabel);
-        if (label.contains("媒体")) {
-            return "媒体";
+        if (label.contains("\u5a92\u4f53")) {
+            return "\u5a92\u4f53";
         }
-        if (label.contains("12345") || label.contains("政府")) {
-            return "市政府";
+        if (label.contains("12345") || label.contains("\u653f\u5e9c")) {
+            return "\u5e02\u653f\u5e9c";
         }
-        if (label.contains("物业")) {
-            return "物业公司";
+        if (label.contains("\u7269\u4e1a")) {
+            return "\u7269\u4e1a\u516c\u53f8";
         }
-        if (label.contains("内部") || label.contains("部门")) {
-            return "内部人员";
+        if (label.contains("\u5185\u90e8") || label.contains("\u90e8\u95e8")) {
+            return "\u5185\u90e8\u4eba\u5458";
         }
-        if (label.contains("用户")) {
-            return "用户";
+        if (label.contains("\u7528\u6237")) {
+            return "\u7528\u6237";
         }
         String code = blank(callSource).toUpperCase(Locale.ROOT);
         return switch (code) {
-            case "MEDIA" -> "媒体";
-            case "GOV_12345", "GOV" -> "市政府";
-            case "DEPT", "INTERNAL" -> "内部人员";
-            case "COMPANY" -> "公司内部";
-            default -> "用户";
+            case "MEDIA" -> "\u5a92\u4f53";
+            case "GOV_12345", "GOV" -> "\u5e02\u653f\u5e9c";
+            case "DEPT", "INTERNAL" -> "\u5185\u90e8\u4eba\u5458";
+            case "COMPANY" -> "\u516c\u53f8\u5185\u90e8";
+            default -> "\u7528\u6237";
         };
+    }
+
+    private static boolean eqAny(String text, String... values) {
+        for (String value : values) {
+            if (text.equals(value)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String text(String value) {
@@ -357,7 +409,7 @@ public final class WaterUnibpmTicketMapper {
         return "";
     }
 
-    private static Object firstNonBlank(Object... values) {
+    private static Object firstNonBlankObj(Object... values) {
         if (values == null) {
             return null;
         }

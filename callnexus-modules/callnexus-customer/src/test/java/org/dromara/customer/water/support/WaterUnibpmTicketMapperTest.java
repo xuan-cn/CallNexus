@@ -13,26 +13,26 @@ class WaterUnibpmTicketMapperTest {
     void mapsRequiredHotlineFields() {
         WaterDtos.TicketPushRequest req = new WaterDtos.TicketPushRequest();
         req.setTicketNo("72007");
-        req.setUrgency("普通");
-        req.setDistrict("城东区");
-        req.setBizCategory("业务报修");
-        req.setBizTopic("管道故障");
+        req.setUrgency("\u666e\u901a");
+        req.setDistrict("\u57ce\u4e1c\u533a");
+        req.setBizCategory("\u4e1a\u52a1\u62a5\u4fee");
+        req.setBizTopic("\u7ba1\u9053\u6545\u969c");
         req.setCallSource("USER");
-        req.setContactName("张三");
+        req.setContactName("\u5f20\u4e09");
         req.setCallerNumber("13800138000");
-        req.setAddress("青海省西宁市湟中区多巴镇XX路1号");
-        req.setIssueDescription("管道冒水");
+        req.setAddress("\u9752\u6d77\u7701\u897f\u5b81\u5e02\u6e5f\u4e2d\u533a\u591a\u5df4\u9547XX\u8def1\u53f7");
+        req.setIssueDescription("\u7ba1\u9053\u5192\u6c34");
         req.setPushedAt("2023-06-12 10:35:00");
         req.setCallTime("2023-06-12 10:30:00");
 
-        Map<String, Object> body = WaterUnibpmTicketMapper.toStartBody(req, "63eda354350ad61827aa5723", "张三");
+        Map<String, Object> body = WaterUnibpmTicketMapper.toStartBody(req, "63eda354350ad61827aa5723", "\u5f20\u4e09");
         assertEquals("72007", body.get("LSH"));
-        assertEquals("一般", body.get("JJCD"));
-        assertEquals("东区", body.get("QY"));
-        assertEquals("业务报修", body.get("WTLX"));
-        assertEquals("管道故障", body.get("YWZT"));
-        assertEquals("用户", body.get("LY"));
-        assertEquals("张三", body.get("LXR"));
+        assertEquals("\u4e00\u822c", body.get("JJCD"));
+        assertEquals("\u4e1c\u533a", body.get("QY"));
+        assertEquals("\u4e1a\u52a1\u62a5\u4fee", body.get("WTLX"));
+        assertEquals("\u7ba1\u9053\u6545\u969c", body.get("YWZT"));
+        assertEquals("\u7528\u6237", body.get("LY"));
+        assertEquals("\u5f20\u4e09", body.get("LXR"));
         assertEquals("13800138000", body.get("LXDH"));
         assertEquals("63eda354350ad61827aa5723", body.get("creator_id"));
         assertEquals("2023-06-12 10:30:00", body.get("LDSJ"));
@@ -52,12 +52,13 @@ class WaterUnibpmTicketMapperTest {
 
     @Test
     void mapsEventAreaTxtToPartnerDropdown() {
-        assertEquals("东区", WaterUnibpmTicketMapper.mapArea("城东区", null));
-        assertEquals("东区", WaterUnibpmTicketMapper.mapArea("东区", null));
-        assertEquals("多巴", WaterUnibpmTicketMapper.mapArea("多巴", null));
-        assertEquals("海湖新区", WaterUnibpmTicketMapper.mapArea(null, "西宁市海湖新区某某路"));
-        assertEquals("东区", WaterUnibpmTicketMapper.resolveAreaRequired("城东区", ""));
+        assertEquals("\u4e1c\u533a", WaterUnibpmTicketMapper.mapArea("\u57ce\u4e1c\u533a", null));
+        assertEquals("\u4e1c\u533a", WaterUnibpmTicketMapper.mapArea("\u4e1c\u533a", null));
+        assertEquals("\u591a\u5df4", WaterUnibpmTicketMapper.mapArea("\u591a\u5df4", null));
+        assertEquals("\u6d77\u6e56\u65b0\u533a",
+            WaterUnibpmTicketMapper.mapArea(null, "\u897f\u5b81\u5e02\u6d77\u6e56\u65b0\u533a\u67d0\u67d0\u8def"));
+        assertEquals("\u4e1c\u533a", WaterUnibpmTicketMapper.resolveAreaRequired("\u57ce\u4e1c\u533a", ""));
         assertThrows(IllegalArgumentException.class,
-            () -> WaterUnibpmTicketMapper.resolveAreaRequired("", "西宁市某某路无片区"));
+            () -> WaterUnibpmTicketMapper.resolveAreaRequired("", "\u897f\u5b81\u5e02\u67d0\u67d0\u8def\u65e0\u7247\u533a"));
     }
 }
