@@ -169,7 +169,14 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             } else {
                 response.setDispatchStatus(dispatchStatusByTicket.get(ticket.getId()));
             }
-            response.setSuggestedDeptName(suggestedDeptByTicket.get(ticket.getId()));
+            String suggested = suggestedDeptByTicket.get(ticket.getId());
+            // 内部列表不展示「仅推荐」的管网，避免误当成内部转办部门
+            if (TicketHandlePaths.isInternal(ticket.getHandlePath())
+                && TicketHandlePaths.isPipeNetworkDept(suggested)
+                && (ticket.getAssignDeptName() == null || ticket.getAssignDeptName().isBlank())) {
+                suggested = null;
+            }
+            response.setSuggestedDeptName(suggested);
             applyBusinessLabels(response, optionsByTicket.getOrDefault(ticket.getId(), List.of()));
             return response;
         }).toList();
@@ -279,7 +286,13 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         } else {
             response.setDispatchStatus(loadDispatchStatusMap(List.of(id)).get(id));
         }
-        response.setSuggestedDeptName(loadSuggestedDeptMap(List.of(id)).get(id));
+        String suggested = loadSuggestedDeptMap(List.of(id)).get(id);
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())
+            && TicketHandlePaths.isPipeNetworkDept(suggested)
+            && (ticket.getAssignDeptName() == null || ticket.getAssignDeptName().isBlank())) {
+            suggested = null;
+        }
+        response.setSuggestedDeptName(suggested);
         applyBusinessLabels(response, loadBusinessOptions(List.of(id)).getOrDefault(id, List.of()));
         applyFieldMapping(response, ticket.getTemplateId());
         return response;
@@ -1304,7 +1317,12 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         } else if ("formal".equalsIgnoreCase(ticket.getTicketKind())) {
             ticket.setHandlePath(TicketHandlePaths.resolveHandlePath(ticket.getAssignDeptName()));
         }
-        if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+        // 管网管理部一律二级推送，禁止落入内部工单
+        if (TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            ticket.setHandlePath(TicketHandlePaths.SECONDARY);
+            ticket.setCurrentNodeCode(null);
+            ticket.setCurrentNodeName(null);
+        } else if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             ticket.setCurrentNodeCode("PENDING_SIGN");
             ticket.setCurrentNodeName(TicketHandlePaths.NODE_PENDING_SIGN);
         }

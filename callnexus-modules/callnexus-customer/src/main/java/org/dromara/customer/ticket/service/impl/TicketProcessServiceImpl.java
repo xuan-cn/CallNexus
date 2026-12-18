@@ -314,6 +314,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     || !StringUtils.hasText(ticket.getHandleResult())) {
                     throw new ServiceException("请先完成上报（事件原因/处理措施/处理结果）后再办结");
                 }
+                assertInternalCloseActor(ticket, request, extra);
                 assertInternalVisitBeforeClose(ticket);
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
@@ -585,6 +586,37 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     /**
+     * Close actor: assigned handler preferred; same-dept may proxy with 代办说明 in remark.
+     * Assign-dept gate already done by {@link #assertInternalTicketOperable}.
+     */
+    private void assertInternalCloseActor(Ticket ticket, TicketInternalNodeRequest request, Map<String, Object> extra) {
+        if (LoginHelper.isSuperAdmin()) {
+            extra.put("closeBy", "ADMIN");
+            return;
+        }
+        Long userId = LoginHelper.getUserId();
+        Long handlerId = ticket.getInternalHandlerId();
+        if (handlerId == null) {
+            // Not dispatched yet — assign-dept staff may still close after report path
+            extra.put("closeBy", "DEPT");
+            return;
+        }
+        if (userId != null && userId.equals(handlerId)) {
+            extra.put("closeBy", "HANDLER");
+            return;
+        }
+        String remark = request != null ? blankTo(request.getRemark(), "").trim() : "";
+        if (!StringUtils.hasText(remark)) {
+            String who = blankTo(ticket.getInternalHandlerName(), "派工责任人");
+            throw new ServiceException("办结主责为「" + who + "」；代办请在备注中填写代办说明");
+        }
+        extra.put("closeBy", "PROXY");
+        extra.put("proxyRemark", remark);
+        extra.put("handlerUserId", String.valueOf(handlerId));
+        extra.put("handlerUserName", blankTo(ticket.getInternalHandlerName(), ""));
+    }
+
+    /**
      * 转办部门校验：会话 deptId / token extra 可能不准（雪花精度或会话过期未刷新），
      * 以 sys_user.dept_id 为准，并兜底按部门名称比对。
      */
@@ -787,17 +819,36 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         String content = requireContent(request.getContent(), "请填写重发说明（办理不正确，原流程保留，子表补充）");
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             assertInternalSecondaryOp(ticket);
-            ticket.setResentFlag("是");
-            ticketMapper.updateById(ticket);
+            String prevNode = blankTo(ticket.getCurrentNodeName(), "");
             Map<String, Object> extra = secondaryExtra(request, null, null);
             extra.put("scope", "INTERNAL");
+            extra.put("prevNode", prevNode);
             if (StringUtils.hasText(request.getSuggestedDeptName())) {
                 extra.put("suggestedDeptName", request.getSuggestedDeptName().trim());
             }
             if (StringUtils.hasText(request.getSuggestedDeptCode())) {
                 extra.put("suggestedDeptCode", request.getSuggestedDeptCode().trim());
             }
+            // Internal resend: roll back to pending-sign so dept can handle again
+            resetInternalToPendingSign(ticket, true);
+            applySuggestedAssignDept(ticket, request);
+            ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+                .eq(Ticket::getId, ticket.getId())
+                .set(Ticket::getResentFlag, "是"));
+            ticket.setResentFlag("是");
             appendEvent(ticket, "RESEND", "重发", content, extra);
+            if (StringUtils.hasText(ticket.getAssignDeptCode())) {
+                eventPublisher.publishEvent(new TicketInternalNoticeEvent(
+                    TicketInternalNoticeEvent.ASSIGN_DEPT,
+                    ticket.getId(),
+                    ticket.getTicketNo(),
+                    ticket.getAssignDeptCode(),
+                    ticket.getAssignDeptName(),
+                    null,
+                    null,
+                    safeOperatorId()
+                ));
+            }
             return ticketApplicationService.get(ticket.getId());
         }
         assertInProgressFormal(ticket);
@@ -917,6 +968,14 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private void resetInternalAfterTerminate(Ticket ticket) {
+        resetInternalToPendingSign(ticket, false);
+    }
+
+    /**
+     * Reset internal handling progress to pending-sign.
+     * @param keepResentFlag when true (RESEND), do not clear resent/urged flags here
+     */
+    private void resetInternalToPendingSign(Ticket ticket, boolean keepResentFlag) {
         LambdaUpdateWrapper<Ticket> update = new LambdaUpdateWrapper<Ticket>()
             .eq(Ticket::getId, ticket.getId())
             .set(Ticket::getTicketStatus, TicketStatus.OPEN)
@@ -948,13 +1007,59 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             .set(Ticket::getReporterName, null)
             .set(Ticket::getVisitMode, "NONE")
             .set(Ticket::getVisitStatus, "NONE")
-            .set(Ticket::getUrgedFlag, "否")
-            .set(Ticket::getResentFlag, "否");
+            .set(Ticket::getClaimUserId, null)
+            .set(Ticket::getClaimUserName, null)
+            .set(Ticket::getClaimAt, null);
+        if (!keepResentFlag) {
+            update.set(Ticket::getUrgedFlag, "否").set(Ticket::getResentFlag, "否");
+        }
         ticketMapper.update(null, update);
         ticket.setTicketStatus(TicketStatus.OPEN);
         ticket.setTerminatedFlag("否");
         ticket.setCurrentNodeName(TicketHandlePaths.NODE_PENDING_SIGN);
         ticket.setCurrentNodeCode("PENDING_SIGN");
+        ticket.setClaimUserId(null);
+        ticket.setClaimUserName(null);
+        ticket.setClaimAt(null);
+        ticket.setSignPerson(null);
+        ticket.setSignTime(null);
+        ticket.setInternalHandlerId(null);
+        ticket.setInternalHandlerName(null);
+    }
+
+    /**
+     * Optional re-assign department when resending.
+     * Internal resend may only target non-pipe-network (internal) departments.
+     */
+    private void applySuggestedAssignDept(Ticket ticket, TicketProcessActionRequest request) {
+        if (request == null) {
+            return;
+        }
+        boolean changed = false;
+        if (StringUtils.hasText(request.getSuggestedDeptCode())) {
+            ticket.setAssignDeptCode(request.getSuggestedDeptCode().trim());
+            changed = true;
+        }
+        if (StringUtils.hasText(request.getSuggestedDeptName())) {
+            ticket.setAssignDeptName(request.getSuggestedDeptName().trim());
+            changed = true;
+        }
+        if (!changed) {
+            return;
+        }
+        if (TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("内部工单重发只能改内部部门，不能选择管网管理部");
+        }
+        ticket.setHandlePath(TicketHandlePaths.INTERNAL);
+        ticketMapper.update(null, new LambdaUpdateWrapper<Ticket>()
+            .eq(Ticket::getId, ticket.getId())
+            .set(Ticket::getAssignDeptCode, ticket.getAssignDeptCode())
+            .set(Ticket::getAssignDeptName, ticket.getAssignDeptName())
+            .set(Ticket::getHandlePath, TicketHandlePaths.INTERNAL)
+            .set(Ticket::getCurrentNodeCode, "PENDING_SIGN")
+            .set(Ticket::getCurrentNodeName, TicketHandlePaths.NODE_PENDING_SIGN));
+        ticket.setCurrentNodeCode("PENDING_SIGN");
+        ticket.setCurrentNodeName(TicketHandlePaths.NODE_PENDING_SIGN);
     }
 
     private void resetSecondaryAfterTerminate(Ticket ticket) {
