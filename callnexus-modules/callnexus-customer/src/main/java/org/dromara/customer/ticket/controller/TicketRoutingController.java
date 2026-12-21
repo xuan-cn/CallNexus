@@ -77,6 +77,13 @@ public class TicketRoutingController {
         return R.ok(service.trial(request));
     }
 
+    /** 坐席建单预览：与工单「改部门」同一套样本推荐 */
+    @PostMapping("/preview")
+    @SaCheckPermission("callcenter:ticket:create")
+    public R<TicketRoutingService.PreviewResult> preview(@RequestBody TicketRoutingService.PreviewRequest request) {
+        return R.ok(service.preview(request));
+    }
+
     @GetMapping("/tickets/{id}")
     public R<TicketRoutingService.ResultView> result(@PathVariable Long id) {
         return R.ok(service.result(id));
