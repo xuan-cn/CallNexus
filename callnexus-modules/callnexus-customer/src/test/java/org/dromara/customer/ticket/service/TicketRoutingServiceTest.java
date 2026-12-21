@@ -102,7 +102,7 @@ class TicketRoutingServiceTest {
     }
 
     @Test
-    void dispatchCaptureUsesRealExternalDepartmentAndPreservesExistingReview() throws Exception {
+    void resolutionCapturesFinalDepartmentAndSimpleSamplesOnlyLearnCategories() throws Exception {
         var jdbc = mock(JdbcTemplate.class);
         var forms = mock(DynamicFormSubmissionService.class);
         var tickets = mock(TicketMapper.class);
@@ -132,7 +132,13 @@ class TicketRoutingServiceTest {
             .thenReturn(List.of(42L));
         try (var tenant = mockStatic(TenantHelper.class)) {
             tenant.when(TenantHelper::getTenantId).thenReturn("000000");
-            service.captureDispatchedSample(ticket, "ACTUAL", "管网管理部");
+            service.captureResolvedSample(ticket);
+            verifyNoInteractions(jdbc, forms);
+            ticket.setTicketStatus(TicketStatus.RESOLVED);
+            ticket.setResolvedAt(new java.util.Date());
+            ticket.setAssignDeptCode("ACTUAL");
+            ticket.setAssignDeptName("管网管理部");
+            service.captureResolvedSample(ticket);
         }
         verify(jdbc).update(argThat(sql -> sql.contains("ON DUPLICATE KEY UPDATE id = cc_ticket_sample.id")
                 && !sql.contains("classification_approved") && !sql.contains("department_approved")),
@@ -140,6 +146,16 @@ class TicketRoutingServiceTest {
             eq("管网管理部"), eq("城东区"), org.mockito.ArgumentMatchers.<String>argThat(text -> text.contains("路边漏水") && !text.contains("123456")),
             eq("repair"), eq("pipelineFault"), eq(42L));
 
+        try (var tenant = mockStatic(TenantHelper.class)) {
+            tenant.when(TenantHelper::getTenantId).thenReturn("000000");
+            ticket.setTicketKind("simple");
+            service.captureResolvedSample(ticket);
+        }
+        verify(jdbc).update(contains("INSERT INTO cc_ticket_sample"),
+            eq("000000"), eq("SIMPLE:1"), eq(2L), eq("category"), eq("topic"), eq("repair"), eq("pipelineFault"),
+            eq(""), eq("城东区"), anyString(), eq("repair"), eq("pipelineFault"), isNull());
+        ticket.setTicketKind("formal");
+        ticket.setTicketStatus(TicketStatus.OPEN);
         var enabled = TicketRoutingService.class.getDeclaredField("sampleTestEnabled");
         enabled.setAccessible(true);
         enabled.setBoolean(service, true);

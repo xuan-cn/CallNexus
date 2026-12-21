@@ -21,6 +21,8 @@ import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketProcessEvent;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.dromara.customer.ticket.event.TicketSampleRequested;
+import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
@@ -82,7 +84,6 @@ public class WaterIntegrationService {
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final WaterOutageService waterOutageService;
     private final WaterVisitLexicon waterVisitLexicon;
-    private final TicketRoutingService ticketRoutingService;
     private final JdbcTemplate jdbc;
     private final RedissonClient redis;
     private final ApplicationEventPublisher eventPublisher;
@@ -476,13 +477,6 @@ public class WaterIntegrationService {
             : httpClient.ticketPush(config, request);
         if (Boolean.TRUE.equals(result.getAccepted()) && StringUtils.hasText(result.getExternalTicketNo())) {
             upsertDispatchAfterPush(ticket, request, result);
-            if (!mock && ticket != null) {
-                try {
-                    ticketRoutingService.captureDispatchedSample(ticket, request.getSuggestedDeptCode(), request.getSuggestedDeptName());
-                } catch (RuntimeException exception) {
-                    log.warn("已派单工单写入待审样本失败: ticketId={}, type={}", ticket.getId(), exception.getClass().getSimpleName());
-                }
-            }
         }
         return result;
     }
@@ -541,12 +535,11 @@ public class WaterIntegrationService {
                 if (Boolean.TRUE.equals(result.getAccepted()) && StringUtils.hasText(result.getExternalTicketNo())) {
                     upsertDispatchAfterPush(ticket, request, result);
                     state = "SENT";
-                    ticketRoutingService.captureDispatchedSample(ticket, externalCode, department[1]);
                 } else if (Boolean.FALSE.equals(result.getAccepted())) {
                     state = "REJECTED";
                 }
             } catch (RuntimeException exception) {
-                log.warn("自动派单或样本回流异常: ticketId={}, state={}, type={}", event.ticketId(), state, exception.getClass().getSimpleName());
+                log.warn("自动派单异常: ticketId={}, state={}, type={}", event.ticketId(), state, exception.getClass().getSimpleName());
             } finally {
                 jdbc.update("""
                     UPDATE cc_ticket_routing_result SET auto_dispatch_state = ?
@@ -748,7 +741,7 @@ public class WaterIntegrationService {
         }
         try {
             WaterDtos.DispatchStatusView remote = httpClient.ticketStatus(config, ticketNo, ext);
-            return persistDispatchFromRemote(remote, false);
+            return persistDispatchFromRemote(remote, false, true);
         } catch (Exception ex) {
             log.warn("二级工单状态查询失败，回退本地: ticketNo={}, err={}",
                 ticketNo, ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
@@ -771,7 +764,7 @@ public class WaterIntegrationService {
             if (payload == null || !StringUtils.hasText(payload.getExternalTicketNo()) && !StringUtils.hasText(payload.getTicketNo())) {
                 throw new ServiceException("回调缺少工单号");
             }
-            return persistDispatchFromRemote(payload, true);
+            return persistDispatchFromRemote(payload, true, !isMock(config));
         });
     }
 
@@ -798,7 +791,7 @@ public class WaterIntegrationService {
             if (StringUtils.hasText(expected) && !Objects.equals(expected, callbackSecret)) {
                 throw new ServiceException("回调验签失败");
             }
-            return persistDispatchFromRemote(mapHotlineSynOrderState(body), true);
+            return persistDispatchFromRemote(mapHotlineSynOrderState(body), true, !isMock(config));
         });
     }
 
@@ -1009,6 +1002,11 @@ public class WaterIntegrationService {
     }
 
     private WaterDtos.DispatchStatusView persistDispatchFromRemote(WaterDtos.DispatchStatusView remote, boolean fromCallback) {
+        return persistDispatchFromRemote(remote, fromCallback, false);
+    }
+
+    private WaterDtos.DispatchStatusView persistDispatchFromRemote(WaterDtos.DispatchStatusView remote, boolean fromCallback,
+                                                                 boolean allowSample) {
         if (remote == null) {
             throw new ServiceException("无状态数据");
         }
@@ -1068,6 +1066,10 @@ public class WaterIntegrationService {
             dispatchMapper.insert(entity);
         } else {
             dispatchMapper.updateById(entity);
+        }
+        if (allowSample && ticket != null && (WaterDispatchStatuses.CLOSED.equals(entity.getDispatchStatus())
+            || WaterDispatchStatuses.CLOSED_ALT.equals(entity.getDispatchStatus()))) {
+            eventPublisher.publishEvent(new TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
         }
         return toDispatchView(entity);
     }

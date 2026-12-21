@@ -67,7 +67,7 @@ class TicketSampleServiceTest {
         var jdbc = mock(JdbcTemplate.class);
         var service = new TicketSampleService(jdbc, mock(FormTemplateApplicationService.class), mock(PlatformTransactionManager.class));
         String predicates = " WHERE tenant_id = ? AND template_id = ? AND source_key IN (?, ?)"
-            + " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 0";
+            + " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 0 AND source_key NOT LIKE 'SIMPLE:%'";
         when(jdbc.queryForObject("SELECT COUNT(*) FROM cc_ticket_sample" + predicates,
             Long.class, "000000", 8L, "301", "XLSX:301")).thenReturn(61L);
         try (var tenant = mockStatic(TenantHelper.class)) {
@@ -87,7 +87,7 @@ class TicketSampleServiceTest {
         when(row.getString("upper_id")).thenReturn("2125119683467247618");
         String sql = "SELECT COUNT(*) AS total, COALESCE(MAX(id), 0) AS upper_id FROM cc_ticket_sample"
             + " WHERE tenant_id = ? AND template_id = ? AND source_key IN (?, ?)"
-            + " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 0";
+            + " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 0 AND source_key NOT LIKE 'SIMPLE:%'";
         when(jdbc.queryForObject(eq(sql), any(RowMapper.class), eq("000000"), eq(8L), eq("301"), eq("XLSX:301")))
             .thenAnswer(call -> call.<RowMapper<?>>getArgument(1).mapRow(row, 0));
         try (var tenant = mockStatic(TenantHelper.class)) {

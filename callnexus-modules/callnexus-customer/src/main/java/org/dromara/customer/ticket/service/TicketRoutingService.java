@@ -12,6 +12,7 @@ import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.event.TicketInternalNoticeEvent;
+import org.dromara.customer.ticket.event.TicketSampleRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.service.WaterDistrictCatalog;
@@ -565,17 +566,61 @@ public class TicketRoutingService {
         return productionSearchText(content, item.callerNumber(), item.accountNo());
     }
 
-    public void captureDispatchedSample(Ticket ticket, String externalDepartmentCode, String departmentName) {
-        if (ticket == null || ticket.getTemplateId() == null || ticket.getTicketStatus() != TicketStatus.OPEN
-            || !formal(ticket.getTicketKind()) || blank(externalDepartmentCode) || !tenant().equals(ticket.getTenantId())) return;
-        var deptIds = jdbc.queryForList("""
-            SELECT DISTINCT d.dept_id FROM cc_ticket_routing_department r
-            JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = r.system_dept_id
-            WHERE r.tenant_id = ? AND r.external_department_code = ? AND d.del_flag = '0' AND d.status = '0'
-            LIMIT 2
-            """, Long.class, ticket.getTenantId(), externalDepartmentCode);
-        captureSample(ticket, "TICKET:" + ticket.getId(), blank(departmentName) ? externalDepartmentCode : departmentName,
-            deptIds.size() == 1 ? deptIds.get(0) : null);
+    @TransactionalEventListener(fallbackExecution = true)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public void onTicketResolved(TicketSampleRequested event) {
+        if (blank(event.tenantId()) || event.ticketId() == null) return;
+        try {
+            TenantHelper.dynamic(event.tenantId(), () -> captureResolvedSample(tickets.selectById(event.ticketId())));
+        } catch (RuntimeException exception) {
+            log.warn("已办结工单回流失败，ticketId={}", event.ticketId(), exception);
+        }
+    }
+
+    void captureResolvedSample(Ticket ticket) {
+        if (ticket == null || ticket.getTemplateId() == null || ticket.getResolvedAt() == null
+            || !tenant().equals(ticket.getTenantId()) || (ticket.getTicketStatus() != TicketStatus.RESOLVED
+            && ticket.getTicketStatus() != TicketStatus.CLOSED)) return;
+        String kind = ticket.getTicketKind();
+        if ("simple".equals(kind) || "feedback".equals(kind)) {
+            captureSample(ticket, "SIMPLE:" + ticket.getId(), "", null);
+            return;
+        }
+        if (!formal(kind)) return;
+        boolean internal = TicketHandlePaths.isInternal(ticket.getHandlePath());
+        String name = ticket.getAssignDeptName();
+        String code = ticket.getAssignDeptCode();
+        if (!internal) {
+            var finalNames = jdbc.queryForList("""
+                SELECT COALESCE(NULLIF(TRIM(sign_dept), ''), TRIM(assign_dept), '')
+                FROM cc_water_ticket_dispatch WHERE tenant_id = ? AND ticket_id = ? AND deleted = 0
+                ORDER BY id DESC LIMIT 1
+                """, String.class, ticket.getTenantId(), ticket.getId());
+            if (!finalNames.isEmpty() && !blank(finalNames.get(0)) && !finalNames.get(0).equals(name)) {
+                name = finalNames.get(0);
+                code = null; // 改派后不沿用原部门编码
+            }
+        }
+        List<Long> ids = List.of();
+        if (!blank(code)) {
+            ids = internal ? jdbc.queryForList("""
+                SELECT dept_id FROM sys_dept WHERE tenant_id = ? AND CAST(dept_id AS CHAR) = ?
+                    AND del_flag = '0' AND status = '0'
+                """, Long.class, ticket.getTenantId(), code)
+                : jdbc.queryForList("""
+                SELECT DISTINCT d.dept_id FROM cc_ticket_routing_department r
+                JOIN sys_dept d ON d.tenant_id = r.tenant_id AND d.dept_id = r.system_dept_id
+                WHERE r.tenant_id = ? AND r.external_department_code = ? AND d.del_flag = '0' AND d.status = '0'
+                LIMIT 2
+                """, Long.class, ticket.getTenantId(), code);
+        }
+        if (ids.isEmpty() && !blank(name)) {
+            ids = jdbc.queryForList("""
+                SELECT dept_id FROM sys_dept WHERE tenant_id = ? AND dept_name = ?
+                    AND del_flag = '0' AND status = '0' LIMIT 2
+                """, Long.class, ticket.getTenantId(), name);
+        }
+        captureSample(ticket, "TICKET:" + ticket.getId(), blank(name) ? code : name, ids.size() == 1 ? ids.get(0) : null);
     }
 
     public String testSample(Long ticketId, String rawCode) {
@@ -613,7 +658,24 @@ public class TicketRoutingService {
         if (content.isBlank()) return false;
         String category = bounded(field(data, item.categoryField()), 64);
         String topic = bounded(field(data, item.topicField()), 64);
-        // Dispatch identifies the department, but does not review labels or approve text for embedding.
+        String department = bounded(departmentName, 128);
+        String region = bounded(routingRegion(item.tenant(), item.templateId(), item.regionField(), field(data, item.regionField())), 128);
+        // 旧派单样本可在办结时纠正；重复回调不改版本，人工编辑、已审核及撤回的样本不覆盖。
+        if (!sourceKey.startsWith("TEST_TICKET:")) {
+            int changed = jdbc.update("""
+                UPDATE cc_ticket_sample SET original_category=?, original_topic=?, original_department=?, region=?,
+                    sample_text=?, category_value=NULLIF(?, ''), topic_value=NULLIF(?, ''), department_id=?, version=version+1
+                WHERE tenant_id=? AND source_key=? AND template_id=? AND category_field=? AND topic_field=?
+                    AND withdrawn=0 AND classification_approved=0 AND department_approved=0
+                    AND NOT EXISTS (SELECT 1 FROM cc_ticket_sample_revision r
+                        WHERE r.tenant_id=cc_ticket_sample.tenant_id AND r.sample_id=cc_ticket_sample.id)
+                    AND NOT (original_category=? AND original_topic=? AND original_department=? AND region=?
+                        AND sample_text=? AND department_id <=> ?)
+                """, category, topic, department, region, content, category, topic, departmentId,
+                item.tenant(), sourceKey, item.templateId(), item.categoryField(), item.topicField(),
+                category, topic, department, region, content, departmentId);
+            if (changed > 0) return true;
+        }
         jdbc.update("""
             INSERT INTO cc_ticket_sample (tenant_id, source_key, template_id, category_field, topic_field,
                 original_category, original_topic, original_department, region, sample_text,
@@ -621,8 +683,7 @@ public class TicketRoutingService {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE id = cc_ticket_sample.id
             """, item.tenant(), sourceKey, item.templateId(), item.categoryField(), item.topicField(),
-            category, topic, bounded(departmentName, 128),
-            bounded(routingRegion(item.tenant(), item.templateId(), item.regionField(), field(data, item.regionField())), 128),
+            category, topic, department, region,
             content, category.isBlank() ? null : category,
             topic.isBlank() ? null : topic, departmentId);
         return true;

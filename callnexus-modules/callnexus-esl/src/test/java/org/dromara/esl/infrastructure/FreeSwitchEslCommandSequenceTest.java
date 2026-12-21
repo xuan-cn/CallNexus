@@ -2,6 +2,7 @@ package org.dromara.esl.infrastructure;
 
 import org.dromara.call.domain.EslEndpoint;
 import org.dromara.common.core.exception.ServiceException;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.BufferedReader;
@@ -13,10 +14,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Tag("dev")
 class FreeSwitchEslCommandSequenceTest {
     @Test
     void usesOneAuthenticationAndSendsCommandsInOrder() throws Exception {
@@ -28,7 +32,31 @@ class FreeSwitchEslCommandSequenceTest {
         assertEquals(List.of("auth test-only", "api setup"), exercise("-ERR invalid parameter"));
     }
 
+    @Test
+    void monitorCallsSupervisorAndDisablesKeypadIntervention() throws Exception {
+        String target = "00000000-0000-4000-8000-000000000002";
+        var commands = exchange("+OK", endpoint -> new FreeSwitchEslCommandGateway().originateMonitor(
+            endpoint, "call-1", "00000000-0000-4000-8000-000000000001", "1001", target, "1002"));
+        assertEquals(2, commands.size());
+        String command = commands.get(1);
+        assertTrue(command.contains("eavesdrop_enable_dtmf=false"));
+        assertTrue(command.contains("user/1001@"));
+        assertTrue(command.endsWith(" &eavesdrop(" + target + ")"));
+    }
+
     private List<String> exercise(String setupReply) throws Exception {
+        return exchange(setupReply, endpoint -> {
+            var gateway = new FreeSwitchEslCommandGateway();
+            var commands = List.of("api setup", "api recognize");
+            if (setupReply.startsWith("-ERR")) {
+                assertThrows(ServiceException.class, () -> gateway.sendRawCommands(endpoint, commands));
+            } else {
+                gateway.sendRawCommands(endpoint, commands);
+            }
+        });
+    }
+
+    private List<String> exchange(String setupReply, Consumer<EslEndpoint> send) throws Exception {
         try (var listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             listener.setSoTimeout(3000);
             var remote = CompletableFuture.supplyAsync(() -> {
@@ -53,14 +81,7 @@ class FreeSwitchEslCommandSequenceTest {
                     throw new AssertionError(ex);
                 }
             });
-            var endpoint = new EslEndpoint(listener.getInetAddress().getHostAddress(), listener.getLocalPort(), "test-only", null);
-            var gateway = new FreeSwitchEslCommandGateway();
-            var commands = List.of("api setup", "api recognize");
-            if (setupReply.startsWith("-ERR")) {
-                assertThrows(ServiceException.class, () -> gateway.sendRawCommands(endpoint, commands));
-            } else {
-                gateway.sendRawCommands(endpoint, commands);
-            }
+            send.accept(new EslEndpoint(listener.getInetAddress().getHostAddress(), listener.getLocalPort(), "test-only", "localhost"));
             return remote.get(5, TimeUnit.SECONDS);
         }
     }

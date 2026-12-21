@@ -76,6 +76,7 @@ public class TicketCallbackService {
     private final DynamicFormSubmissionService formData;
     private final CallSessionMapper calls;
     private final WaterVisitPolicyService waterVisitPolicyService;
+    private final org.springframework.context.ApplicationEventPublisher events;
 
     public Options options(Long ticketId) {
         TicketResponse ticket = tickets.get(ticketId);
@@ -407,6 +408,7 @@ public class TicketCallbackService {
                     .set(Ticket::getVisitStatus, "PENDING"));
                 ticket.setTicketStatus(TicketStatus.RESOLVED);
                 ticket.setResolvedAt(resolvedAt);
+                events.publishEvent(new org.dromara.customer.ticket.event.TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
                 ticket.setVisitMode("AI");
                 ticket.setVisitStatus("PENDING");
                 changed = true;
