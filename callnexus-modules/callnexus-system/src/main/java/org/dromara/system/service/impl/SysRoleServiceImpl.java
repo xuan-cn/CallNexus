@@ -270,9 +270,6 @@ public class SysRoleServiceImpl implements ISysRoleService, RoleService {
         if (CollUtil.isEmpty(roleIds) || LoginHelper.isSuperAdmin()) {
             return;
         }
-        if (roleIds.contains(SystemConstants.SUPER_ADMIN_ID)) {
-            throw new ServiceException("没有权限访问超级管理员角色！");
-        }
         long count = baseMapper.selectRoleCount(roleIds);
         if (count != roleIds.size()) {
             throw new ServiceException("没有权限访问部分角色数据！");
