@@ -21,6 +21,8 @@ public class SkillGroupController {
     @GetMapping
     @SaCheckPermission(value = {
         "callcenter:skill-group:list",
+        "callcenter:customer:query",
+        "callcenter:customer-assignment:list",
         "callcenter:auto-outbound-task:query",
         "callcenter:auto-outbound-task:update"
     }, mode = SaMode.OR)

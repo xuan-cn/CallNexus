@@ -67,7 +67,11 @@ public class WaterOutageService {
                 // 欠费已迁独立台账；「全部」只展示计划/临时通知
                 qw.in(WaterOutageNotice::getTemplateCode, List.of("PLANNED", "TEMPORARY"));
             }
-            if (StringUtils.isNotBlank(query.getStatus())) {
+            if (Boolean.TRUE.equals(query.getExpired()) || "EXPIRED".equalsIgnoreCase(StringUtils.trim(query.getStatus()))) {
+                qw.eq(WaterOutageNotice::getStatus, "ACTIVE")
+                    .isNotNull(WaterOutageNotice::getEndTime)
+                    .lt(WaterOutageNotice::getEndTime, new Date());
+            } else if (StringUtils.isNotBlank(query.getStatus())) {
                 qw.eq(WaterOutageNotice::getStatus, query.getStatus().trim());
             }
             if (StringUtils.isNotBlank(query.getPublishStatus())) {
@@ -134,7 +138,7 @@ public class WaterOutageService {
         if (activateNow) {
             return activate(entity.getId());
         }
-        if ("ACTIVE".equals(entity.getStatus())) {
+        if ("ACTIVE".equals(previousStatus) || "ACTIVE".equals(entity.getStatus())) {
             validateForActivate(require(entity.getId()));
         }
         return toView(require(entity.getId()), true);
@@ -262,15 +266,10 @@ public class WaterOutageService {
         WaterOutageDtos.TemplateRow sample = new WaterOutageDtos.TemplateRow();
         sample.setAccountNo("1011901");
         sample.setAccountName("\u5f20\u4e09");
-        sample.setMeterNo("1403020001");
-        sample.setArrearsMonths("3");
-        sample.setArrearsPeriod("202606-202608");
-        sample.setArrearsAmount("152.08");
         sample.setAddress("10\u680b1\u5355\u51431034\u5ba4");
         sample.setPhone("13800000000");
         sample.setRemark("");
-        // 用 TemplateRow 单列表头导出；ImportRow 多别名仅用于解析，否则 EasyExcel 会写出多层表头
-        ExcelUtil.exportExcel(List.of(sample), "\u505c\u6c34\u6237\u53f7\u5bfc\u5165\u6a21\u677f", WaterOutageDtos.TemplateRow.class, response);
+        ExcelUtil.exportExcel(List.of(sample), "\u505c\u6c34\u901a\u77e5\u6237\u53f7\u5bfc\u5165\u6a21\u677f", WaterOutageDtos.TemplateRow.class, response);
     }
 
     public WaterOutageDtos.ImportResult parseImport(MultipartFile file) {
@@ -298,9 +297,7 @@ public class WaterOutageService {
             String arrearsPeriod = trimToNull(cellByAliases(row, "\u6b20\u8d39\u5468\u671f"));
             BigDecimal arrearsAmount = parseDecimal(cellByAliases(row, "\u6b20\u8d39\u91d1\u989d", "\u6b20\u8d39\u5408\u8ba1"));
             String remark = trimToNull(cellByAliases(row, "\u5907\u6ce8"));
-            if (no == null || name == null || meterNo == null || address == null || phone == null
-                || arrearsMonths == null || arrearsPeriod == null || arrearsAmount == null
-                || !seen.add(no)) {
+            if (no == null || !seen.add(no)) {
                 result.setSkippedCount(result.getSkippedCount() + 1);
                 continue;
             }
@@ -392,8 +389,8 @@ public class WaterOutageService {
         if (!EDITABLE.contains(entity.getStatus())) {
             throw new ServiceException("\u5f53\u524d\u72b6\u6001\u4e0d\u53ef\u5bfc\u5165\u6237\u53f7");
         }
-        if (!"ARREARS".equals(entity.getTemplateCode()) && !"PLANNED".equals(entity.getTemplateCode())) {
-            throw new ServiceException("\u4ec5\u6b20\u8d39/\u8ba1\u5212\u505c\u6c34\u53ef\u5bfc\u5165\u6237\u53f7");
+        if (!"PLANNED".equals(entity.getTemplateCode()) && !"TEMPORARY".equals(entity.getTemplateCode())) {
+            throw new ServiceException("\u4ec5\u8ba1\u5212/\u4e34\u65f6\u505c\u6c34\u53ef\u5bfc\u5165\u6237\u53f7");
         }
         WaterOutageDtos.ImportResult parsed = parseImport(file);
         replaceAccounts(id, parsed.getAccounts());
@@ -447,7 +444,7 @@ public class WaterOutageService {
             if (notice != null
                 && !"ARREARS".equals(notice.getTemplateCode())
                 && "ACTIVE".equals(notice.getStatus())
-                && inEffectWindow(notice)) {
+                && started(notice)) {
                 return toOutageResult(notice, no);
             }
         }
@@ -458,7 +455,7 @@ public class WaterOutageService {
             .orderByDesc(WaterOutageNotice::getId)
             .last("LIMIT 10"));
         for (WaterOutageNotice notice : scoped) {
-            if (inEffectWindow(notice) && StringUtils.isNotBlank(notice.getImpactScope())) {
+            if (started(notice) && StringUtils.isNotBlank(notice.getImpactScope())) {
                 return toOutageResult(notice, no);
             }
         }
@@ -544,6 +541,9 @@ public class WaterOutageService {
         if ("PLANNED".equals(entity.getTemplateCode()) && !StringUtils.isNotBlank(entity.getImpactScope())
             && !StringUtils.isNotBlank(entity.getGeomJson())) {
             throw new ServiceException("\u8ba1\u5212\u505c\u6c34\u9700\u8981\u5f71\u54cd\u8303\u56f4\u6216\u5730\u56fe\u51e0\u4f55");
+        }
+        if ("PLANNED".equals(entity.getTemplateCode()) && countAccounts(entity.getId()) <= 0) {
+            throw new ServiceException("\u8ba1\u5212\u505c\u6c34\u751f\u6548\u524d\u9700\u8981\u6237\u53f7\u540d\u5355");
         }
         if ("TEMPORARY".equals(entity.getTemplateCode()) && !StringUtils.isNotBlank(entity.getSubTemplate())) {
             throw new ServiceException("\u4e34\u65f6\u505c\u6c34\u9700\u8981\u5b50\u6a21\u677f");
@@ -642,9 +642,14 @@ public class WaterOutageService {
             && "ACTIVE".equals(entity.getStatus())
             && !"PUBLISHED".equals(entity.getPublishStatus()));
         view.setStatus(entity.getStatus());
-        view.setStatusLabel(statusLabel(entity.getStatus()));
+        boolean expired = isExpired(entity);
+        view.setExpired(expired);
+        view.setStatusLabel(expired ? "\u5df2\u5230\u671f" : statusLabel(entity.getStatus()));
         view.setExtra(readMap(entity.getExtraJson()));
         view.setAccountCount(entity.getAccountCount() == null ? 0 : entity.getAccountCount());
+        view.setAccountsIncomplete("TEMPORARY".equals(entity.getTemplateCode())
+            && "ACTIVE".equals(entity.getStatus())
+            && (entity.getAccountCount() == null || entity.getAccountCount() <= 0));
         view.setCreateTime(formatDate(entity.getCreateTime()));
         view.setUpdateTime(formatDate(entity.getUpdateTime()));
         if (withAccounts) {
@@ -665,6 +670,9 @@ public class WaterOutageService {
                 return item;
             }).toList());
             view.setAccountCount(view.getAccounts().size());
+            view.setAccountsIncomplete("TEMPORARY".equals(entity.getTemplateCode())
+                && "ACTIVE".equals(entity.getStatus())
+                && view.getAccounts().isEmpty());
         }
         return view;
     }
@@ -739,15 +747,26 @@ public class WaterOutageService {
         };
     }
 
-    private boolean inEffectWindow(WaterOutageNotice notice) {
+    /** 已开始且尚未人工通水/作废，即仍按停水处理；预计恢复时间已过也不自动结束。 */
+    private boolean started(WaterOutageNotice notice) {
         Date now = new Date();
-        if (notice.getStartTime() != null && notice.getStartTime().after(now)) {
-            return false;
+        return notice.getStartTime() == null || !notice.getStartTime().after(now);
+    }
+
+    private boolean isExpired(WaterOutageNotice notice) {
+        return notice != null
+            && "ACTIVE".equals(notice.getStatus())
+            && notice.getEndTime() != null
+            && notice.getEndTime().before(new Date());
+    }
+
+    private long countAccounts(Long noticeId) {
+        if (noticeId == null) {
+            return 0;
         }
-        if (notice.getEndTime() != null && notice.getEndTime().before(now)) {
-            return false;
-        }
-        return true;
+        Long cnt = accountMapper.selectCount(Wrappers.<WaterOutageAccount>lambdaQuery()
+            .eq(WaterOutageAccount::getNoticeId, noticeId));
+        return cnt == null ? 0 : cnt;
     }
 
     private String resolveOutageMapUrl() {

@@ -1,6 +1,8 @@
 package org.dromara.system.controller.callcenter;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
+import cn.dev33.satoken.stp.StpUtil;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -24,8 +26,17 @@ public class CallCenterConfigController {
     }
 
     @GetMapping("/groups/{groupCode}")
-    @SaCheckPermission("callcenter:config:query")
+    @SaCheckPermission(value = {
+        "callcenter:config:query",
+        "callcenter:voicemail:list",
+        "callcenter:voicemail:query",
+        "callcenter:voicemail-box:create",
+        "callcenter:voicemail-box:update"
+    }, mode = SaMode.OR)
     public R<CallCenterConfigGroupResponse> group(@PathVariable String groupCode) {
+        if (!"VOICEMAIL".equalsIgnoreCase(groupCode)) {
+            StpUtil.checkPermission("callcenter:config:query");
+        }
         return R.ok(service.getGroup(groupCode));
     }
 

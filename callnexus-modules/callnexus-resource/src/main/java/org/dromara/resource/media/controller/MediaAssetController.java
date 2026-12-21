@@ -1,6 +1,7 @@
 package org.dromara.resource.media.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -31,7 +32,13 @@ public class MediaAssetController {
     private final MediaAssetApplicationService applicationService;
 
     @GetMapping
-    @SaCheckPermission("callcenter:media-asset:list")
+    @SaCheckPermission(value = {
+        "callcenter:media-asset:list",
+        "callcenter:voicemail:list",
+        "callcenter:voicemail:query",
+        "callcenter:voicemail-box:create",
+        "callcenter:voicemail-box:update"
+    }, mode = SaMode.OR)
     public TableDataInfo<MediaAssetResponse> page(MediaAssetPageQuery query, PageQuery pageQuery) {
         return applicationService.page(query, pageQuery);
     }

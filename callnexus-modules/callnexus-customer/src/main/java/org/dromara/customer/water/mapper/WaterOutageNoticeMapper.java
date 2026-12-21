@@ -14,7 +14,7 @@ public interface WaterOutageNoticeMapper extends BaseMapperPlus<WaterOutageNotic
         WHERE l.tenant_id = #{tenantId} AND l.lookup_name = #{location}
           AND n.deleted = 0 AND n.status = 'ACTIVE' AND n.visibility = 'EXTERNAL'
           AND n.publish_status = 'PUBLISHED' AND n.template_code IN ('PLANNED', 'TEMPORARY')
-          AND n.start_time <= CURRENT_TIMESTAMP AND (n.end_time IS NULL OR n.end_time >= CURRENT_TIMESTAMP)
+          AND n.start_time <= CURRENT_TIMESTAMP
           AND NULLIF(TRIM(n.announce_body), '') IS NOT NULL
         """;
 
@@ -31,7 +31,7 @@ public interface WaterOutageNoticeMapper extends BaseMapperPlus<WaterOutageNotic
         FROM cc_water_outage_notice n
         WHERE n.tenant_id = #{tenantId} AND n.deleted = 0 AND n.status = 'ACTIVE'
           AND n.visibility = 'EXTERNAL' AND n.publish_status = 'PUBLISHED'
-          AND n.start_time <= CURRENT_TIMESTAMP AND (n.end_time IS NULL OR n.end_time >= CURRENT_TIMESTAMP)
+          AND n.start_time <= CURRENT_TIMESTAMP
           AND EXISTS (
               SELECT 1 FROM cc_water_outage_account a
               WHERE a.tenant_id = #{tenantId} AND a.deleted = 0 AND a.notice_id = n.id AND a.account_no = #{accountNo}

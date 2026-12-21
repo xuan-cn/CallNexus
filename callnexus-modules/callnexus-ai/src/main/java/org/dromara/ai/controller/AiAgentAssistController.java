@@ -1,6 +1,7 @@
 package org.dromara.ai.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -33,13 +34,13 @@ public class AiAgentAssistController {
     private final AiAgentAssistStreamService streamService;
 
     @GetMapping
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public R<AiAgentAssistDetailResponse> detail(@PathVariable String businessCallId) {
         return R.ok(service.detail(businessCallId));
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public SseEmitter stream(@PathVariable String businessCallId, HttpServletResponse response) {
         response.setHeader("Cache-Control", "no-cache");
         response.setHeader("X-Accel-Buffering", "no");
@@ -47,20 +48,20 @@ public class AiAgentAssistController {
     }
 
     @PostMapping("/suggestions/{suggestionId}/regenerate")
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public R<Void> regenerate(@PathVariable String businessCallId, @PathVariable Long suggestionId) {
         service.regenerate(businessCallId, suggestionId);
         return R.ok();
     }
 
     @PostMapping("/ticket-drafts/generate")
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public R<AiTicketDraftResponse> generateTicketDraft(@PathVariable String businessCallId) {
         return R.ok(service.generateTicketDraft(businessCallId));
     }
 
     @PostMapping("/customer-summary")
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public R<AiAgentAssistCustomerSummaryResponse> summarizeCustomer(
         @PathVariable String businessCallId,
         @Valid @RequestBody AiAgentAssistCustomerSummaryRequest request) {
@@ -68,14 +69,14 @@ public class AiAgentAssistController {
     }
 
     @PostMapping("/ticket-drafts/{draftId}/approve")
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public R<Long> approveTicketDraft(@PathVariable String businessCallId, @PathVariable Long draftId,
                                       @RequestParam Integer version) {
         return R.ok(service.approveTicketDraft(businessCallId, draftId, version));
     }
 
     @PutMapping("/ticket-drafts/{draftId}")
-    @SaCheckPermission("callcenter:customer:query")
+    @SaCheckPermission(value = {"callcenter:customer:query", "callcenter:ticket:create"}, mode = SaMode.OR)
     public R<AiTicketDraftResponse> updateTicketDraft(@PathVariable String businessCallId,
                                                        @PathVariable Long draftId,
                                                        @Valid @RequestBody AiTicketDraftUpdateRequest request) {

@@ -1,6 +1,7 @@
 package org.dromara.resource.node.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -28,7 +29,15 @@ public class FreeSwitchNodeController {
     private final FreeSwitchNodeApplicationService applicationService;
 
     @GetMapping
-    @SaCheckPermission("callcenter:freeswitch-node:list")
+    @SaCheckPermission(value = {
+        "callcenter:freeswitch-node:list",
+        "callcenter:sip-account:list",
+        "callcenter:sip-account:create",
+        "callcenter:sip-account:update",
+        "callcenter:skill-group:list",
+        "callcenter:auto-outbound-task:list",
+        "callcenter:auto-outbound-task:query"
+    }, mode = SaMode.OR)
     public TableDataInfo<FreeSwitchNodeResponse> page(FreeSwitchNodePageQuery query, PageQuery pageQuery) {
         return applicationService.page(query, pageQuery);
     }

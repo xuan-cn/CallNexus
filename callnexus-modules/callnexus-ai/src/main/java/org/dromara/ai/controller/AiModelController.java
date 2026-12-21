@@ -1,6 +1,7 @@
 package org.dromara.ai.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.request.*;
@@ -50,7 +51,17 @@ public class AiModelController {
     }
 
     @GetMapping("/models")
-    @SaCheckPermission("callcenter:ai-model:list")
+    @SaCheckPermission(value = {
+        "callcenter:ai-model:list",
+        "callcenter:ai-knowledge:list",
+        "callcenter:ai-knowledge:query",
+        "callcenter:ai-knowledge:create",
+        "callcenter:ai-knowledge:update",
+        "callcenter:ai-agent:list",
+        "callcenter:ai-agent:query",
+        "callcenter:ai-agent:create",
+        "callcenter:ai-agent:update"
+    }, mode = SaMode.OR)
     public R<List<AiModelResponse>> models(@RequestParam(required = false) String capability) {
         return R.ok(service.models(capability));
     }

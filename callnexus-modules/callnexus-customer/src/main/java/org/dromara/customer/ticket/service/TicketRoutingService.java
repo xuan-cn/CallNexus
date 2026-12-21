@@ -814,6 +814,55 @@ public class TicketRoutingService {
             .sorted(Comparator.comparingInt(Candidate::score).reversed().thenComparing(Candidate::code)).toList();
     }
 
+    /** Agent preview: same sample ranking as ticket routing, no manage permission required. */
+    public PreviewResult preview(PreviewRequest request) {
+        if (request == null || request.templateId() == null) {
+            return PreviewResult.empty("请选择工单模板");
+        }
+        var template = templates.selectById(request.templateId());
+        if (template == null || !tenant().equals(template.getTenantId()) || template.getBusinessType() != FormBusinessType.TICKET
+            || !Boolean.TRUE.equals(template.getEnabled())) {
+            return PreviewResult.empty("工单模板不可用");
+        }
+        Policy policy = policies().stream()
+            .filter(item -> item.templateId().equals(request.templateId().toString()) && item.enabled())
+            .findFirst()
+            .orElse(null);
+        if (policy == null) {
+            return PreviewResult.empty("该模板未启用转派推荐");
+        }
+        String topic = clip(request.topic(), 64);
+        String category = clip(request.category(), 64);
+        String text = productionSearchText(clip(request.text(), 1500), null, null);
+        if (topic.isBlank() || text.isBlank()) {
+            return PreviewResult.empty("请填写业务主题和问题描述后再推荐");
+        }
+        if (policy.categoryValues() != null && !policy.categoryValues().isEmpty()
+            && !category.isBlank() && !policy.categoryValues().contains(category)) {
+            return PreviewResult.empty("当前工单类别不在推荐范围内");
+        }
+        String region = routingRegion(tenant(), request.templateId(), policy.regionField(), clip(request.region(), 128));
+        var departmentRows = departments();
+        var analysis = analyzeSamples(departmentRows, request.templateId(), text, category, topic, region, policy.topicField());
+        Recommendation recommendation = analysis.recommendation();
+        if (recommendation.code() == null) {
+            return new PreviewResult(null, null, null, recommendation.reason(), recommendation.candidates());
+        }
+        Department hit = departmentRows.stream()
+            .filter(item -> recommendation.code().equals(item.code()) && item.available())
+            .findFirst()
+            .orElse(null);
+        if (hit == null) {
+            return PreviewResult.empty("推荐部门已停用，请手动选择");
+        }
+        Double similarity = recommendation.candidates().isEmpty() ? null : recommendation.candidates().get(0).sampleSimilarity();
+        String reason = recommendation.reason();
+        if (similarity != null) {
+            reason = reason + "（相似度 " + Math.round(similarity * 100) + "%）";
+        }
+        return new PreviewResult(hit.code(), hit.systemDeptId(), hit.name(), reason, recommendation.candidates());
+    }
+
     public TrialResult trial(TrialRequest request) {
         if (request.templateId() == null) throw new ServiceException("请选择工单模板");
         var template = templates.selectById(request.templateId());
@@ -864,6 +913,11 @@ public class TicketRoutingService {
         return identifier(value, label);
     }
 
+    private static String clip(String raw, int max) {
+        String value = raw == null ? "" : raw.trim();
+        return value.length() > max ? value.substring(0, max) : value;
+    }
+
     private static String bounded(String raw, int max) {
         String value = raw == null ? "" : raw.trim();
         if (value.length() > max) throw new ServiceException("配置内容超出允许长度");
@@ -903,6 +957,12 @@ public class TicketRoutingService {
     }
     public record TrialRequest(Long templateId, String category, String topic, String region, String text, boolean dataReviewed) { }
     public record TrialResult(Recommendation rules, Recommendation combined, String searchStatus, List<TicketSampleIndexService.Evidence> samples) { }
+    public record PreviewRequest(Long templateId, String category, String topic, String region, String text) { }
+    public record PreviewResult(String recommendedCode, String systemDeptId, String deptName, String reason, List<Candidate> candidates) {
+        static PreviewResult empty(String reason) {
+            return new PreviewResult(null, null, null, reason, List.of());
+        }
+    }
     private record Pending(String tenant, Long ticketId, String topicField, String regionField, Long templateId,
                            String categoryField, String callReason, String callerNumber, String accountNo) { }
 
