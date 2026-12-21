@@ -19,6 +19,8 @@ public final class WaterOutageDtos {
         private String status;
         private String keyword;
         private String publishStatus;
+        /** true=仅已到期且尚未通水 */
+        private Boolean expired;
     }
 
     @Data
@@ -82,6 +84,10 @@ public final class WaterOutageDtos {
         private Boolean canPublish;
         private String status;
         private String statusLabel;
+        /** 生效中且预计恢复时间已过，仍待人工通水 */
+        private Boolean expired;
+        /** 临时停水生效中但尚未维护户号 */
+        private Boolean accountsIncomplete;
         private Map<String, Object> extra;
         private Integer accountCount;
         private List<AccountItem> accounts = new ArrayList<>();
@@ -90,25 +96,17 @@ public final class WaterOutageDtos {
     }
 
     /**
-     * 下载模板用：单行表头（* 为必填；备注可选）。
+     * 计划/临时停水通知户号模板：单行表头，仅户号必填。
      */
     @Data
     public static class TemplateRow {
         @ExcelProperty("\u6237\u53f7*")
         private String accountNo;
-        @ExcelProperty("\u7528\u6237\u59d3\u540d*")
+        @ExcelProperty("\u6237\u540d")
         private String accountName;
-        @ExcelProperty("\u6c34\u8868\u7f16\u53f7*")
-        private String meterNo;
-        @ExcelProperty("\u6b20\u8d39\u6708\u4efd*")
-        private String arrearsMonths;
-        @ExcelProperty("\u6b20\u8d39\u5468\u671f*")
-        private String arrearsPeriod;
-        @ExcelProperty("\u6b20\u8d39\u91d1\u989d*")
-        private String arrearsAmount;
-        @ExcelProperty("\u7528\u6237\u5730\u5740*")
+        @ExcelProperty("\u5730\u5740")
         private String address;
-        @ExcelProperty("\u8054\u7cfb\u7535\u8bdd*")
+        @ExcelProperty("\u8054\u7cfb\u7535\u8bdd")
         private String phone;
         @ExcelProperty("\u5907\u6ce8")
         private String remark;
