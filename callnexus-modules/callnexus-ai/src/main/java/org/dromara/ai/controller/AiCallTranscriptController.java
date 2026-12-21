@@ -1,6 +1,7 @@
 package org.dromara.ai.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.response.AiCallTranscriptResponse;
@@ -25,19 +26,31 @@ public class AiCallTranscriptController {
 
     /** 按业务通话聚合 AI+人工全部转写句子（正式历史/详情优先用这个） */
     @GetMapping("/by-business/{businessCallId}")
-    @SaCheckPermission("callcenter:ai-speech:list")
+    @SaCheckPermission(value = {
+        "callcenter:ai-speech:list",
+        "callcenter:call-record:list",
+        "callcenter:call-record:query"
+    }, mode = SaMode.OR)
     public AiCallTranscriptResponse getByBusinessCallId(@PathVariable String businessCallId) {
         return service.callTranscriptByBusinessCallId(businessCallId);
     }
 
     @GetMapping("/{callSessionId}")
-    @SaCheckPermission("callcenter:ai-speech:list")
+    @SaCheckPermission(value = {
+        "callcenter:ai-speech:list",
+        "callcenter:call-record:list",
+        "callcenter:call-record:query"
+    }, mode = SaMode.OR)
     public AiCallTranscriptResponse get(@PathVariable Long callSessionId) {
         return service.callTranscript(callSessionId);
     }
 
     @GetMapping(value = "/{callSessionId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    @SaCheckPermission("callcenter:ai-speech:list")
+    @SaCheckPermission(value = {
+        "callcenter:ai-speech:list",
+        "callcenter:call-record:list",
+        "callcenter:call-record:query"
+    }, mode = SaMode.OR)
     public SseEmitter stream(@PathVariable Long callSessionId, HttpServletResponse response) {
         response.setHeader("Cache-Control", "no-cache");
         response.setHeader("X-Accel-Buffering", "no");

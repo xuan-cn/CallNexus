@@ -1,6 +1,7 @@
 package org.dromara.resource.outboundline.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -30,7 +31,13 @@ public class OutboundLinePolicyController {
     private final OutboundLinePolicyService service;
 
     @GetMapping
-    @SaCheckPermission("callcenter:outbound-line-policy:list")
+    @SaCheckPermission(value = {
+        "callcenter:outbound-line-policy:list",
+        "callcenter:skill-group:list",
+        "callcenter:skill-group:query",
+        "callcenter:auto-outbound-task:list",
+        "callcenter:auto-outbound-task:query"
+    }, mode = SaMode.OR)
     public TableDataInfo<OutboundLinePolicyResponse> page(OutboundLinePolicyPageQuery query, PageQuery pageQuery) {
         return service.page(query, pageQuery);
     }
@@ -62,19 +69,29 @@ public class OutboundLinePolicyController {
     }
 
     @GetMapping("/skill-group-bindings")
-    @SaCheckPermission("callcenter:outbound-line-policy:query")
+    @SaCheckPermission(value = {
+        "callcenter:outbound-line-policy:query",
+        "callcenter:skill-group:list",
+        "callcenter:skill-group:query"
+    }, mode = SaMode.OR)
     public R<List<SkillGroupOutboundPolicyResponse>> listSkillGroupBindings(Long skillGroupId) {
         return R.ok(service.listSkillGroupPolicies(skillGroupId));
     }
 
     @PostMapping("/skill-group-bindings")
-    @SaCheckPermission("callcenter:outbound-line-policy:update")
+    @SaCheckPermission(value = {
+        "callcenter:outbound-line-policy:update",
+        "callcenter:skill-group:update"
+    }, mode = SaMode.OR)
     public R<Long> saveSkillGroupBinding(@Valid @RequestBody SkillGroupOutboundPolicyRequest request) {
         return R.ok(service.saveSkillGroupPolicy(request));
     }
 
     @DeleteMapping("/skill-group-bindings/{id}")
-    @SaCheckPermission("callcenter:outbound-line-policy:update")
+    @SaCheckPermission(value = {
+        "callcenter:outbound-line-policy:update",
+        "callcenter:skill-group:update"
+    }, mode = SaMode.OR)
     public R<Void> deleteSkillGroupBinding(@PathVariable Long id) {
         service.deleteSkillGroupPolicy(id);
         return R.ok();

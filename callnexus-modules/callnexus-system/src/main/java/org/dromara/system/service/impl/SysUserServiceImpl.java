@@ -73,6 +73,7 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
         Map<String, Object> params = user.getParams();
         QueryWrapper<SysUser> wrapper = Wrappers.query();
         wrapper.eq("u.del_flag", SystemConstants.NORMAL)
+            .ne(!LoginHelper.isSuperAdmin(), "u.user_id", SystemConstants.SUPER_ADMIN_ID)
             .like(StringUtils.isNotBlank(user.getUserName()), "u.user_name", user.getUserName())
             .like(StringUtils.isNotBlank(user.getNickName()), "u.nick_name", user.getNickName())
             .eq(StringUtils.isNotBlank(user.getStatus()), "u.status", user.getStatus())
@@ -105,6 +106,9 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
         if (StringUtils.isNotBlank(user.getExcludeUserIds())) {
             wrapper.notIn(SysUser::getUserId, StringUtils.splitTo(user.getExcludeUserIds(), Convert::toLong));
         }
+        if (!LoginHelper.isSuperAdmin()) {
+            wrapper.ne(SysUser::getUserId, SystemConstants.SUPER_ADMIN_ID);
+        }
         return wrapper;
     }
 
@@ -118,6 +122,7 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
     public TableDataInfo<SysUserVo> selectAllocatedList(SysUserBo user, PageQuery pageQuery) {
         QueryWrapper<SysUser> wrapper = Wrappers.query();
         wrapper.eq("u.del_flag", SystemConstants.NORMAL)
+            .ne(!LoginHelper.isSuperAdmin(), "u.user_id", SystemConstants.SUPER_ADMIN_ID)
             .eq(ObjectUtil.isNotNull(user.getRoleId()), "r.role_id", user.getRoleId())
             .like(StringUtils.isNotBlank(user.getUserName()), "u.user_name", user.getUserName())
             .eq(StringUtils.isNotBlank(user.getStatus()), "u.status", user.getStatus())
@@ -138,6 +143,7 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
         List<Long> userIds = userRoleMapper.selectUserIdsByRoleId(user.getRoleId());
         QueryWrapper<SysUser> wrapper = Wrappers.query();
         wrapper.eq("u.del_flag", SystemConstants.NORMAL)
+            .ne(!LoginHelper.isSuperAdmin(), "u.user_id", SystemConstants.SUPER_ADMIN_ID)
             .and(w -> w.ne("r.role_id", user.getRoleId()).or().isNull("r.role_id"))
             .notIn(CollUtil.isNotEmpty(userIds), "u.user_id", userIds)
             .like(StringUtils.isNotBlank(user.getUserName()), "u.user_name", user.getUserName())
@@ -198,6 +204,7 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
             .select(SysUser::getUserId, SysUser::getUserName, SysUser::getNickName)
             .eq(SysUser::getStatus, SystemConstants.NORMAL)
             .eq(ObjectUtil.isNotNull(deptId), SysUser::getDeptId, deptId)
+            .ne(!LoginHelper.isSuperAdmin(), SysUser::getUserId, SystemConstants.SUPER_ADMIN_ID)
             .in(CollUtil.isNotEmpty(userIds), SysUser::getUserId, userIds));
     }
 
@@ -295,6 +302,9 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
         }
         if (LoginHelper.isSuperAdmin()) {
             return;
+        }
+        if (LoginHelper.isSuperAdmin(userId)) {
+            throw new ServiceException("没有权限访问超级管理员用户！");
         }
         if (baseMapper.countUserById(userId) == 0) {
             throw new ServiceException("没有权限访问用户数据！");
@@ -580,6 +590,7 @@ public class SysUserServiceImpl implements ISysUserService, UserService {
     public List<SysUserVo> selectUserListByDept(Long deptId) {
         LambdaQueryWrapper<SysUser> lqw = Wrappers.lambdaQuery();
         lqw.eq(SysUser::getDeptId, deptId);
+        lqw.ne(!LoginHelper.isSuperAdmin(), SysUser::getUserId, SystemConstants.SUPER_ADMIN_ID);
         lqw.orderByAsc(SysUser::getUserId);
         return baseMapper.selectVoList(lqw);
     }

@@ -1,6 +1,7 @@
 package org.dromara.resource.phone.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -27,7 +28,14 @@ public class PhoneNumberController {
     private final PhoneNumberApplicationService applicationService;
 
     @GetMapping
-    @SaCheckPermission("callcenter:phone-number:list")
+    @SaCheckPermission(value = {
+        "callcenter:phone-number:list",
+        "callcenter:agent:list",
+        "callcenter:agent:create",
+        "callcenter:agent:update",
+        "callcenter:auto-outbound-task:list",
+        "callcenter:auto-outbound-task:query"
+    }, mode = SaMode.OR)
     public TableDataInfo<PhoneNumberResponse> page(PhoneNumberPageQuery query, PageQuery pageQuery) {
         return applicationService.page(query, pageQuery);
     }

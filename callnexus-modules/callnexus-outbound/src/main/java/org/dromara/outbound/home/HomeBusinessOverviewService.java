@@ -9,6 +9,7 @@ import org.dromara.call.domain.VoiceMailMessage;
 import org.dromara.call.mapper.CallSessionMapper;
 import org.dromara.call.mapper.VoiceMailMessageMapper;
 import org.dromara.common.core.utils.StringUtils;
+import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.customer.customer.domain.Customer;
 import org.dromara.customer.customer.domain.CustomerAssignment;
 import org.dromara.customer.customer.mapper.CustomerAssignmentMapper;
@@ -28,6 +29,8 @@ import org.dromara.outbound.mapper.OutboundMemberMapper;
 import org.dromara.outbound.service.AutoOutboundTaskService;
 import org.dromara.outbound.service.OutboundTaskService;
 import org.dromara.outbound.service.impl.TicketCallbackService;
+import org.dromara.system.domain.vo.SysMenuVo;
+import org.dromara.system.service.ISysMenuService;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
@@ -60,6 +63,7 @@ public class HomeBusinessOverviewService {
     private final OutboundMemberMapper outboundMemberMapper;
     private final OutboundTaskService outboundTaskService;
     private final AutoOutboundTaskService autoOutboundTaskService;
+    private final ISysMenuService menuService;
 
     /** 首页「工单·按节点」展示顺序（与正式工单列表筛选项一致） */
     private static final List<String> HOME_TICKET_NODES = List.of(
@@ -87,13 +91,60 @@ public class HomeBusinessOverviewService {
         Date rangeEndDate = Date.from(rangeEndExclusive.atZone(zone).toInstant());
 
         HomeBusinessOverviewResponse response = new HomeBusinessOverviewResponse();
-        fillCustomer(response, rangeStartDate, rangeEndDate);
-        fillTicket(response, rangeStartDate, rangeEndDate);
-        fillCall(response, rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate);
-        fillAi(response, rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate);
-        fillOutboundTasks(response);
-        fillVoicemail(response);
+        HomeMenuScope scope = resolveMenuScope();
+        if (scope.ticket()) {
+            fillTicket(response, rangeStartDate, rangeEndDate);
+        }
+        if (scope.callRecord()) {
+            fillCall(response, rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate);
+        }
+        if (scope.callRecord() || scope.aiDraft()) {
+            fillAi(response, rangeStart, rangeEndExclusive, rangeStartDate, rangeEndDate);
+            if (!scope.callRecord()) {
+                response.setAiAnswerCount(0);
+                response.setAiTransferCount(0);
+            }
+        }
         return response;
+    }
+
+    /**
+     * 首页数据跟当前账号菜单走：没授权的业务块不汇总。
+     * 工单菜单权限标识为空，所以按菜单 path 判断，而不是 perms。
+     */
+    private HomeMenuScope resolveMenuScope() {
+        Long userId = LoginHelper.getUserId();
+        List<SysMenuVo> menus = menuService.selectMenuList(userId);
+        boolean ticket = false;
+        boolean callRecord = false;
+        boolean aiDraft = false;
+        if (menus != null) {
+            for (SysMenuVo menu : menus) {
+                if (menu == null || !"C".equals(menu.getMenuType()) || !"0".equals(menu.getStatus())) {
+                    continue;
+                }
+                String path = menu.getPath() == null ? "" : menu.getPath().trim();
+                String component = menu.getComponent() == null ? "" : menu.getComponent().trim();
+                if ("callcenter/ticket/index".equals(component)
+                    && ("ticket".equals(path)
+                    || "ticket-simple".equals(path)
+                    || "ticket-all".equals(path)
+                    || "ticket-internal".equals(path)
+                    || "ticket-gov".equals(path))) {
+                    ticket = true;
+                }
+                if ("ticket-ai-drafts".equals(path) && "callcenter/ticket/index".equals(component)) {
+                    aiDraft = true;
+                }
+                if ("call-record".equals(path) && "callcenter/call-record/index".equals(component)) {
+                    callRecord = true;
+                }
+            }
+        }
+        return new HomeMenuScope(ticket, callRecord, aiDraft);
+    }
+
+    private record HomeMenuScope(boolean ticket, boolean callRecord, boolean aiDraft) {
     }
 
     private void fillCustomer(HomeBusinessOverviewResponse response, Date rangeStart, Date rangeEnd) {

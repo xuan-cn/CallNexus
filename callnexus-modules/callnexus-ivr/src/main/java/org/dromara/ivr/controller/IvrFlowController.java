@@ -1,6 +1,7 @@
 package org.dromara.ivr.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -21,7 +22,11 @@ public class IvrFlowController {
     private final IvrFlowService service;
 
     @GetMapping
-    @SaCheckPermission("callcenter:ivr-flow:list")
+    @SaCheckPermission(value = {
+        "callcenter:ivr-flow:list",
+        "callcenter:auto-outbound-task:list",
+        "callcenter:auto-outbound-task:query"
+    }, mode = SaMode.OR)
     public R<List<IvrFlowResponse>> list() {
         return R.ok(service.list());
     }

@@ -23,6 +23,9 @@ public class AgentController {
     @GetMapping
     @SaCheckPermission(value = {
         "callcenter:agent:list",
+        "callcenter:skill-group:list",
+        "callcenter:skill-group:query",
+        "callcenter:customer-assignment:list",
         "callcenter:auto-outbound-task:query",
         "callcenter:auto-outbound-task:update"
     }, mode = SaMode.OR)

@@ -36,7 +36,14 @@ public class AiAgentController {
     private final AiAgentBusinessCapabilityService businessCapabilities;
 
     @GetMapping("/agents")
-    @SaCheckPermission("callcenter:ai-agent:list")
+    @SaCheckPermission(value = {
+        "callcenter:ai-agent:list",
+        "callcenter:skill-group:list",
+        "callcenter:skill-group:query",
+        "callcenter:auto-outbound-task:list",
+        "callcenter:auto-outbound-task:query",
+        "callcenter:water:biz-config"
+    }, mode = SaMode.OR)
     public R<List<AiAgentResponse>> agents() {
         return R.ok(service.agents());
     }

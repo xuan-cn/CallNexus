@@ -1,6 +1,7 @@
 package org.dromara.ai.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.ai.domain.request.AiSpeechTemplateRequest;
@@ -18,7 +19,12 @@ public class AiSpeechTemplateController {
     private final AiSpeechApplicationService service;
 
     @GetMapping
-    @SaCheckPermission("callcenter:ai-speech:list")
+    @SaCheckPermission(value = {
+        "callcenter:ai-speech:list",
+        "callcenter:agent:list",
+        "callcenter:agent:query",
+        "callcenter:agent:update"
+    }, mode = SaMode.OR)
     public R<List<AiSpeechTemplateResponse>> list() {
         return R.ok(service.templates());
     }

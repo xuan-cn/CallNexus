@@ -41,12 +41,9 @@ public class TicketClaimService {
             && !claimHolderInAssignDepartment(ticket)) {
             return forceClaim(ticket, userId);
         }
+        // Page-enter claim: occupied by someone else is a view-only result, not a failure.
         if (ticket.getClaimUserId() != null && !ticket.getClaimUserId().equals(userId)) {
-            String who = StringUtils.hasText(ticket.getClaimUserName())
-                ? ticket.getClaimUserName()
-                : "\u5176\u4ed6\u5750\u5e2d";
-            throw new ServiceException(
-                "\u5de5\u5355\u5df2\u88ab\u300c" + who + "\u300d\u8ba4\u9886\u5904\u7406\uff0c\u60a8\u5f53\u524d\u4e3a\u53ea\u8bfb");
+            return ticket;
         }
         return forceClaim(ticket, userId);
     }

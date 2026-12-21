@@ -88,6 +88,9 @@ public class SysRoleServiceImpl implements ISysRoleService, RoleService {
             .between(params.get("beginTime") != null && params.get("endTime") != null,
                 SysRole::getCreateTime, params.get("beginTime"), params.get("endTime"))
             .orderByAsc(SysRole::getRoleSort).orderByAsc(SysRole::getCreateTime);
+        if (!LoginHelper.isSuperAdmin()) {
+            wrapper.ne(SysRole::getRoleId, SystemConstants.SUPER_ADMIN_ID);
+        }
         return wrapper;
     }
 
@@ -266,6 +269,9 @@ public class SysRoleServiceImpl implements ISysRoleService, RoleService {
     public void checkRoleDataScope(List<Long> roleIds) {
         if (CollUtil.isEmpty(roleIds) || LoginHelper.isSuperAdmin()) {
             return;
+        }
+        if (roleIds.contains(SystemConstants.SUPER_ADMIN_ID)) {
+            throw new ServiceException("没有权限访问超级管理员角色！");
         }
         long count = baseMapper.selectRoleCount(roleIds);
         if (count != roleIds.size()) {
