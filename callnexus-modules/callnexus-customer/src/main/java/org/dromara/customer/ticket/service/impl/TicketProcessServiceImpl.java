@@ -711,7 +711,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
 
     @Override
     public List<TicketProcessEventResponse> listEvents(Long ticketId) {
-        requireTicket(ticketId);
+        ticketApplicationService.get(ticketId);
         List<TicketProcessEvent> events = eventMapper.selectList(new LambdaQueryWrapper<TicketProcessEvent>()
             .eq(TicketProcessEvent::getTicketId, ticketId)
             .orderByDesc(TicketProcessEvent::getCreateTime)

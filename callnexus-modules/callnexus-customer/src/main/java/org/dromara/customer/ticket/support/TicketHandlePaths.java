@@ -14,6 +14,9 @@ public final class TicketHandlePaths {
     public static final String SECONDARY = "SECONDARY";
     public static final String INTERNAL = "INTERNAL";
 
+    /** 客户侧业务管理员：可查看全部内部工单，办理仍由转办部门负责。 */
+    public static final String BIZ_ADMIN_ROLE_KEY = "bizadmin";
+
     /** Exact system dept name that triggers secondary push. */
     public static final String PIPE_NETWORK_DEPT_NAME = "管网管理部";
 

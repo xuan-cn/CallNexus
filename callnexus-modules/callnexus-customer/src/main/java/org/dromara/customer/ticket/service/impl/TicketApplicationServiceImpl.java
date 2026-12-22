@@ -189,6 +189,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private void applyHandlePathFilter(LambdaQueryWrapper<Ticket> wrapper, String handlePath) {
         String path = TicketHandlePaths.normalize(handlePath);
         if (path.isEmpty()) {
+            applyInternalVisibilityOnMixedList(wrapper);
             return;
         }
         if (TicketHandlePaths.INTERNAL.equals(path)) {
@@ -205,9 +206,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         }
     }
 
-    /** 内部工单：转办部门下人员或建单人可见；超管不过滤。 */
+    /** 内部工单：转办部门下人员或建单人可见；超管、业务管理员不过滤。 */
     private void applyInternalDeptVisibility(LambdaQueryWrapper<Ticket> wrapper) {
-        if (!LoginHelper.isLogin() || LoginHelper.isSuperAdmin()) {
+        if (!LoginHelper.isLogin() || canViewAllInternalTickets()) {
             return;
         }
         Long deptId = resolveLoginDeptId();
@@ -223,6 +224,55 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
                 w.or().eq(Ticket::getCreateBy, userId);
             }
         });
+    }
+
+    /**
+     * 全部/未指定路径的列表：非内部单照常可见；内部单仍按转办部门/建单人收窄。
+     * 超管、业务管理员可看全部内部单。
+     */
+    private void applyInternalVisibilityOnMixedList(LambdaQueryWrapper<Ticket> wrapper) {
+        if (!LoginHelper.isLogin() || canViewAllInternalTickets()) {
+            return;
+        }
+        Long deptId = resolveLoginDeptId();
+        Long userId = resolveLoginUserId();
+        String deptCode = deptId == null ? null : String.valueOf(deptId);
+        wrapper.and(w -> w
+            .ne(Ticket::getHandlePath, TicketHandlePaths.INTERNAL)
+            .or()
+            .isNull(Ticket::getHandlePath)
+            .or()
+            .eq(Ticket::getHandlePath, "")
+            .or(internal -> {
+                internal.eq(Ticket::getHandlePath, TicketHandlePaths.INTERNAL);
+                internal.and(scope -> {
+                    if (StringUtils.hasText(deptCode)) {
+                        scope.eq(Ticket::getAssignDeptCode, deptCode);
+                    } else {
+                        scope.apply("1 = 0");
+                    }
+                    if (userId != null) {
+                        scope.or().eq(Ticket::getCreateBy, userId);
+                    }
+                });
+            }));
+    }
+
+    /** 超管、业务管理员可查看全部内部工单。 */
+    private boolean canViewAllInternalTickets() {
+        if (LoginHelper.isSuperAdmin()) {
+            return true;
+        }
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user == null || user.getRolePermission() == null) {
+                return false;
+            }
+            return user.getRolePermission().contains(TicketHandlePaths.BIZ_ADMIN_ROLE_KEY)
+                || user.getRolePermission().contains("superadmin");
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /**
@@ -380,12 +430,12 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return ticket;
     }
 
-    /** 内部工单详情：非转办部门且非建单人不可见。 */
+    /** 内部工单详情：非转办部门且非建单人不可见；超管、业务管理员可看全部。 */
     private void assertInternalTicketVisible(Ticket ticket) {
         if (ticket == null || !TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             return;
         }
-        if (!LoginHelper.isLogin() || LoginHelper.isSuperAdmin()) {
+        if (!LoginHelper.isLogin() || canViewAllInternalTickets()) {
             return;
         }
         Long deptId = resolveLoginDeptId();
