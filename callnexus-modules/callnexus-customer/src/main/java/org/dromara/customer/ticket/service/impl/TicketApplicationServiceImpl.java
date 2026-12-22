@@ -40,6 +40,7 @@ import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterDispatchStatuses;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.mapper.WaterTicketDispatchMapper;
+import org.dromara.customer.water.service.WaterDistrictCatalog;
 import org.dromara.customer.water.domain.dto.WaterVisitPolicyDtos;
 import org.dromara.customer.water.service.WaterVisitPolicyService;
 import org.dromara.customer.water.support.WaterVisitSupport;
@@ -94,6 +95,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private final TicketClaimService ticketClaimService;
     private final GovTicketSourceFilter govTicketSourceFilter;
     private final JdbcTemplate jdbcTemplate;
+    private final WaterDistrictCatalog waterDistrictCatalog;
 
     @Override
     public TableDataInfo<TicketResponse> page(TicketPageQuery query, PageQuery pageQuery) {
@@ -109,12 +111,14 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             .eq(safeQuery.getUrgencyCode() != null && !safeQuery.getUrgencyCode().isBlank(), Ticket::getUrgencyCode, safeQuery.getUrgencyCode())
             .eq(safeQuery.getTemplateId() != null, Ticket::getTemplateId, safeQuery.getTemplateId())
             .eq(safeQuery.getVisitMode() != null && !safeQuery.getVisitMode().isBlank(), Ticket::getVisitMode, safeQuery.getVisitMode())
-            .eq(safeQuery.getBizCategory() != null && !safeQuery.getBizCategory().isBlank(), Ticket::getBizCategory, safeQuery.getBizCategory())
             .eq(safeQuery.getBizTopic() != null && !safeQuery.getBizTopic().isBlank(), Ticket::getBizTopic, safeQuery.getBizTopic())
-            .like(safeQuery.getDistrict() != null && !safeQuery.getDistrict().isBlank(), Ticket::getDistrict, safeQuery.getDistrict())
             .like(safeQuery.getAssignDeptName() != null && !safeQuery.getAssignDeptName().isBlank(), Ticket::getAssignDeptName, safeQuery.getAssignDeptName())
             .ge(createTimeBegin != null, Ticket::getCreateTime, createTimeBegin)
             .le(createTimeEnd != null, Ticket::getCreateTime, createTimeEnd);
+        applyBizCategoryFilter(wrapper, safeQuery.getBizCategory());
+        applyDistrictFilter(wrapper, safeQuery.getDistrict());
+        applyKeywordFilter(wrapper, safeQuery.getKeyword());
+        applyHandleStateFilter(wrapper, safeQuery.getHandleState());
         applyCallSourceFilter(wrapper, safeQuery.getCallSource());
         applyVisitStatusFilter(wrapper, safeQuery.getVisitStatus());
         applyTicketKindFilter(wrapper, safeQuery.getTicketKind());
@@ -190,6 +194,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
     private void applyHandlePathFilter(LambdaQueryWrapper<Ticket> wrapper, String handlePath) {
         String path = TicketHandlePaths.normalize(handlePath);
         if (path.isEmpty()) {
+            applyInternalVisibilityOnMixedList(wrapper);
             return;
         }
         if (TicketHandlePaths.INTERNAL.equals(path)) {
@@ -206,9 +211,9 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         }
     }
 
-    /** 内部工单：转办部门下人员或建单人可见；超管不过滤。 */
+    /** 内部工单：转办部门下人员或建单人可见；超管、业务管理员不过滤。 */
     private void applyInternalDeptVisibility(LambdaQueryWrapper<Ticket> wrapper) {
-        if (!LoginHelper.isLogin() || LoginHelper.isSuperAdmin()) {
+        if (!LoginHelper.isLogin() || canViewAllInternalTickets()) {
             return;
         }
         Long deptId = resolveLoginDeptId();
@@ -224,6 +229,55 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
                 w.or().eq(Ticket::getCreateBy, userId);
             }
         });
+    }
+
+    /**
+     * 全部/未指定路径的列表：非内部单照常可见；内部单仍按转办部门/建单人收窄。
+     * 超管、业务管理员可看全部内部单。
+     */
+    private void applyInternalVisibilityOnMixedList(LambdaQueryWrapper<Ticket> wrapper) {
+        if (!LoginHelper.isLogin() || canViewAllInternalTickets()) {
+            return;
+        }
+        Long deptId = resolveLoginDeptId();
+        Long userId = resolveLoginUserId();
+        String deptCode = deptId == null ? null : String.valueOf(deptId);
+        wrapper.and(w -> w
+            .ne(Ticket::getHandlePath, TicketHandlePaths.INTERNAL)
+            .or()
+            .isNull(Ticket::getHandlePath)
+            .or()
+            .eq(Ticket::getHandlePath, "")
+            .or(internal -> {
+                internal.eq(Ticket::getHandlePath, TicketHandlePaths.INTERNAL);
+                internal.and(scope -> {
+                    if (StringUtils.hasText(deptCode)) {
+                        scope.eq(Ticket::getAssignDeptCode, deptCode);
+                    } else {
+                        scope.apply("1 = 0");
+                    }
+                    if (userId != null) {
+                        scope.or().eq(Ticket::getCreateBy, userId);
+                    }
+                });
+            }));
+    }
+
+    /** 超管、业务管理员可查看全部内部工单。 */
+    private boolean canViewAllInternalTickets() {
+        if (LoginHelper.isSuperAdmin()) {
+            return true;
+        }
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user == null || user.getRolePermission() == null) {
+                return false;
+            }
+            return user.getRolePermission().contains(TicketHandlePaths.BIZ_ADMIN_ROLE_KEY)
+                || user.getRolePermission().contains("superadmin");
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /**
@@ -381,12 +435,12 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return ticket;
     }
 
-    /** 内部工单详情：非转办部门且非建单人不可见。 */
+    /** 内部工单详情：非转办部门且非建单人不可见；超管、业务管理员可看全部。 */
     private void assertInternalTicketVisible(Ticket ticket) {
         if (ticket == null || !TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             return;
         }
-        if (!LoginHelper.isLogin() || LoginHelper.isSuperAdmin()) {
+        if (!LoginHelper.isLogin() || canViewAllInternalTickets()) {
             return;
         }
         Long deptId = resolveLoginDeptId();
@@ -1238,6 +1292,86 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         return "NONE";
     }
 
+    private void applyBizCategoryFilter(LambdaQueryWrapper<Ticket> wrapper, String bizCategory) {
+        if (bizCategory == null || bizCategory.isBlank()) {
+            return;
+        }
+        List<String> values = categoryMatchValues(bizCategory.trim());
+        wrapper.in(Ticket::getBizCategory, values);
+    }
+
+    private void applyDistrictFilter(LambdaQueryWrapper<Ticket> wrapper, String district) {
+        if (district == null || district.isBlank()) {
+            return;
+        }
+        List<String> values = waterDistrictCatalog.matchValues(district);
+        if (values.isEmpty()) {
+            wrapper.like(Ticket::getDistrict, district.trim());
+            return;
+        }
+        wrapper.in(Ticket::getDistrict, values);
+    }
+
+    private void applyKeywordFilter(LambdaQueryWrapper<Ticket> wrapper, String keyword) {
+        if (keyword == null || keyword.isBlank()) {
+            return;
+        }
+        String trimmed = keyword.trim();
+        final String text = trimmed.length() > 50 ? trimmed.substring(0, 50) : trimmed;
+        String like = "%" + text + "%";
+        wrapper.and(w -> w.like(Ticket::getTicketNo, text)
+            .or()
+            .like(Ticket::getTitle, text)
+            .or()
+            .like(Ticket::getCallReason, text)
+            .or()
+            .like(Ticket::getCallerNumber, text)
+            .or()
+            .apply(
+                "EXISTS (SELECT 1 FROM cc_form_submission s WHERE s.deleted = 0 AND s.business_type = 'TICKET' AND s.business_id = cc_ticket.id AND CAST(s.form_data AS CHAR) LIKE {0})",
+                like));
+    }
+
+    private void applyHandleStateFilter(LambdaQueryWrapper<Ticket> wrapper, String handleState) {
+        if (handleState == null || handleState.isBlank()) {
+            return;
+        }
+        String state = handleState.trim().toUpperCase();
+        if ("RESENT".equals(state)) {
+            wrapper.eq(Ticket::getResentFlag, "是");
+            return;
+        }
+        if ("TERMINATED".equals(state)) {
+            wrapper.and(w -> w.eq(Ticket::getTerminatedFlag, "是")
+                .or()
+                .eq(Ticket::getCurrentNodeName, "终止")
+                .or()
+                .eq(Ticket::getCurrentNodeName, "已终止")
+                .or()
+                .apply("EXISTS (SELECT 1 FROM cc_water_ticket_dispatch d WHERE d.deleted = 0 AND d.ticket_id = cc_ticket.id AND d.dispatch_status IN ('终止', '已终止'))"));
+        }
+    }
+
+    private static List<String> categoryMatchValues(String bizCategory) {
+        LinkedHashSet<String> values = new LinkedHashSet<>();
+        values.add(bizCategory);
+        String key = bizCategory.toLowerCase();
+        if ("业务报修".equals(bizCategory) || "repair".equals(key)) {
+            values.add("业务报修");
+            values.add("repair");
+        } else if ("业务投诉".equals(bizCategory) || "complaint".equals(key)) {
+            values.add("业务投诉");
+            values.add("complaint");
+        } else if ("业务咨询".equals(bizCategory) || "consult".equals(key)) {
+            values.add("业务咨询");
+            values.add("consult");
+        } else if ("信息反馈".equals(bizCategory) || "feedback".equals(key)) {
+            values.add("信息反馈");
+            values.add("feedback");
+        }
+        return new ArrayList<>(values);
+    }
+
     private void applyCallSourceFilter(LambdaQueryWrapper<Ticket> wrapper, String callSource) {
         if (callSource == null || callSource.isBlank()) {
             return;
@@ -1247,7 +1381,40 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             govTicketSourceFilter.apply(wrapper);
             return;
         }
-        wrapper.eq(Ticket::getCallSource, source);
+        wrapper.in(Ticket::getCallSource, callSourceMatchValues(source));
+    }
+
+    private static List<String> callSourceMatchValues(String source) {
+        LinkedHashSet<String> values = new LinkedHashSet<>();
+        values.add(source);
+        String key = source.replace("_", "").toLowerCase();
+        if ("user".equals(key) || "用户".equals(source) || "用户来电".equals(source)) {
+            values.add("USER");
+            values.add("user");
+            values.add("用户");
+            values.add("用户来电");
+        } else if ("internalstaff".equals(key) || "内部人员".equals(source)) {
+            values.add("INTERNAL_STAFF");
+            values.add("internalStaff");
+            values.add("内部人员");
+        } else if ("gov12345".equals(key) || "12345".equals(source) || "12345转办".equals(source)) {
+            values.add("GOV_12345");
+            values.add("12345");
+            values.add("12345转办");
+        } else if ("municipalgovernment".equals(key) || "市政府".equals(source)) {
+            values.add("municipalGovernment");
+            values.add("市政府");
+        } else if ("propertymanagementcompany".equals(key) || "物业公司".equals(source)) {
+            values.add("propertyManagementCompany");
+            values.add("物业公司");
+        } else if ("media".equals(key) || "媒体来电".equals(source)) {
+            values.add("MEDIA");
+            values.add("媒体来电");
+        } else if ("dept".equals(key) || "部门反馈".equals(source)) {
+            values.add("DEPT");
+            values.add("部门反馈");
+        }
+        return new ArrayList<>(values);
     }
 
     private void applyTicketKindFilter(LambdaQueryWrapper<Ticket> wrapper, String ticketKind) {

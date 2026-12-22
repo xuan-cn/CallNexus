@@ -35,8 +35,12 @@ public class TicketPageQuery {
     private String bizCategory;
     /** 业务主题（报表下钻） */
     private String bizTopic;
-    /** 片区（报表下钻） */
+    /** 片区 / 城区（报表下钻与列表筛选） */
     private String district;
+    /** 标题、诉求、来电号码或表单内容关键字 */
+    private String keyword;
+    /** TERMINATED=已终止，RESENT=已重发 */
+    private String handleState;
     /** 转办部门名称（报表下钻） */
     private String assignDeptName;
     /**
