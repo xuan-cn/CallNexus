@@ -1,6 +1,8 @@
 package org.dromara.agent.controller;
 
+import cn.dev33.satoken.annotation.SaCheckLogin;
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.stp.StpUtil;
 import lombok.RequiredArgsConstructor;
 import org.dromara.agent.domain.response.CallQueueAgentStatusResponse;
 import org.dromara.agent.domain.response.CallQueueMonitorOverviewResponse;
@@ -25,6 +27,13 @@ import java.util.List;
 @RequiredArgsConstructor
 public class CallQueueMonitorController {
     private final CallQueueMonitorService service;
+
+    @GetMapping("/monitor/waiting-count")
+    @SaCheckLogin
+    public R<Long> waitingCount() {
+        boolean allQueues = StpUtil.hasPermissionOr("callcenter:queue-monitor:list", "callcenter:queue-monitor:query");
+        return R.ok(service.waitingCount(allQueues));
+    }
 
     @GetMapping("/monitor")
     @SaCheckPermission("callcenter:queue-monitor:list")

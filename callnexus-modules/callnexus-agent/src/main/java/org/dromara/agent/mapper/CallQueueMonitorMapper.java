@@ -13,6 +13,30 @@ import java.util.List;
 
 public interface CallQueueMonitorMapper {
 
+    // 顶栏只统计在途且尚未由坐席接听的会话，不加载历史指标和坐席状态。
+    @Select("""
+        <script>
+        SELECT COUNT(DISTINCT s.id)
+        FROM cc_call_session s
+        JOIN cc_call_event qin ON qin.tenant_id = s.tenant_id AND qin.session_id = s.id AND qin.event_type = 'QUEUE_IN'
+        JOIN cc_call_queue q ON q.tenant_id = s.tenant_id AND q.deleted = 0
+            AND q.id = CAST(JSON_UNQUOTE(JSON_EXTRACT(qin.metadata_json, '$.queueId')) AS UNSIGNED)
+        WHERE s.tenant_id = #{tenantId} AND s.call_status != 'ENDED'
+          AND NOT EXISTS (
+              SELECT 1 FROM cc_call_event answer
+              WHERE answer.tenant_id = s.tenant_id AND answer.session_id = s.id AND answer.event_type = 'AGENT_ANSWER'
+          )
+        <if test="!allQueues">
+          AND EXISTS (
+              SELECT 1 FROM cc_skill_group_member m
+              JOIN cc_agent a ON a.tenant_id = m.tenant_id AND a.id = m.agent_id AND a.deleted = 0 AND a.enabled = 1
+              WHERE m.tenant_id = q.tenant_id AND m.skill_group_id = q.skill_group_id AND m.deleted = 0 AND a.user_id = #{userId}
+          )
+        </if>
+        </script>
+        """)
+    long countWaiting(@Param("tenantId") String tenantId, @Param("userId") Long userId, @Param("allQueues") boolean allQueues);
+
     @Select("""
         SELECT
             q.id AS queueId,

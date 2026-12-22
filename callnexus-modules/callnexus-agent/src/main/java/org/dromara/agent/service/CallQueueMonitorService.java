@@ -50,6 +50,10 @@ public class CallQueueMonitorService {
             .orElseThrow(() -> new ServiceException("呼叫队列不存在"));
     }
 
+    public long waitingCount(boolean allQueues) {
+        return monitorMapper.countWaiting(LoginHelper.getTenantId(), LoginHelper.getUserId(), allQueues);
+    }
+
     public CallQueueMonitorOverviewResponse overview() {
         return overview(null, null);
     }
