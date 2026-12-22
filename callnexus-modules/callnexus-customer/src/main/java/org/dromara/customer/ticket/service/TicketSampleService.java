@@ -110,8 +110,8 @@ public class TicketSampleService {
         return switch (Objects.toString(status, "")) {
             case "" -> "";
             case "PENDING_CLASSIFICATION" -> " AND withdrawn = 0 AND classification_approved = 0";
-            case "PENDING_DEPARTMENT" -> " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 0";
-            case "APPROVED" -> " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 1";
+            case "PENDING_DEPARTMENT" -> " AND withdrawn = 0 AND classification_approved = 1 AND department_approved = 0 AND source_key NOT LIKE 'SIMPLE:%'";
+            case "APPROVED" -> " AND withdrawn = 0 AND classification_approved = 1 AND (department_approved = 1 OR source_key LIKE 'SIMPLE:%')";
             case "WITHDRAWN" -> " AND withdrawn = 1";
             default -> throw new ServiceException("未知的样本审核状态");
         };
@@ -277,6 +277,9 @@ public class TicketSampleService {
         String category = statusOnly ? before.categoryValue() : blankToNull(change.categoryValue());
         String topic = statusOnly ? before.topicValue() : blankToNull(change.topicValue());
         String dept = statusOnly ? before.departmentId() : blankToNull(change.departmentId());
+        if (before.sourceKey().startsWith("SIMPLE:") && (dept != null || "DEPARTMENT".equals(action))) {
+            throw new ServiceException("简易工单样本仅用于分类，不参与部门推荐");
+        }
         if (body.isBlank() || body.length() > 6000) throw new ServiceException("请填写不超过 6000 字的脱敏样本内容");
         boolean labelsChanged = !Objects.equals(body, before.sampleText()) || !Objects.equals(category, before.categoryValue())
             || !Objects.equals(topic, before.topicValue());

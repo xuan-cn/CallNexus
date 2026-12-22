@@ -416,7 +416,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             + ",callnexus_monitor_target_leg_uuid=" + targetAgentLegUuid
             + ",callnexus_original_caller=" + supervisorExtension
             + ",callnexus_original_called=" + targetExtension
-            + ",eavesdrop_enable_dtmf=true"
+            + ",eavesdrop_enable_dtmf=false"
             + ",origination_caller_id_number=" + targetExtension
             + ",origination_caller_id_name=调度监听"
             + ",hangup_after_bridge=true}";

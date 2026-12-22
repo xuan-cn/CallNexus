@@ -64,13 +64,14 @@ class TicketCallbackServiceTest {
     private final TicketCallbackService service = new TicketCallbackService(tickets, mock(TicketProcessService.class), ticketMapper,
         mock(CustomerApplicationService.class), templates, tasks,
         mock(OutboundTaskSourceMapper.class), members, new PhoneNumberNormalizer(), blacklist, policies, formData, calls,
-        mock(WaterVisitPolicyService.class));
+        mock(WaterVisitPolicyService.class), mock(org.springframework.context.ApplicationEventPublisher.class));
 
     @BeforeAll
     static void registerCallSessionMapping() {
         var builder = new MapperBuilderAssistant(new MybatisConfiguration(), "call-session");
         builder.setCurrentNamespace(CallSessionMapper.class.getName());
         TableInfoHelper.initTableInfo(builder, CallSession.class);
+        TableInfoHelper.initTableInfo(builder, Ticket.class);
     }
 
     @Test
@@ -125,11 +126,25 @@ class TicketCallbackServiceTest {
         ticket.setCallerNumber("13800138000");
         when(policies.contact(any(), eq(1L))).thenReturn(null);
 
-        service.armAiVisitCallback(1L, false);
+        service.armSimpleAiCallback(1L);
 
         verify(policies).saveContact(any(), eq(1L), any());
         verify(members, never()).insert(any(OutboundMember.class));
         verify(ticketMapper).update(any(), any());
+    }
+
+    @Test
+    void manualSimpleTicketCallbackQueuesImmediately() {
+        Ticket ticket = prepareAutomatic(LocalDateTime.of(2026, 11, 12, 14, 0));
+        ticket.setTicketKind("simple");
+        ticket.setVisitMode("AI");
+        ticket.setCallerNumber("13800138000");
+        when(policies.contact(any(), eq(1L))).thenReturn(null);
+
+        service.armAiVisitCallback(1L, false);
+
+        verify(policies).saveContact(any(), eq(1L), any());
+        verify(members).insert(any(OutboundMember.class));
     }
 
     @Test

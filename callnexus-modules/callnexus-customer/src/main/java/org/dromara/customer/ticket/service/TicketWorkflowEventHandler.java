@@ -9,6 +9,7 @@ import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.dromara.customer.ticket.event.TicketSampleRequested;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
@@ -46,9 +47,11 @@ public class TicketWorkflowEventHandler {
             applyBusinessStatus(ticket, event.getStatus());
         }
         ticketMapper.updateById(ticket);
-        if (before != TicketStatus.RESOLVED && ticket.getTicketStatus() == TicketStatus.RESOLVED
-            && ticket.getVisitMode() != null && "AI".equalsIgnoreCase(ticket.getVisitMode().trim())) {
-            eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
+        if (before != TicketStatus.RESOLVED && ticket.getTicketStatus() == TicketStatus.RESOLVED) {
+            eventPublisher.publishEvent(new TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
+            if ("AI".equalsIgnoreCase(ticket.getVisitMode() == null ? null : ticket.getVisitMode().trim())) {
+                eventPublisher.publishEvent(new TicketAiVisitArmRequested(TenantHelper.getTenantId(), ticket.getId()));
+            }
         }
         log.info("工单流程状态已同步，ticketId={}，flowCode={}，processStatus={}，ticketStatus={}，nodeCode={}",
             ticket.getId(), event.getFlowCode(), event.getStatus(), ticket.getTicketStatus(), event.getNodeCode());

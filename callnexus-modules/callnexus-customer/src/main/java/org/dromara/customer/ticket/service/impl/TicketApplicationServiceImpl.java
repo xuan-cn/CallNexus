@@ -46,6 +46,7 @@ import org.dromara.customer.water.support.WaterVisitSupport;
 import org.dromara.call.service.CallBusinessAssociationService;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.dromara.customer.ticket.event.TicketSampleRequested;
 import org.dromara.customer.ticket.event.TicketCreatedNoticeEvent;
 import org.dromara.customer.ticket.event.TicketInternalNoticeEvent;
 import org.springframework.context.ApplicationEventPublisher;
@@ -642,6 +643,7 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         ticket.setResolvedAt(resolvedAt);
         ticketDeadlineService.complete(ticket, resolvedAt);
         ticketMapper.updateById(ticket);
+        eventPublisher.publishEvent(new TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
         // 强制落库回访字段，避免 updateById 策略漏更；已成功回访的不降级为待回访
         if ("AI".equalsIgnoreCase(blankTo(ticket.getVisitMode(), ""))) {
             String status = blankTo(ticket.getVisitStatus(), "PENDING").toUpperCase();

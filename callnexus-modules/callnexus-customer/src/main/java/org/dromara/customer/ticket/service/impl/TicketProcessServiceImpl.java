@@ -16,6 +16,7 @@ import org.dromara.customer.ticket.domain.request.TicketProcessActionRequest;
 import org.dromara.customer.ticket.domain.response.TicketProcessEventResponse;
 import org.dromara.customer.ticket.domain.response.TicketResponse;
 import org.dromara.customer.ticket.event.TicketAiVisitArmRequested;
+import org.dromara.customer.ticket.event.TicketSampleRequested;
 import org.dromara.customer.ticket.event.TicketInternalNoticeEvent;
 import org.dromara.customer.ticket.mapper.TicketMapper;
 import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
@@ -350,6 +351,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             content = ticket.getHandleResult();
         }
         if ("CLOSE".equals(action)) {
+            eventPublisher.publishEvent(new TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
             content = buildInternalCloseContent(ticket);
             extra.put("arrivalOnTime", blankTo(ticket.getArrivalOnTime(), ""));
             extra.put("overtime", blankTo(ticket.getOvertimeFlag(), ""));
