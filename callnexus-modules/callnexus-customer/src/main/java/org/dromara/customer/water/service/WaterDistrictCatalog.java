@@ -9,6 +9,7 @@ import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -80,6 +81,7 @@ public class WaterDistrictCatalog {
         Map.entry("城北", "城北区"),
         Map.entry("eastDistrict", "城东区"),
         Map.entry("westDistrict", "城西区"),
+        Map.entry("chengxiNewDistrict", "城西区"),
         Map.entry("northDistrict", "城北区"),
         Map.entry("southDistrict", "城南新区"),
         Map.entry("southNewDistrict", "城南新区"),
@@ -127,6 +129,32 @@ public class WaterDistrictCatalog {
     public String toProp(String district) {
         String label = normalize(district);
         return labelToProp().getOrDefault(label, "other");
+    }
+
+    /** 列表筛选：同一片区的中文名、字典码、历史表单码都要命中。 */
+    public List<String> matchValues(String district) {
+        if (!StringUtils.hasText(district)) {
+            return List.of();
+        }
+        String raw = district.trim();
+        String label = normalize(raw);
+        LinkedHashSet<String> values = new LinkedHashSet<>();
+        values.add(raw);
+        values.add(label);
+        for (DistrictDef item : listAll()) {
+            if (label.equals(item.label()) || raw.equalsIgnoreCase(item.prop()) || raw.equalsIgnoreCase(item.label())) {
+                values.add(item.prop());
+                values.add(item.label());
+            }
+        }
+        for (Map.Entry<String, String> alias : ALIASES.entrySet()) {
+            if (label.equals(alias.getValue()) || raw.equalsIgnoreCase(alias.getKey())) {
+                values.add(alias.getKey());
+                values.add(alias.getValue());
+            }
+        }
+        values.removeIf(value -> value == null || value.isBlank());
+        return new ArrayList<>(values);
     }
 
     public String toPropForDetail(String district) {
