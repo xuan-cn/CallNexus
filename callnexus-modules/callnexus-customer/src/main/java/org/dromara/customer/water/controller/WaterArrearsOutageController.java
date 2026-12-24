@@ -69,6 +69,13 @@ public class WaterArrearsOutageController {
         return R.ok();
     }
 
+    @PostMapping("/batch-restore")
+    @SaCheckPermission(value = {"callcenter:water-arrears-outage:edit", "callcenter:water-outage:edit",
+        "callcenter:water:view", "callcenter:water:biz-config"}, mode = SaMode.OR)
+    public R<Integer> restoreBatch(@RequestBody List<Long> ids) {
+        return R.ok(waterArrearsOutageService.restoreBatch(ids));
+    }
+
     @PostMapping("/{id}/restore")
     @SaCheckPermission(value = {"callcenter:water-arrears-outage:edit", "callcenter:water-outage:edit",
         "callcenter:water:view", "callcenter:water:biz-config"}, mode = SaMode.OR)

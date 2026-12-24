@@ -15,6 +15,24 @@ public record WaterOutageQueryResult(
     String emergencyWaterPoints,
     String speakableSummary,
     String message,
-    List<String> warmTips
+    List<String> warmTips,
+    boolean restored
 ) {
+    public WaterOutageQueryResult(
+        boolean ok,
+        String accountNo,
+        boolean hasOutage,
+        String outageType,
+        String reason,
+        String startTime,
+        String expectedRestoreTime,
+        String impactScope,
+        String emergencyWaterPoints,
+        String speakableSummary,
+        String message,
+        List<String> warmTips
+    ) {
+        this(ok, accountNo, hasOutage, outageType, reason, startTime, expectedRestoreTime,
+            impactScope, emergencyWaterPoints, speakableSummary, message, warmTips, false);
+    }
 }

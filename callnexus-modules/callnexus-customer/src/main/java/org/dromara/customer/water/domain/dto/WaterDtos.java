@@ -206,6 +206,10 @@ public final class WaterDtos {
         private String announceBody;
         private List<String> warmTips = new ArrayList<>();
         private Boolean published;
+        /** 已复水时返回复水通知，hasOutage 为 false */
+        private Boolean restored;
+        private String restoredAt;
+        private String restoreAnnounceBody;
     }
 
     @Data

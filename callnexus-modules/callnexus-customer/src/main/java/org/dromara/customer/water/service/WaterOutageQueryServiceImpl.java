@@ -50,6 +50,8 @@ public class WaterOutageQueryServiceImpl implements WaterOutageQueryService {
                     sb.append("应急供水点").append(outage.getEmergencyWaterPoints().trim()).append("。");
                 }
                 summary = sb.toString();
+            } else if (Boolean.TRUE.equals(outage.getRestored()) && StringUtils.hasText(outage.getRestoreAnnounceBody())) {
+                summary = outage.getRestoreAnnounceBody().trim();
             } else {
                 summary = "户号" + blankTo(outage.getAccountNo(), no) + "当前未查到生效中的停水信息。";
             }
@@ -65,8 +67,9 @@ public class WaterOutageQueryServiceImpl implements WaterOutageQueryService {
                 outage.getImpactScope(),
                 outage.getEmergencyWaterPoints(),
                 summary,
-                has ? "HAS_OUTAGE" : "NO_OUTAGE",
-                tips
+                has ? "HAS_OUTAGE" : (Boolean.TRUE.equals(outage.getRestored()) ? "RESTORED" : "NO_OUTAGE"),
+                tips,
+                Boolean.TRUE.equals(outage.getRestored())
             );
         } catch (Exception e) {
             return new WaterOutageQueryResult(false, no, false, null, null, null, null, null, null,

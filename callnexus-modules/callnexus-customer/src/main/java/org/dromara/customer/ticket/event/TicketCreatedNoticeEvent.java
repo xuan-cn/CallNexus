@@ -8,6 +8,7 @@ public record TicketCreatedNoticeEvent(
     String bizCategory,
     String bizTopic,
     String callSource,
-    Long createBy
+    Long createBy,
+    String sourceCallId
 ) {
 }

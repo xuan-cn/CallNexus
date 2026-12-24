@@ -546,7 +546,8 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
             ticket.getBizCategory(),
             ticket.getBizTopic(),
             ticket.getCallSource(),
-            ticket.getCreateBy()
+            ticket.getCreateBy(),
+            ticket.getSourceCallId()
         ));
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())
             && StringUtils.hasText(ticket.getAssignDeptCode())) {

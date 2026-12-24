@@ -46,6 +46,27 @@ public final class WaterOutageDtos {
     }
 
     @Data
+    public static class RestoreRequest {
+        private String restoredAt;
+        private String impactScope;
+        private String restoreAnnounceBody;
+    }
+
+    @Data
+    public static class PostponeRequest {
+        private String endTime;
+        private String reason;
+    }
+
+    @Data
+    public static class ReoutageRequest {
+        private String title;
+        private String reason;
+        private String startTime;
+        private String endTime;
+    }
+
+    @Data
     public static class AccountItem {
         @NotBlank
         private String accountNo;
@@ -62,6 +83,7 @@ public final class WaterOutageDtos {
     @Data
     public static class NoticeView {
         private Long id;
+        private String noticeNo;
         private String templateCode;
         private String templateLabel;
         private String subTemplate;
@@ -86,6 +108,13 @@ public final class WaterOutageDtos {
         private String statusLabel;
         /** 生效中且预计恢复时间已过，仍待人工通水 */
         private Boolean expired;
+        private String restoredAt;
+        /** MANUAL | AUTO */
+        private String restoreMode;
+        private String restoreModeLabel;
+        private String restoreAnnounceBody;
+        private String restorePublishStatus;
+        private String restorePublishedAt;
         /** 临时停水生效中但尚未维护户号 */
         private Boolean accountsIncomplete;
         private Map<String, Object> extra;

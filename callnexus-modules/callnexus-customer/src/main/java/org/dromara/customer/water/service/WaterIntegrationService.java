@@ -365,6 +365,13 @@ public class WaterIntegrationService {
                 Map.of("hasOutage", true, "source", "local"));
             return local;
         }
+        WaterDtos.OutageResult restored = waterOutageService.findRestoredForAccount(accountNo);
+        if (restored != null && Boolean.TRUE.equals(restored.getRestored())) {
+            writeQueryLog("outage", ctx == null ? null : ctx.getPhone(), accountNo,
+                ctx, "RESTORED_LOCAL", true, (int) (System.currentTimeMillis() - start),
+                Map.of("hasOutage", false, "restored", true, "source", "local"));
+            return restored;
+        }
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "outage");
         WaterDtos.OutageResult result = softQuery(

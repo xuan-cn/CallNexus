@@ -48,6 +48,13 @@ public class WaterOutageBusinessServices {
             if (result == null || !result.ok()) {
                 return new Result(Status.TEMP_FAILURE);
             }
+            if (result.restored()) {
+                return new Result(Status.SUCCESS, Map.of(
+                    "summary", result.speakableSummary() == null
+                        ? "该户停水已恢复。"
+                        : result.speakableSummary()
+                ));
+            }
             if (!result.hasOutage()) {
                 return new Result(Status.NOT_FOUND, Map.of(
                     "summary", result.speakableSummary() == null

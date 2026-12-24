@@ -1,6 +1,7 @@
 package org.dromara.resource.node.group.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.common.core.domain.R;
@@ -15,7 +16,17 @@ import java.util.List;
 @RequiredArgsConstructor
 public class NodeGroupController {
     private final NodeGroupService service;
-    @GetMapping @SaCheckPermission("callcenter:freeswitch-node-group:list")
+    @GetMapping
+    @SaCheckPermission(value = {
+        "callcenter:freeswitch-node-group:list",
+        "callcenter:freeswitch-node-group:query",
+        "callcenter:ivr-flow:list",
+        "callcenter:ivr-flow:query",
+        "callcenter:ivr-flow:update",
+        "callcenter:call-queue:list",
+        "callcenter:call-queue:query",
+        "callcenter:media-asset:list"
+    }, mode = SaMode.OR)
     public R<List<NodeGroupResponse>> list() { return R.ok(service.list()); }
     @GetMapping("/{id}") @SaCheckPermission("callcenter:freeswitch-node-group:query")
     public R<NodeGroupResponse> get(@PathVariable Long id) { return R.ok(service.get(id)); }
