@@ -12,6 +12,11 @@ final class GuidedClosing {
 
     Plan current() { return plan; }
 
+    synchronized void onSpeechStart(boolean playing) {
+        // Once the question has finished, waiting for an ASR final is not silence.
+        if (!playing && plan != null && plan.ask()) cancel();
+    }
+
     synchronized void cancel() {
         plan = null;
         if (timer != null) timer.cancel(false);

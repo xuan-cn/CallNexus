@@ -279,7 +279,7 @@ class AiWorkflowRuntimeServiceTest {
         var service = new AiWorkflowRuntimeServiceImpl(workflows, versions, executions, traces, waits,
             mock(AiAgentWorkflowBindingMapper.class),
             new AiWorkflowNodeHandlerRegistry(List.of(new FlowControlNodeHandler(), new ConditionNodeHandler(), new DtmfCaptureNodeHandler(),
-                new SubflowReturnNodeHandler(new AiWorkflowTemplateResolver()))), WorkflowRuleTestSupport.matcher());
+                new SubflowReturnNodeHandler(new AiWorkflowTemplateResolver(), org.mockito.Mockito.mock(SubflowReplyGenerator.class)))), WorkflowRuleTestSupport.matcher());
 
         var paused = service.startTest(1L, new AiWorkflowTestStartRequest());
         assertThat(paused.getStatus()).isEqualTo(SubflowReturnNodeHandler.WAIT_STATUS);

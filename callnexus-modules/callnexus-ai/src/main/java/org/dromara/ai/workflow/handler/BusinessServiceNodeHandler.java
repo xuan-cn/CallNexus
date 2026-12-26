@@ -36,8 +36,8 @@ public class BusinessServiceNodeHandler implements AiWorkflowNodeHandler {
 
     public void validate(JsonNode config, Set<String> variables) {
         var descriptor = requireService(config).descriptor();
-        validateMapping(config.path("inputs"), descriptor.inputs().keySet(), variables);
-        validateMapping(config.path("outputs"), descriptor.outputs().keySet(), variables);
+        validateMapping(config.path("inputs"), descriptor.inputs().keySet(), Set.of(), variables);
+        validateMapping(config.path("outputs"), descriptor.outputs().keySet(), descriptor.optionalOutputs().keySet(), variables);
         var targets = new java.util.HashSet<String>();
         config.path("outputs").forEach(value -> {
             if (!targets.add(value.asText())) throw new ServiceException("业务服务输出不能映射到同一流程变量");
@@ -47,10 +47,11 @@ public class BusinessServiceNodeHandler implements AiWorkflowNodeHandler {
         });
     }
 
-    private static void validateMapping(JsonNode node, Set<String> declared, Set<String> variables) {
-        if (!node.isObject() || node.size() != declared.size()) throw new ServiceException("业务服务参数映射不完整");
+    private static void validateMapping(JsonNode node, Set<String> declared, Set<String> optional, Set<String> variables) {
+        if (!node.isObject() || !declared.stream().allMatch(node::has)) throw new ServiceException("业务服务参数映射不完整");
         node.fields().forEachRemaining(entry -> {
-            if (!declared.contains(entry.getKey()) || !entry.getValue().isTextual() || !variables.contains(entry.getValue().asText())) {
+            if ((!declared.contains(entry.getKey()) && !optional.contains(entry.getKey()))
+                || !entry.getValue().isTextual() || !variables.contains(entry.getValue().asText())) {
                 throw new ServiceException("业务服务参数必须映射到已声明的文本变量");
             }
         });
@@ -73,7 +74,15 @@ public class BusinessServiceNodeHandler implements AiWorkflowNodeHandler {
                 inputs.put(key, value.strip());
             }
         });
-        service.descriptor().outputs().keySet().forEach(key -> updates.put(config.path("outputs").path(key).asText(), ""));
+        var outputs = new LinkedHashMap<String, String>();
+        var descriptor = service.descriptor();
+        config.path("outputs").fields().forEachRemaining(entry -> {
+            String key = entry.getKey();
+            if (descriptor.outputs().containsKey(key) || descriptor.optionalOutputs().containsKey(key)) {
+                outputs.put(key, entry.getValue().asText());
+            }
+        });
+        outputs.values().forEach(target -> updates.put(target, ""));
         if (inputs.size() < service.descriptor().inputs().size()) {
             return new AiWorkflowNodeResult("CONTINUE", "NEEDS_INPUT", null, null, updates);
         }
@@ -83,8 +92,7 @@ public class BusinessServiceNodeHandler implements AiWorkflowNodeHandler {
                 var result = service.query(Map.copyOf(inputs));
                 branch = result.status().name();
                 if (result.status() == AiWorkflowBusinessService.Status.SUCCESS) {
-                    service.descriptor().outputs().keySet().forEach(key -> updates.put(
-                        config.path("outputs").path(key).asText(), result.outputs().getOrDefault(key, "")));
+                    outputs.forEach((key, target) -> updates.put(target, result.outputs().getOrDefault(key, "")));
                 }
             } catch (RuntimeException exception) {
                 log.warn("Workflow business service failed: code={}, callId={}, errorType={}",

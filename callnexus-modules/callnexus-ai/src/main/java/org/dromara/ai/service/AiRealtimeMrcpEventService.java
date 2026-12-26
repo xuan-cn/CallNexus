@@ -424,6 +424,11 @@ public class AiRealtimeMrcpEventService {
         if (detectedSpeech && !onset && !hasSpeechContent(recognized)) recognized = null;
         if (detectedSpeech && !onset && !runtime.claimRecognitionEvent(recognitionEventId)) return;
         if (onset && runtime.waitingSpeakComplete.get()) runtime.playbackOnset.set(true);
+        if (onset && !fast) {
+            synchronized (runtime.playbackTransitionLock) {
+                if (runtime.recognizing.get()) runtime.closing.onSpeechStart(runtime.waitingSpeakComplete.get());
+            }
+        }
         if (detectedSpeech && (onset ? fast : StringUtils.isNotBlank(recognized))) {
             ActiveSpeak interrupt = null;
             synchronized (runtime.playbackTransitionLock) {
@@ -1481,11 +1486,13 @@ public class AiRealtimeMrcpEventService {
             agentService.recordGuidedReply(runtime.agentId, runtime.entity.getConversationId(), reply, guidedTurn);
             completeIntentTurn(runtime, turn, reply, "GUIDED", null);
         } catch (RuntimeException exception) {
+            var trace = exception.getStackTrace();
+            log.warn("对话办事执行异常，businessCallId={}，turn={}，errorType={}，source={}",
+                runtime.businessCallId, turn.getSequenceNo(), exception.getClass().getName(),
+                trace.length == 0 ? "unknown" : trace[0]);
             if (isInputTaskCurrent(runtime, generation) && handoffOnVoiceFault(runtime, "AI_ERROR")) return;
             FailedPlayback failed = detachFailedPlayback(runtime, generation, turn);
             if (failed != null) {
-                log.warn("对话办事本轮处理失败，sessionId={}，turn={}，errorType={}", runtime.entity.getId(),
-                    turn.getSequenceNo(), exception.getClass().getSimpleName());
                 recoverFailedPlayback(runtime, failed, "对话办事本轮处理失败");
             }
         }

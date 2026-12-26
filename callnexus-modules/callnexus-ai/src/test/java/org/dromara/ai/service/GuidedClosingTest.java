@@ -55,6 +55,20 @@ class GuidedClosingTest {
         assertFalse(GuidedClosing.explicitEnd("没有了，帮我转人工。", true));
     }
 
+    @Test void speechAfterQuestionCancelsSilenceButDoesNotInterruptPlayback() {
+        var state = new GuidedClosing();
+        state.stage(policy, ASK, 1, 2, "答复", false, 1, null);
+        var question = state.current();
+        state.onSpeechStart(true);
+        assertEquals(question, state.current());
+        state.onSpeechStart(false);
+        assertFalse(state.claim(question));
+        state.stage(policy, DIRECT, 2, 3, "已完成。", false, 0, null);
+        var farewell = state.current();
+        state.onSpeechStart(false);
+        assertTrue(state.claim(farewell));
+    }
+
     @Test void staleTimersAndDuplicateCompletionsCannotClaimAnotherTurn() {
         var state = new GuidedClosing();
         assertEquals("答复。还有其他需求吗？", state.stage(policy, ASK, 1, 2, "答复", false, 1, null));

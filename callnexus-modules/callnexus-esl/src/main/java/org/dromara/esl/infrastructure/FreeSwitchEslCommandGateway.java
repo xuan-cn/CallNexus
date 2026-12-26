@@ -304,7 +304,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     @Override
     public void stopSpeechRecognition(EslEndpoint endpoint, String callId) {
         requireCallId(callId);
-        sendCommand(endpoint, "api uuid_detect_speech " + callId + " stop");
+        sendCommand(endpoint, "api uuid_broadcast " + callId + " detect_speech::stop aleg");
         log.info("FreeSWITCH speech recognition stop command accepted, callId={}", callId);
     }
 

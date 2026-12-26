@@ -33,6 +33,13 @@ class FreeSwitchEslCommandSequenceTest {
     }
 
     @Test
+    void stopsSpeechOnTheCustomerLegUsingTheDialplanApplication() throws Exception {
+        String uuid = "00000000-0000-4000-8000-000000000002";
+        var commands = exchange("+OK", endpoint -> new FreeSwitchEslCommandGateway().stopSpeechRecognition(endpoint, uuid));
+        assertEquals(List.of("auth test-only", "api uuid_broadcast " + uuid + " detect_speech::stop aleg"), commands);
+    }
+
+    @Test
     void monitorCallsSupervisorAndDisablesKeypadIntervention() throws Exception {
         String target = "00000000-0000-4000-8000-000000000002";
         var commands = exchange("+OK", endpoint -> new FreeSwitchEslCommandGateway().originateMonitor(

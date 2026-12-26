@@ -27,13 +27,14 @@ public class WaterRevenueBusinessServices {
 
     @Bean
     AiWorkflowBusinessService waterRevenueBalance(ObjectProvider<WaterRevenueQueryService> revenue) {
-        return capability("query_revenue_balance", "查询营收余额", revenue, (service, account) -> {
+        return capability("query_revenue_balance", "查询营收余额", revenue, Map.of("balance", "账户余额（元）"), (service, account) -> {
             var balance = service.queryBalance(account);
             if (balance == null || !balance.ok()) return result(Status.TEMP_FAILURE);
             if ("暂无账单数据".equals(balance.message())) return result(Status.NOT_FOUND);
             BigDecimal amount = decimal(balance.balance());
             if (amount == null) return result(Status.TEMP_FAILURE);
-            return success("营收系统显示该户当前余额" + amount.toPlainString() + "元。");
+            return new Result(Status.SUCCESS, Map.of("summary", "营收系统显示该户当前余额" + amount.toPlainString() + "元。",
+                "balance", amount.toPlainString()));
         });
     }
 
@@ -77,7 +78,13 @@ public class WaterRevenueBusinessServices {
     private static AiWorkflowBusinessService capability(String code, String name,
         ObjectProvider<WaterRevenueQueryService> revenue,
         BiFunction<WaterRevenueQueryService, String, Result> operation) {
-        return new RevenueCapability(new Descriptor(code, name, Map.of("accountNo", "户号"), Map.of("summary", "允许播报的查询摘要")),
+        return capability(code, name, revenue, Map.of(), operation);
+    }
+
+    private static AiWorkflowBusinessService capability(String code, String name,
+        ObjectProvider<WaterRevenueQueryService> revenue, Map<String, String> optionalOutputs,
+        BiFunction<WaterRevenueQueryService, String, Result> operation) {
+        return new RevenueCapability(new Descriptor(code, name, Map.of("accountNo", "户号"), Map.of("summary", "允许播报的查询摘要"), optionalOutputs),
             revenue::getIfAvailable, operation);
     }
 

@@ -6,6 +6,7 @@ import org.dromara.ai.workflow.AiWorkflowNodeContext;
 import org.dromara.ai.workflow.AiWorkflowNodeHandler;
 import org.dromara.ai.workflow.AiWorkflowNodeResult;
 import org.dromara.ai.workflow.AiWorkflowTemplateResolver;
+import org.dromara.ai.workflow.SubflowReplyGenerator;
 import org.dromara.common.core.exception.ServiceException;
 import org.springframework.stereotype.Component;
 
@@ -28,6 +29,7 @@ public class SubflowReturnNodeHandler implements AiWorkflowNodeHandler {
         SpokenDigitCapture.TYPE, BusinessServiceNodeHandler.TYPE, TYPE);
     private static final Set<String> STATUSES = Set.of("SUCCESS", "NOT_FOUND", "TEMP_FAILURE", "HANDOFF_REQUIRED", "NEEDS_INPUT");
     private final AiWorkflowTemplateResolver resolver;
+    private final SubflowReplyGenerator replies;
 
     @Override
     public Set<String> nodeTypes() { return Set.of(TYPE); }
@@ -40,6 +42,11 @@ public class SubflowReturnNodeHandler implements AiWorkflowNodeHandler {
             throw new ServiceException("缺参数时须选择已声明的流程变量");
         }
         if (config.path("returnText").asText().length() > 1000) throw new ServiceException("返回说明不能超过 1000 字符");
+        if ("SUCCESS".equals(status) && "AI".equals(config.path("replyMode").asText())) {
+            if (!variables.contains(config.path("replyReference").asText())) throw new ServiceException("请选择播报参考文本变量");
+            if (config.path("replyPrompt").asText().isBlank()) throw new ServiceException("请填写 AI 播报提示词");
+            if (config.path("returnText").asText().isBlank()) throw new ServiceException("请填写 AI 播报兜底话术");
+        }
     }
 
     public static List<String> inputFields(JsonNode config) {
@@ -61,6 +68,11 @@ public class SubflowReturnNodeHandler implements AiWorkflowNodeHandler {
         String missing = config.path("missingField").asText();
         if ("NEEDS_INPUT".equals(status) && missing.isBlank()) throw new ServiceException("未配置缺失字段");
         String details = resolver.resolve(config.path("returnText").asText(), context.variables());
+        if ("SUCCESS".equals(status) && "AI".equals(config.path("replyMode").asText())
+            && VOICE_CHANNEL.equals(context.channelType())
+            && context.variables().get(config.path("replyReference").asText()) instanceof String reference) {
+            details = replies.generate(context.aiAgentId(), config.path("replyPrompt").asText(), reference, details);
+        }
         var result = Map.of("status", status, "details", details,
             "missingFields", "NEEDS_INPUT".equals(status) ? inputFields(config) : List.of());
         boolean pause = "NEEDS_INPUT".equals(status) && !config.path("resumeNodeId").asText().isBlank();

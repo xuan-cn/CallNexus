@@ -4,6 +4,7 @@ import org.dromara.ai.service.WaterRevenueQueryService;
 import org.dromara.ai.service.model.WaterBalanceResult;
 import org.dromara.ai.service.model.WaterBillResult;
 import org.dromara.ai.workflow.AiWorkflowBusinessService.Status;
+import org.dromara.ai.workflow.handler.ConditionNodeHandler;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -49,6 +50,24 @@ class WaterRevenueBusinessServicesTest {
     }
 
     @Test
+    void zeroBalanceMatchesTextEqualityWithoutTreatingMissingDataAsZero() throws Exception {
+        var condition = new com.fasterxml.jackson.databind.ObjectMapper().readTree("""
+            {"config":{"variable":"balance","operator":"EQ","compareValue":"0"}}
+            """);
+        try (var tenant = mockStatic(TenantHelper.class)) {
+            tenant.when(TenantHelper::getTenantId).thenReturn("t1");
+            when(revenue.queryBalance("0012")).thenReturn(balanceResult("0.00", "成功"),
+                balanceResult("0.01", "成功"), balanceResult(null, "暂无账单数据"));
+            var capability = balance();
+            for (String expected : List.of("TRUE", "FALSE", "FALSE")) {
+                var result = capability.query(Map.of("accountNo", "0012"));
+                var context = new AiWorkflowNodeContext(condition, Map.copyOf(result.outputs()), null, 1L);
+                assertThat(new ConditionNodeHandler().execute(context).branchValue()).isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
     void queriesBalanceFromRevenueBillApi() {
         try (var tenant = mockStatic(TenantHelper.class)) {
             tenant.when(TenantHelper::getTenantId).thenReturn("t1");
@@ -59,7 +78,7 @@ class WaterRevenueBusinessServicesTest {
                 new WaterBalanceResult(false, "0012", null, null, null, null, null, "fail", "error")
             );
             assertThat(capability.query(Map.of("accountNo", "0012")).outputs())
-                .containsExactlyEntriesOf(Map.of("summary", "营收系统显示该户当前余额82元。"));
+                .containsExactlyEntriesOf(Map.of("summary", "营收系统显示该户当前余额82元。", "balance", "82"));
             assertThat(capability.query(Map.of("accountNo", "0012")).status()).isEqualTo(Status.NOT_FOUND);
             assertThat(capability.query(Map.of("accountNo", "0012")).status()).isEqualTo(Status.TEMP_FAILURE);
             verify(revenue, times(3)).queryBalance("0012");

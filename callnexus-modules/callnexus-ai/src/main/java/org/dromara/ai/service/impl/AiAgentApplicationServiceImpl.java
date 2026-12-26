@@ -435,13 +435,29 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             agentId, conversation.getId(), model.getId(), model.getModelCode(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
             (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
             (modelFinished - started) / 1_000_000L);
+        String output = result == null ? null : result.content();
+        GuidedTurnDecision decision;
         try {
-            var decision = JsonUtils.getObjectMapper().readValue(result.content(), GuidedTurnDecision.class);
-            boolean learn = retrieval.learningMiss() && !collecting && GuidedTurnRouting.isFaqAnswer(text, decision);
-            return new GuidedTurn(decision, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore());
-        } catch (Exception exception) {
+            decision = parseGuidedDecision(JsonUtils.getObjectMapper(), output);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException exception) {
+            log.warn("对话办事决策解析失败，conversationId={}，modelId={}，length={}，errorType={}",
+                conversation.getId(), model.getId(), StringUtils.length(output), exception.getClass().getSimpleName());
             throw new ServiceException("未取得有效的对话办事结果");
         }
+        boolean learn = retrieval.learningMiss() && !collecting && GuidedTurnRouting.isFaqAnswer(text, decision);
+        return new GuidedTurn(decision, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore());
+    }
+
+    static GuidedTurnDecision parseGuidedDecision(com.fasterxml.jackson.databind.ObjectMapper mapper, String output)
+        throws com.fasterxml.jackson.core.JsonProcessingException {
+        String json = output == null ? "" : output.strip();
+        if (json.startsWith("```") && json.endsWith("```") && json.length() >= 6) {
+            json = json.substring(3, json.length() - 3).strip().replaceFirst("(?i)^json\\s*", "");
+        }
+        GuidedTurnDecision decision = mapper.readerFor(GuidedTurnDecision.class)
+            .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(json);
+        if (decision == null || decision.action() == null) throw new IllegalArgumentException("Missing guided action");
+        return decision;
     }
 
     private static final String GUIDED_SYSTEM_INSTRUCTIONS = """
