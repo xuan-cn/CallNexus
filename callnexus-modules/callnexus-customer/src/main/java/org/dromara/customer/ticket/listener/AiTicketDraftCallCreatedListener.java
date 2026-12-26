@@ -9,7 +9,7 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.util.StringUtils;
 
-/** ×øÏ¯¹¤×÷Ì¨°´Í¨»°½¨µ¥ºó£¬¹Ø±Õ¸ÃÍ¨»°ÈÔ´ıÈ·ÈÏµÄÖÇÄÜÌå²İ¸å¡£ */
+/** åå¸­å·¥ä½œå°æŒ‰é€šè¯å»ºå•åï¼Œå…³é—­è¯¥é€šè¯ä»å¾…ç¡®è®¤çš„æ™ºèƒ½ä½“è‰ç¨¿ã€‚ */
 @Slf4j
 @Component
 @RequiredArgsConstructor

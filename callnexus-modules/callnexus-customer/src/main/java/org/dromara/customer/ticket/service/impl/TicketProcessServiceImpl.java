@@ -23,6 +23,9 @@ import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
 import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.service.TicketProcessService;
+import org.dromara.customer.form.domain.FormBusinessType;
+import org.dromara.customer.form.service.DynamicFormSubmissionService;
+import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
 import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.domain.WaterTicketSecondaryOp;
@@ -62,6 +65,8 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final TicketApplicationService ticketApplicationService;
     private final TicketClaimService ticketClaimService;
+    private final TicketUrgencyLevelService ticketUrgencyLevelService;
+    private final DynamicFormSubmissionService formSubmissionService;
     private final ApplicationEventPublisher eventPublisher;
     private final JdbcTemplate jdbcTemplate;
 
@@ -800,26 +805,40 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private TicketResponse urge(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
         String content = requireContent(request.getContent(), "请填写催办说明（用户再次来电催进度）");
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("管网二级工单无催办接口，填错请终止后重发");
+        }
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalTicketOperable(ticket);
             assertInternalSecondaryOp(ticket);
             ticket.setUrgedFlag("是");
             ticketMapper.updateById(ticket);
             Map<String, Object> extra = secondaryExtra(request, null, null);
             extra.put("scope", "INTERNAL");
+            String urgedDept = firstNonBlank(request.getSuggestedDeptName(), ticket.getAssignDeptName());
+            if (StringUtils.hasText(urgedDept)) {
+                extra.put("urgedDeptName", urgedDept.trim());
+            }
+            if (StringUtils.hasText(request.getSuggestedDeptCode())) {
+                extra.put("urgedDeptCode", request.getSuggestedDeptCode().trim());
+            }
+            if (StringUtils.hasText(request.getAttachments())) {
+                extra.put("attachments", request.getAttachments().trim());
+            }
             appendEvent(ticket, "URGE", "催办", content, extra);
             return ticketApplicationService.get(ticket.getId());
         }
-        assertInProgressFormal(ticket);
-        Map<String, Object> extra = secondaryExtra(request, null, null);
-        appendEvent(ticket, "URGE", "催办", content, extra);
-        syncDispatchFlag(ticket, "URGE", content);
-        saveSecondaryOp(ticket, "URGE", request, content, null, null);
-        return ticketApplicationService.get(ticket.getId());
+        throw new ServiceException("管网二级工单无催办接口，填错请终止后重发");
     }
 
     private TicketResponse resend(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
         String content = requireContent(request.getContent(), "请填写重发说明（办理不正确，原流程保留，子表补充）");
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("管网二级工单无重发补充接口，请先终止再重发");
+        }
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             assertInternalSecondaryOp(ticket);
             String prevNode = blankTo(ticket.getCurrentNodeName(), "");
@@ -854,25 +873,17 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             }
             return ticketApplicationService.get(ticket.getId());
         }
-        assertInProgressFormal(ticket);
-        Map<String, Object> extra = secondaryExtra(request, null, null);
-        if (StringUtils.hasText(request.getSuggestedDeptName())) {
-            extra.put("suggestedDeptName", request.getSuggestedDeptName().trim());
-        }
-        if (StringUtils.hasText(request.getSuggestedDeptCode())) {
-            extra.put("suggestedDeptCode", request.getSuggestedDeptCode().trim());
-        }
-        appendEvent(ticket, "RESEND", "重发", content, extra);
-        syncDispatchFlag(ticket, "RESEND", content);
-        saveSecondaryOp(ticket, "RESEND", request, content, null, null);
-        return ticketApplicationService.get(ticket.getId());
+        throw new ServiceException("管网二级工单无重发补充接口，请先终止再重发");
     }
 
     private TicketResponse terminate(Ticket ticket, TicketProcessActionRequest request) {
         if (ticket.getTicketStatus() == TicketStatus.CLOSED) {
             throw new ServiceException("已关闭工单不可终止");
         }
-        String content = requireContent(request.getContent(), "请填写终止原因（需用户明确不需要再处理）");
+        String content = requireContent(request.getContent(),
+            TicketHandlePaths.isInternal(ticket.getHandlePath())
+                ? "请填写终止原因（需用户明确不需要再处理）"
+                : "请填写终止原因（填错或不再办理）");
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             assertInternalSecondaryOp(ticket);
             Map<String, Object> extra = secondaryExtra(request, null, null);
@@ -896,9 +907,13 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         appendEvent(ticket, "TERMINATE", "终止工单", content, extra);
         syncDispatchFlag(ticket, "TERMINATE", content);
         saveSecondaryOp(ticket, "TERMINATE", request, content, null, null);
+        ticket.setTerminatedFlag("是");
         ticket.setTicketStatus(TicketStatus.CLOSED);
         ticket.setClosedAt(new Date());
+        ticket.setCloserName(operatorDisplayName());
         ticket.setProcessStatus("termination");
+        ticket.setCurrentNodeCode("TERMINATE");
+        ticket.setCurrentNodeName("终止");
         ticketMapper.updateById(ticket);
         return ticketApplicationService.get(ticket.getId());
     }
@@ -1113,30 +1128,11 @@ public class TicketProcessServiceImpl implements TicketProcessService {
 
     private TicketResponse follow(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
-        String content = requireContent(request.getContent(), "请填写新诉求内容");
-        String category = blankTo(request.getBizCategory(), ticket.getBizCategory());
-        String topic = blankTo(request.getBizTopic(), ticket.getBizTopic());
-        Map<String, Object> extra = secondaryExtra(request, category, topic);
-        appendEvent(ticket, "FOLLOW", "跟进·新诉求", content, extra);
-        // 跟进可补充主单诉求描述，不改办理环节
-        if (StringUtils.hasText(request.getBizCategory())) {
-            ticket.setBizCategory(request.getBizCategory().trim());
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())
+            && !TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            return followInternal(ticket, request);
         }
-        if (StringUtils.hasText(request.getBizTopic())) {
-            ticket.setBizTopic(request.getBizTopic().trim());
-        }
-        if (StringUtils.hasText(request.getDistrict())) {
-            ticket.setDistrict(request.getDistrict().trim());
-        }
-        if (StringUtils.hasText(request.getCallReason())) {
-            ticket.setCallReason(request.getCallReason().trim());
-        } else if (StringUtils.hasText(content)) {
-            String prev = blankTo(ticket.getCallReason(), "");
-            ticket.setCallReason(prev.isEmpty() ? content : prev + "\n【再来电诉求】" + content);
-        }
-        ticketMapper.updateById(ticket);
-        saveSecondaryOp(ticket, "FOLLOW", request, content, category, topic);
-        return ticketApplicationService.get(ticket.getId());
+        throw new ServiceException("管网二级工单无跟进接口，填错请终止后重发");
     }
 
     private void assertInProgressFormal(Ticket ticket) {
@@ -1216,6 +1212,10 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             payload.setContent(content);
             payload.setOperatedAt(LocalDateTime.now().format(TS));
             payload.setOperatorName(operatorDisplayName());
+            Long operatorId = safeOperatorId();
+            if (operatorId != null) {
+                payload.setOperatorId(String.valueOf(operatorId));
+            }
             WaterDtos.TicketSecondaryOpResult result = waterIntegrationService.pushSecondaryOp(payload);
             if (!Boolean.TRUE.equals(result.getAccepted())) {
                 throw new ServiceException(firstNonBlank(result.getMessage(), "二级系统未受理" + secondaryOpLabel(opType)));
@@ -1370,6 +1370,15 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             case "bizCategory" -> "业务类别";
             case "bizTopic" -> "二级主题";
             case "callReason" -> "问题描述";
+            case "callerNumber" -> "来电号码";
+            case "accountNo" -> "户号";
+            case "district" -> "所属区域";
+            case "contactName" -> "联系人";
+            case "contactPhone" -> "联系电话";
+            case "address" -> "联系地址";
+            case "communityName" -> "小区名称";
+            case "callSource" -> "工单来源";
+            case "urgencyLevelId", "urgencyName" -> "紧急程度";
             default -> field;
         };
     }
@@ -1419,29 +1428,320 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         return ticketApplicationService.get(ticket.getId());
     }
 
+    private TicketResponse followInternal(Ticket ticket, TicketProcessActionRequest request) {
+        assertInternalTicketOperable(ticket);
+        String content = requireContent(request.getContent(), "请填写跟进内容");
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("action", "FOLLOW");
+        extra.put("fromNode", TicketHandlePaths.normalizeInternalNode(blankTo(ticket.getCurrentNodeName(), "")));
+        String deptName = blankTo(ticket.getAssignDeptName(), "");
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user != null && StringUtils.hasText(user.getDeptName())) {
+                deptName = user.getDeptName().trim();
+            }
+        } catch (Exception ignored) {
+            // keep assign dept
+        }
+        extra.put("deptName", deptName);
+        if (StringUtils.hasText(request.getAttachments())) {
+            extra.put("attachments", request.getAttachments().trim());
+        }
+        appendEvent(ticket, "INTERNAL_FOLLOW", "跟进", content, extra);
+        return ticketApplicationService.get(ticket.getId());
+    }
+
     private TicketResponse editContent(Ticket ticket, TicketProcessActionRequest request) {
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("当前仅内部工单支持修改受理信息");
+        }
+        assertInternalTicketOperable(ticket);
+        assertInternalSecondaryOp(ticket);
+
         Map<String, Object> changes = new LinkedHashMap<>();
-        if (StringUtils.hasText(request.getBizCategory())) {
-            changes.put("bizCategory", request.getBizCategory().trim());
-            ticket.setBizCategory(request.getBizCategory().trim());
+        applyEditText(changes, "callerNumber", ticket.getCallerNumber(), request.getCallerNumber(), ticket::setCallerNumber);
+        applyEditText(changes, "accountNo", ticket.getAccountNo(), request.getAccountNo(), ticket::setAccountNo);
+        applyEditOption(changes, "district", ticket, ticket.getDistrict(), request.getDistrict(), "district", ticket::setDistrict);
+        applyEditOption(changes, "bizCategory", ticket, ticket.getBizCategory(), request.getBizCategory(), "bizCategory", ticket::setBizCategory);
+        applyEditOption(changes, "bizTopic", ticket, ticket.getBizTopic(), request.getBizTopic(), "bizTopic", ticket::setBizTopic);
+        applyEditText(changes, "callReason", ticket.getCallReason(), request.getCallReason(), ticket::setCallReason);
+        applyEditCallSource(changes, ticket, request.getCallSource());
+        if (StringUtils.hasText(request.getContactPhone())
+            && !StringUtils.hasText(request.getCallerNumber())) {
+            applyEditText(changes, "callerNumber", ticket.getCallerNumber(), request.getContactPhone(), ticket::setCallerNumber);
         }
-        if (StringUtils.hasText(request.getBizTopic())) {
-            changes.put("bizTopic", request.getBizTopic().trim());
-            ticket.setBizTopic(request.getBizTopic().trim());
+        if (request.getUrgencyLevelId() != null
+            && !request.getUrgencyLevelId().equals(ticket.getUrgencyLevelId())) {
+            ticketUrgencyLevelService.applyToTicket(ticket, request.getUrgencyLevelId());
+            changes.put("urgencyLevelId", request.getUrgencyLevelId());
+            changes.put("urgencyName", ticket.getUrgencyName());
         }
-        if (StringUtils.hasText(request.getCallReason())) {
-            changes.put("callReason", request.getCallReason().trim());
-            ticket.setCallReason(request.getCallReason().trim());
-        }
-        if (changes.isEmpty() && !StringUtils.hasText(request.getContent())) {
+
+        Map<String, Object> formData = new LinkedHashMap<>(
+            formSubmissionService.getFormData(FormBusinessType.TICKET, ticket.getId()));
+        boolean formChanged = syncEditFormFields(ticket, request, formData, changes);
+        formChanged |= normalizeExistingFormOptions(ticket, formData);
+        if (changes.isEmpty() && !formChanged && !StringUtils.hasText(request.getContent())) {
             throw new ServiceException("没有可修改的内容");
         }
         ticketMapper.updateById(ticket);
+        if (formChanged && ticket.getTemplateId() != null) {
+            formSubmissionService.validateAndSave(ticket.getTemplateId(), FormBusinessType.TICKET, ticket.getId(), formData);
+        }
         String changedLabels = changes.keySet().stream().map(this::editFieldLabel).reduce((a, b) -> a + "、" + b).orElse("");
         appendEvent(ticket, "EDIT", "修改工单内容",
             firstNonBlank(request.getContent(), StringUtils.hasText(changedLabels) ? "修改字段：" + changedLabels : "修改工单内容"),
             changes);
         return ticketApplicationService.get(ticket.getId());
+    }
+
+    private void applyEditText(Map<String, Object> changes, String key, String current, String incoming,
+                               java.util.function.Consumer<String> setter) {
+        if (incoming == null) {
+            return;
+        }
+        String next = incoming.trim();
+        String prev = current == null ? "" : current.trim();
+        if (next.equals(prev)) {
+            return;
+        }
+        setter.accept(next.isEmpty() ? null : next);
+        changes.put(key, next);
+    }
+
+    private void applyEditOption(Map<String, Object> changes, String key, Ticket ticket, String current, String incoming,
+                                 String kind, java.util.function.Consumer<String> setter) {
+        if (incoming == null) {
+            return;
+        }
+        String next = normalizeTicketOption(ticket, incoming.trim(), kind);
+        String prev = current == null ? "" : current.trim();
+        String prevNorm = normalizeTicketOption(ticket, prev, kind);
+        if (blankTo(next, "").equals(blankTo(prevNorm, "")) || blankTo(next, "").equals(prev)) {
+            return;
+        }
+        setter.accept(StringUtils.hasText(next) ? next : null);
+        changes.put(key, next);
+    }
+
+    private void applyEditCallSource(Map<String, Object> changes, Ticket ticket, String incoming) {
+        if (incoming == null) {
+            return;
+        }
+        String next = incoming.trim();
+        String prev = blankTo(ticket.getCallSource(), "");
+        if (next.equalsIgnoreCase(prev)) {
+            return;
+        }
+        ticket.setCallSource(next.isEmpty() ? null : next);
+        changes.put("callSource", next);
+    }
+
+    private boolean normalizeExistingFormOptions(Ticket ticket, Map<String, Object> formData) {
+        if (ticket.getTemplateId() == null || formData == null || formData.isEmpty()) {
+            return false;
+        }
+        String tenant = TenantHelper.getTenantId();
+        List<Map<String, Object>> fields = loadTemplateFields(ticket.getTemplateId(), tenant);
+        boolean changed = false;
+        for (Map<String, Object> field : fields) {
+            String fieldCode = String.valueOf(field.getOrDefault("field_code", "")).trim();
+            if (!StringUtils.hasText(fieldCode) || !formData.containsKey(fieldCode)) {
+                continue;
+            }
+            Object current = formData.get(fieldCode);
+            if (current == null) {
+                continue;
+            }
+            String prev = String.valueOf(current).trim();
+            if (!StringUtils.hasText(prev)) {
+                continue;
+            }
+            String next = normalizeFormOption(ticket.getTemplateId(), fieldCode, prev, fields);
+            if (!prev.equals(next)) {
+                formData.put(fieldCode, next);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private boolean syncEditFormFields(Ticket ticket, TicketProcessActionRequest request,
+                                       Map<String, Object> formData, Map<String, Object> changes) {
+        if (ticket.getTemplateId() == null) {
+            return false;
+        }
+        String tenant = TenantHelper.getTenantId();
+        TicketMapper.TicketBusinessFields mapping = StringUtils.hasText(tenant)
+            ? ticketMapper.selectTicketBusinessFields(tenant, ticket.getTemplateId())
+            : null;
+        List<Map<String, Object>> fields = loadTemplateFields(ticket.getTemplateId(), tenant);
+        boolean changed = false;
+        Long templateId = ticket.getTemplateId();
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.categoryField(),
+            new String[] {"bizCategory", "level1"}, new String[] {"工单类别", "工单类型", "业务类型"},
+            request.getBizCategory(), changes, "bizCategory");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.topicField(),
+            new String[] {"bizTopic", "level2"}, new String[] {"工单主题", "业务主题"},
+            request.getBizTopic(), changes, "bizTopic");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.regionField(),
+            new String[] {"district", "region"}, new String[] {"所属区域", "区域"},
+            request.getDistrict(), changes, "district");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.reasonField(),
+            new String[] {"callReason", "issueDescription"}, new String[] {"问题描述", "来电原因"},
+            request.getCallReason(), changes, "callReason");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.accountField(),
+            new String[] {"accountNo"}, new String[] {"户号"},
+            request.getAccountNo(), changes, "accountNo");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.phoneField(),
+            new String[] {"contactPhone", "phone", "callerNumber"}, new String[] {"联系电话"},
+            firstNonBlank(request.getContactPhone(), request.getCallerNumber()), changes, "contactPhone");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"contactName", "customerName"}, new String[] {"联系人", "客户姓名"},
+            request.getContactName(), changes, "contactName");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"address", "contactAddress"}, new String[] {"联系地址", "地址"},
+            request.getAddress(), changes, "address");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"communityName", "community", "estateName"}, new String[] {"小区名称", "小区"},
+            request.getCommunityName(), changes, "communityName");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"callSource", "sourceChannel", "ticketSource"}, new String[] {"工单来源", "来源"},
+            request.getCallSource(), changes, "callSource");
+        return changed;
+    }
+
+    private boolean putMappedFormValue(Long templateId, Map<String, Object> formData, List<Map<String, Object>> fields,
+                                       String mappedCode, String[] codes, String[] labels, String incoming,
+                                       Map<String, Object> changes, String changeKey) {
+        if (incoming == null) {
+            return false;
+        }
+        String fieldCode = resolveFormFieldCode(fields, mappedCode, codes, labels);
+        if (!StringUtils.hasText(fieldCode)) {
+            return false;
+        }
+        String next = normalizeFormOption(templateId, fieldCode, incoming.trim(), fields);
+        Object current = formData.get(fieldCode);
+        String prev = current == null ? "" : String.valueOf(current).trim();
+        if (next.equals(prev)) {
+            return false;
+        }
+        formData.put(fieldCode, next);
+        changes.putIfAbsent(changeKey, next);
+        return true;
+    }
+
+    private String resolveFormFieldCode(List<Map<String, Object>> fields, String mappedCode,
+                                        String[] codes, String[] labels) {
+        if (StringUtils.hasText(mappedCode)) {
+            return mappedCode.trim();
+        }
+        for (Map<String, Object> field : fields) {
+            String code = String.valueOf(field.getOrDefault("field_code", "")).trim();
+            String name = String.valueOf(field.getOrDefault("field_name", "")).trim();
+            for (String item : codes) {
+                if (item.equals(code)) {
+                    return code;
+                }
+            }
+            for (String label : labels) {
+                if (label.equals(name)) {
+                    return code;
+                }
+            }
+        }
+        return null;
+    }
+
+    private String normalizeTicketOption(Ticket ticket, String incoming, String kind) {
+        if (!StringUtils.hasText(incoming) || ticket.getTemplateId() == null) {
+            return incoming;
+        }
+        String tenant = TenantHelper.getTenantId();
+        TicketMapper.TicketBusinessFields mapping = StringUtils.hasText(tenant)
+            ? ticketMapper.selectTicketBusinessFields(tenant, ticket.getTemplateId())
+            : null;
+        List<Map<String, Object>> fields = loadTemplateFields(ticket.getTemplateId(), tenant);
+        String fieldCode = switch (kind) {
+            case "bizCategory" -> resolveFormFieldCode(fields, mapping == null ? null : mapping.categoryField(),
+                new String[] {"bizCategory", "level1"}, new String[] {"工单类别", "工单类型", "业务类型"});
+            case "bizTopic" -> resolveFormFieldCode(fields, mapping == null ? null : mapping.topicField(),
+                new String[] {"bizTopic", "level2"}, new String[] {"工单主题", "业务主题"});
+            case "district" -> resolveFormFieldCode(fields, mapping == null ? null : mapping.regionField(),
+                new String[] {"district", "region"}, new String[] {"所属区域", "区域"});
+            default -> null;
+        };
+        return normalizeFormOption(ticket.getTemplateId(), fieldCode, incoming.trim(), fields);
+    }
+
+    private String normalizeFormOption(Long templateId, String fieldCode, String incoming, List<Map<String, Object>> fields) {
+        if (templateId == null || !StringUtils.hasText(fieldCode) || !StringUtils.hasText(incoming)) {
+            return incoming;
+        }
+        boolean knownField = fields.stream().anyMatch(field ->
+            fieldCode.equals(String.valueOf(field.getOrDefault("field_code", "")).trim()));
+        if (!knownField) {
+            return incoming;
+        }
+        List<Map<String, Object>> options = jdbcTemplate.queryForList("""
+            SELECT o.option_value, o.option_label
+            FROM cc_form_field f
+            JOIN cc_form_field_option o ON o.field_id = f.id AND o.deleted = 0
+            WHERE f.template_id = ? AND f.field_code = ? AND f.deleted = 0
+            """, templateId, fieldCode);
+        for (Map<String, Object> option : options) {
+            String value = String.valueOf(option.getOrDefault("option_value", "")).trim();
+            String label = String.valueOf(option.getOrDefault("option_label", "")).trim();
+            if (incoming.equals(value) || incoming.equals(label) || districtAliasMatch(incoming, label)) {
+                return value;
+            }
+        }
+        return incoming;
+    }
+
+    private boolean districtAliasMatch(String incoming, String label) {
+        String left = districtAlias(incoming);
+        String right = districtAlias(label);
+        return StringUtils.hasText(left) && left.equals(right);
+    }
+
+    private String districtAlias(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
+        }
+        return switch (raw.trim()) {
+            case "eastDistrict", "east", "东区", "城东区" -> "城东区";
+            case "westDistrict", "west", "西区", "城西区" -> "城西区";
+            case "northDistrict", "north", "北区", "城北区" -> "城北区";
+            case "southDistrict", "southNewDistrict", "南区", "城南新区" -> "城南新区";
+            case "haihuNewDistrict", "海湖新区" -> "海湖新区";
+            case "economicDevelopmentZone", "经开区" -> "经开区";
+            case "biotechPark", "生物园区" -> "生物园区";
+            case "equipmentPark", "装备园区" -> "装备园区";
+            case "duoba", "多巴" -> "多巴";
+            case "other", "其他" -> "其他";
+            default -> raw.trim();
+        };
+    }
+
+    private List<Map<String, Object>> loadTemplateFields(Long templateId, String tenant) {
+        if (templateId == null) {
+            return List.of();
+        }
+        if (StringUtils.hasText(tenant)) {
+            return jdbcTemplate.queryForList("""
+                SELECT field_code, field_name
+                FROM cc_form_field
+                WHERE tenant_id = ? AND template_id = ? AND deleted = 0
+                """, tenant, templateId);
+        }
+        return jdbcTemplate.queryForList("""
+            SELECT field_code, field_name
+            FROM cc_form_field
+            WHERE template_id = ? AND deleted = 0
+            """, templateId);
     }
 
     private void syncDispatchFlag(Ticket ticket, String action, String content) {

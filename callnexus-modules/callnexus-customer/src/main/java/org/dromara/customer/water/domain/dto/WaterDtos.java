@@ -300,6 +300,8 @@ public final class WaterDtos {
         private String content;
         private String operatedAt;
         private String operatorName;
+        /** 终止接口 complete_id */
+        private String operatorId;
     }
 
     @Data

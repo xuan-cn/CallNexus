@@ -31,15 +31,17 @@ public final class WaterDefaults {
         list.add(endpoint("affectedUsersGis", "affected-users GIS", "/webgis/iframe.html", "Weipigis iframe", "GIS"));
         list.add(endpoint("departments", "转办部门树", "/departments", "平台→客户", null));
         list.add(endpoint("departmentSuggest", "转办部门建议", "/departments/suggest", "平台→客户", null));
-        // 管网管理部 → UniBPM 发起流程（字段对齐第三方文档；baseUrl/流程编码/creator 在平台配置）
-        list.add(endpoint("ticketPush", "二级工单推送(管网发起流程)",
-            "/hddev/api/unibpm/task/{processCode}/start.json", "平台→客户", "PIPE"));
-        list.add(endpoint("ticketUrge", "工单催办", "/tickets/urge", "平台→客户", null));
-        list.add(endpoint("ticketResend", "工单重发补充", "/tickets/resend", "平台→客户", null));
-        list.add(endpoint("ticketTerminate", "工单终止", "/tickets/terminate", "平台→客户", null));
-        list.add(endpoint("ticketFollow", "工单跟进/新诉求", "/tickets/follow", "平台→客户", null));
+        // 管网管理部 → customize-api（西宁智慧水务平台接口说明）
+        list.add(endpoint("ticketPush", "二级工单创建",
+            "/bpm/customize-api/{processId}/create-order/", "平台→客户", "PIPE"));
+        list.add(endpoint("ticketUrge", "工单催办", "/tickets/urge", "平台→客户", null, false));
+        list.add(endpoint("ticketResend", "工单重发补充", "/tickets/resend", "平台→客户", null, false));
+        list.add(endpoint("ticketTerminate", "工单终止",
+            "/bpm/customize-api/{ticketNo}/end", "平台→客户", "PIPE"));
+        list.add(endpoint("ticketFollow", "工单跟进/新诉求", "/tickets/follow", "平台→客户", null, false));
         list.add(endpoint("ticketCallback", "工单状态回调(SynOrderState)", "/callback/home/SynOrderState", "客户→平台", null));
-        list.add(endpoint("ticketStatus", "工单状态查询", "/tickets/status", "平台→客户", null));
+        list.add(endpoint("ticketStatus", "工单详情/历史",
+            "/bpm/customize-api/instance/history/{ticketNo}", "平台→客户", "PIPE"));
         return list;
     }
 
@@ -54,15 +56,14 @@ public final class WaterDefaults {
     }
 
     /**
-     * 管网二级（UniBPM 发起流程）。
-     * remark: adapter/processCode/creatorId/creatorName；Uniwaterutoken 与 Bearer 同源。
-     * baseUrl 填统一平台根地址（含或不含 /hddev 均可，与 path 拼接）。
+     * 管网二级（customize-api）。
+     * remark: adapter/processId/creatorId/creatorName；baseUrl 填 BPM 根地址，如 http://ip:8080。
      */
     private static WaterDtos.PlatformConfig pipeNetworkPlatform() {
-        WaterDtos.PlatformConfig item = platform("PIPE", "管网二级(UniBPM)", "BEARER");
+        WaterDtos.PlatformConfig item = platform("PIPE", "管网二级", "BEARER");
         item.setBaseUrl("");
         item.setTimeoutMs(15000);
-        item.setRemark("{\"adapter\":\"unibpm\",\"processCode\":\"\",\"creatorId\":\"\",\"creatorName\":\"智能客服\"}");
+        item.setRemark("{\"adapter\":\"customize\",\"processId\":\"\",\"creatorId\":\"\",\"creatorName\":\"智能客服\"}");
         return item;
     }
 
@@ -110,10 +111,15 @@ public final class WaterDefaults {
     }
 
     private static WaterDtos.EndpointConfig endpoint(String key, String name, String path, String direction, String platformCode) {
+        return endpoint(key, name, path, direction, platformCode, true);
+    }
+
+    private static WaterDtos.EndpointConfig endpoint(String key, String name, String path, String direction,
+                                                     String platformCode, boolean enabled) {
         WaterDtos.EndpointConfig item = new WaterDtos.EndpointConfig();
         item.setKey(key);
         item.setName(name);
-        item.setEnabled(true);
+        item.setEnabled(enabled);
         item.setPath(path);
         item.setDirection(direction);
         item.setPlatformCode(platformCode);

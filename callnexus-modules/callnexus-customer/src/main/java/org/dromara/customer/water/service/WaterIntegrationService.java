@@ -415,11 +415,11 @@ public class WaterIntegrationService {
             throw new ServiceException("二次操作缺少 opType 或 ticketNo");
         }
         String op = request.getOpType().trim().toUpperCase();
+        if ("URGE".equals(op) || "RESEND".equals(op) || "FOLLOW".equals(op)) {
+            throw new ServiceException("管网二级仅提供创建、查询、终止接口，不支持" + op);
+        }
         String apiKey = switch (op) {
-            case "URGE" -> "ticketUrge";
-            case "RESEND" -> "ticketResend";
             case "TERMINATE" -> "ticketTerminate";
-            case "FOLLOW" -> "ticketFollow";
             default -> throw new ServiceException("不支持的二次操作: " + op);
         };
         WaterIntegrationConfig config = requireConfig();
@@ -428,9 +428,13 @@ public class WaterIntegrationService {
         if (!StringUtils.hasText(request.getOperatedAt())) {
             request.setOperatedAt(LocalDateTime.now().format(TS));
         }
-        return isMock(config)
-            ? mockClient.ticketSecondaryOp(request)
-            : httpClient.ticketSecondaryOp(config, apiKey, request);
+        if (isMock(config) || !httpClient.isRemoteReady(config, apiKey)) {
+            WaterDtos.TicketSecondaryOpResult local = new WaterDtos.TicketSecondaryOpResult();
+            local.setAccepted(true);
+            local.setMessage("二级终止接口未接通，已本地终止");
+            return local;
+        }
+        return httpClient.ticketSecondaryOp(config, apiKey, request);
     }
 
     public WaterDtos.TicketPushResult pushTicket(WaterDtos.TicketPushRequest request) {
@@ -910,14 +914,11 @@ public class WaterIntegrationService {
                 case "ticketStatus" -> queryStatus(
                     param(params, "ticketNo", "DEMO0001"),
                     blankToNull(param(params, "externalTicketNo", "")));
-                case "ticketUrge", "ticketResend", "ticketTerminate", "ticketFollow" -> {
+                case "ticketUrge", "ticketResend", "ticketFollow" ->
+                    throw new ServiceException("管网二级仅提供创建、查询、终止接口，不支持" + apiKey);
+                case "ticketTerminate" -> {
                     WaterDtos.TicketSecondaryOpRequest req = new WaterDtos.TicketSecondaryOpRequest();
-                    String op = switch (apiKey) {
-                        case "ticketUrge" -> "URGE";
-                        case "ticketResend" -> "RESEND";
-                        case "ticketTerminate" -> "TERMINATE";
-                        default -> "FOLLOW";
-                    };
+                    String op = "TERMINATE";
                     req.setOpType(param(params, "opType", op));
                     req.setTicketNo(param(params, "ticketNo", "DEMO0001"));
                     req.setExternalTicketNo(param(params, "externalTicketNo", "W2-DEMO0001"));
@@ -1371,6 +1372,7 @@ public class WaterIntegrationService {
             }
             merged.setTokenUrl(item.getTokenUrl() == null ? "" : item.getTokenUrl().trim());
             merged.setRemark(item.getRemark() == null ? "" : item.getRemark().trim());
+            normalizePipePlatform(merged);
             result.add(merged);
         }
         // 补齐新增默认平台（如 GIS），避免老配置读不到
@@ -1380,6 +1382,7 @@ public class WaterIntegrationService {
             }
             WaterDtos.PlatformConfig old = previous.get(def.getCode());
             if (old != null) {
+                normalizePipePlatform(old);
                 result.add(old);
             } else {
                 result.add(def);
@@ -1389,6 +1392,48 @@ public class WaterIntegrationService {
             return new ArrayList<>(WaterDefaults.platforms());
         }
         return result;
+    }
+
+    /** 老配置里的 UniBPM 备注迁到新文档 customize-api，保留已填流程编码和创建人。 */
+    private void normalizePipePlatform(WaterDtos.PlatformConfig item) {
+        if (item == null || !"PIPE".equals(item.getCode())) {
+            return;
+        }
+        if (!StringUtils.hasText(item.getName()) || item.getName().contains("UniBPM")) {
+            item.setName("管网二级");
+        }
+        Map<String, Object> remark = new java.util.LinkedHashMap<>();
+        if (StringUtils.hasText(item.getRemark()) && item.getRemark().trim().startsWith("{")) {
+            try {
+                Object parsed = JsonUtils.parseObject(item.getRemark(), Object.class);
+                if (parsed instanceof Map<?, ?> map) {
+                    map.forEach((k, v) -> {
+                        if (k != null) {
+                            remark.put(String.valueOf(k), v);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+                // 非 JSON 备注直接换成默认
+            }
+        }
+        Object processId = remark.get("processId");
+        if (processId == null || !StringUtils.hasText(String.valueOf(processId))) {
+            Object processCode = remark.get("processCode");
+            if (processCode != null && StringUtils.hasText(String.valueOf(processCode))) {
+                remark.put("processId", String.valueOf(processCode).trim());
+            } else {
+                remark.put("processId", "");
+            }
+        }
+        if (remark.get("creatorId") == null) {
+            remark.put("creatorId", "");
+        }
+        if (remark.get("creatorName") == null || !StringUtils.hasText(String.valueOf(remark.get("creatorName")))) {
+            remark.put("creatorName", "智能客服");
+        }
+        remark.put("adapter", "customize");
+        item.setRemark(JsonUtils.toJsonString(remark));
     }
 
     private List<WaterDtos.PlatformConfig> maskPlatforms(List<WaterDtos.PlatformConfig> platforms) {
@@ -1559,13 +1604,16 @@ public class WaterIntegrationService {
             WaterDtos.EndpointConfig merged = new WaterDtos.EndpointConfig();
             merged.setKey(item.getKey());
             merged.setEnabled(item.getEnabled() == null || item.getEnabled());
-            // 回调 / 管网发起流程：以平台默认为准，避免旧配置仍停留在占位 path
-            if ("ticketCallback".equals(item.getKey()) || "ticketPush".equals(item.getKey())) {
+            // 管网热线接口以文档默认为准，避免旧 UniBPM /tickets/* 占位地址
+            if ("ticketCallback".equals(item.getKey()) || "ticketPush".equals(item.getKey())
+                || "ticketTerminate".equals(item.getKey()) || "ticketStatus".equals(item.getKey())
+                || "ticketUrge".equals(item.getKey()) || "ticketResend".equals(item.getKey())
+                || "ticketFollow".equals(item.getKey())) {
                 merged.setName(StringUtils.hasText(base.getName()) ? base.getName() : item.getName());
                 merged.setPath(StringUtils.hasText(base.getPath()) ? base.getPath() : item.getPath());
                 merged.setDirection(StringUtils.hasText(base.getDirection()) ? base.getDirection() : item.getDirection());
-                if ("ticketPush".equals(item.getKey()) && StringUtils.hasText(base.getPlatformCode())
-                    && !StringUtils.hasText(item.getPlatformCode())) {
+                merged.setEnabled(base.getEnabled() == null || base.getEnabled());
+                if (StringUtils.hasText(base.getPlatformCode())) {
                     merged.setPlatformCode(base.getPlatformCode());
                 } else {
                     merged.setPlatformCode(StringUtils.hasText(item.getPlatformCode()) ? item.getPlatformCode().trim() : null);

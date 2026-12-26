@@ -30,7 +30,7 @@ captcha:
   # 数字验证码位数
   numberLength: 1
   # 字符验证码长度
-  charLength: 1
+  charLength: 4
 
 # 日志配置
 logging:
@@ -126,6 +126,7 @@ security:
     - /api/internal/asr/realtime/**
     - /openapi/oauth/**
     - /openapi/v1/**
+    - /api/v1/water/callback/**
     - /*/api-docs
     - /*/api-docs/**
     - /warm-flow-ui/config

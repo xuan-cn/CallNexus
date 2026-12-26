@@ -12,7 +12,7 @@ import org.springframework.stereotype.Component;
 import java.util.Date;
 import java.util.List;
 
-/** ¼Æ»®/ÁÙÊ±Í£Ë®ÔÚÔ¤¼Æ»Ö¸´Âú 48 Ğ¡Ê±ºó×Ô¶¯¸´Ë®£¬²¢Éú³É¸´Ë®Í¨Öª¡£ */
+/** è®¡åˆ’/ä¸´æ—¶åœæ°´åœ¨é¢„è®¡æ¢å¤æ»¡ 48 å°æ—¶åè‡ªåŠ¨å¤æ°´ï¼Œå¹¶ç”Ÿæˆå¤æ°´é€šçŸ¥ã€‚ */
 @Slf4j
 @Component
 @RequiredArgsConstructor
