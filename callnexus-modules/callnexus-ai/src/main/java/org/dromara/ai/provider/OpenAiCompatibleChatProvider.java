@@ -1,6 +1,7 @@
 package org.dromara.ai.provider;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.dromara.ai.service.PhoneTurnMetrics;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.springframework.stereotype.Component;
@@ -17,12 +18,23 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
     @Override
     public ChatResult chat(ChatRequest request) {
         try {
+            PhoneTurnMetrics.point("modelPrepareStart");
             Map<String, Object> body = body(request, false);
-            HttpResponse<String> response = OpenAiCompatibleSupport.client(request.provider()).send(
-                OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body),
-                java.net.http.HttpResponse.BodyHandlers.ofString());
-            OpenAiCompatibleSupport.requireSuccess(response.statusCode(), response.body(), "Chat");
-            JsonNode root = JsonUtils.getObjectMapper().readTree(response.body());
+            var response = send(request, body);
+            if ((response.http().statusCode() == 400 || response.http().statusCode() == 422)
+                && response.http().body().contains("response_format") && request.jsonObject()
+                && !OpenAiCompatibleSupport.options(request.model()).containsKey("response_format")
+                && body.remove("response_format") != null) {
+                // 部分兼容服务不支持 JSON 模式，保留原有提示词约束。
+                PhoneTurnMetrics.retry();
+                response = send(request, body);
+            }
+            OpenAiCompatibleSupport.requireSuccess(response.http().statusCode(), response.http().body(), "Chat");
+            JsonNode root = JsonUtils.getObjectMapper().readTree(response.http().body());
+            if (response.attempt() != null) {
+                response.attempt().parsed();
+                response.attempt().usage(root);
+            }
             JsonNode message = root.path("choices").path(0).path("message");
             String content = message.path("content").asText("");
             if (content.isBlank()) {
@@ -49,22 +61,33 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
     public ChatResult stream(ChatRequest request, Consumer<String> deltaConsumer) {
         StringBuilder answer = new StringBuilder();
         try {
-            HttpResponse<Stream<String>> response = OpenAiCompatibleSupport.client(request.provider()).send(
-                OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body(request, true)),
-                java.net.http.HttpResponse.BodyHandlers.ofLines());
+            PhoneTurnMetrics.point("modelPrepareStart");
+            var body = body(request, true);
+            var client = OpenAiCompatibleSupport.client(request.provider());
+            var http = OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body);
+            var handler = HttpResponse.BodyHandlers.ofLines();
+            var attempt = PhoneTurnMetrics.attempt(body);
+            HttpResponse<Stream<String>> response = attempt == null ? client.send(http, handler) : attempt.send(client, http, handler);
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 String error;
                 try (Stream<String> lines = response.body()) { error = String.join("\n", lines.toList()); }
                 OpenAiCompatibleSupport.requireSuccess(response.statusCode(), error, "Chat");
             }
             try (Stream<String> lines = response.body()) {
+                if (attempt != null) attempt.track(lines);
                 for (String line : (Iterable<String>) lines::iterator) {
                     if (!line.startsWith("data:")) continue;
+                    if (attempt != null) attempt.first("firstSse");
                     String data = line.substring(5).trim();
-                    if ("[DONE]".equals(data)) break;
+                    if ("[DONE]".equals(data)) {
+                        if (attempt != null) attempt.parsed();
+                        break;
+                    }
                     JsonNode root = JsonUtils.getObjectMapper().readTree(data);
+                    if (attempt != null) attempt.usage(root);
                     String delta = root.path("choices").path(0).path("delta").path("content").asText("");
                     if (!delta.isEmpty()) {
+                        if (attempt != null && !delta.isBlank()) attempt.first("firstContent");
                         answer.append(delta);
                         deltaConsumer.accept(delta);
                     }
@@ -82,11 +105,25 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
         }
     }
 
-    private Map<String, Object> body(ChatRequest request, boolean stream) {
+    private record Response(HttpResponse<String> http, PhoneTurnMetrics.Attempt attempt) {}
+
+    private Response send(ChatRequest request, Map<String, Object> body)
+        throws java.io.IOException, InterruptedException {
+        var client = OpenAiCompatibleSupport.client(request.provider());
+        var http = OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body);
+        var handler = HttpResponse.BodyHandlers.ofString();
+        var attempt = PhoneTurnMetrics.attempt(body);
+        return new Response(attempt == null ? client.send(http, handler) : attempt.send(client, http, handler), attempt);
+    }
+
+    Map<String, Object> body(ChatRequest request, boolean stream) {
         Map<String, Object> body = OpenAiCompatibleSupport.options(request.model());
         body.put("model", request.model().getModelName());
         body.put("messages", request.messages());
         body.put("stream", stream);
+        if (request.jsonObject() && !stream && !body.containsKey("structured_outputs")) {
+            body.putIfAbsent("response_format", Map.of("type", "json_object"));
+        }
         // CallNexus 全局会把 BigDecimal 序列化为字符串，而 OpenAI 协议要求 temperature 是 JSON 数字。
         if (request.temperature() != null) body.put("temperature", request.temperature().doubleValue());
         if (request.maxTokens() != null) body.put("max_tokens", request.maxTokens());

@@ -10,6 +10,8 @@ import org.mockito.ArgumentCaptor;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -55,12 +57,16 @@ class CustomHttpStreamingTtsProviderTest {
     }
 
     private void speak() {
+        submit();
+        verify(listener).onCompleted();
+    }
+
+    private void submit() {
         var session = new CustomHttpStreamingTtsProvider(http, audio, mapper, Runnable::run)
             .open(provider, request, listener);
         session.append("测试");
         session.commit();
         session.finish();
-        verify(listener).onCompleted();
     }
 
     @Test
@@ -83,6 +89,51 @@ class CustomHttpStreamingTtsProviderTest {
         var chunks = ArgumentCaptor.forClass(byte[].class);
         verify(listener, atLeast(2)).onAudio(chunks.capture());
         assertEquals(6400, chunks.getAllValues().stream().mapToInt(chunk -> chunk.length).sum());
+    }
+
+    @Test
+    void playsWaveBeforeResponseEndsAndUsesHeaderRate() {
+        provider.setStreamingTtsOptionsJson("{\"pcmStream\":true,\"sourceSampleRate\":8000}");
+        byte[] wav = audio.toWave(audio.normalize(new byte[640], "pcm", 16000, 16000));
+        var first = new CountDownLatch(1);
+        doAnswer(invocation -> { first.countDown(); return null; }).when(listener).onAudio(any());
+        server.createContext("/tts", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                exchange.getResponseHeaders().set("Content-Type", "audio/wav");
+                exchange.sendResponseHeaders(200, 0);
+                var out = exchange.getResponseBody();
+                out.write(wav, 0, wav.length - 320);
+                out.flush();
+                if (first.await(3, TimeUnit.SECONDS)) out.write(wav, wav.length - 320, 320);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        speak();
+        verify(listener).onStarted();
+        var chunks = ArgumentCaptor.forClass(byte[].class);
+        verify(listener, atLeast(2)).onAudio(chunks.capture());
+        assertEquals(320, chunks.getAllValues().stream().mapToInt(chunk -> chunk.length).sum());
+    }
+
+    @Test
+    void detectsWaveWithUnknownDataLengthInOctetStream() {
+        provider.setStreamingTtsOptionsJson("{\"pcmStream\":true}");
+        byte[] wav = audio.toWave(audio.normalize(new byte[320], "pcm", 8000, 8000));
+        java.util.Arrays.fill(wav, 40, 44, (byte) 0xff);
+        respond("/tts", "application/octet-stream", wav);
+        speak();
+        verify(listener).onAudio(new byte[320]);
+    }
+
+    @Test
+    void neverPlaysInvalidWaveAsRawAudio() {
+        provider.setStreamingTtsOptionsJson("{\"pcmStream\":true}");
+        respond("/tts", "audio/wav", new byte[100]);
+        submit();
+        verify(listener).onError(anyString());
+        verifyNoMoreInteractions(listener);
     }
 
     @Test

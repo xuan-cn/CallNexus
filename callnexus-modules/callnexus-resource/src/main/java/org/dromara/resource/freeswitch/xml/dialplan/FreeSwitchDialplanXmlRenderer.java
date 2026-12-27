@@ -357,7 +357,7 @@ public class FreeSwitchDialplanXmlRenderer {
                       %s%s
                       %s
                       <action application="set" data="continue_on_fail=true"/>
-                      <action application="bridge" data="user/%s"/>
+                      <action application="bridge" data="[absolute_codec_string=PCMA]user/%s"/>
                       %s
                     </condition>
                   </extension>
@@ -510,7 +510,7 @@ public class FreeSwitchDialplanXmlRenderer {
                       <action application="set" data="api_hangup_hook=bg_system /opt/callnexus/bin/upload-recording.sh ${callnexus_business_call_id} ${callnexus_recording_path}"/>
                       <action application="record_session" data="${callnexus_recording_path}"/>
                       <action application="set" data="domain_name=%s"/>
-                      <action application="bridge" data="user/%s@%s"/>
+                      <action application="bridge" data="[absolute_codec_string=PCMA]user/%s@%s"/>
                     </condition>
                   </extension>
                 </context>

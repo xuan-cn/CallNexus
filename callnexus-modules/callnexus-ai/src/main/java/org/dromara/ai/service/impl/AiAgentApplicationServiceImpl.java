@@ -10,6 +10,7 @@ import org.dromara.ai.domain.request.AiBusinessSubflowPreviewRequest.HistoryTurn
 import org.dromara.ai.domain.request.AiChatRequest;
 import org.dromara.ai.domain.response.*;
 import org.dromara.ai.knowledge.KnowledgeTextUtils;
+import org.dromara.ai.service.PhoneTurnMetrics;
 import org.dromara.ai.mapper.*;
 import org.dromara.ai.provider.*;
 import org.dromara.ai.service.AiAgentApplicationService;
@@ -338,14 +339,24 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         AiConversation conversation = prepareConversation(agent, 0L, request);
         AiMessage user = saveMessage(conversation, agent, "USER", text, "USER", "COMPLETED", null);
         boolean collecting = intake != null && intake.active() && !intake.saved();
+        if (!collecting && !allowSemanticConfirmation && pendingCapabilityId == null) {
+            var direct = directCapability(text, capabilities);
+            if (direct != null) {
+                log.info("AI 对话办事直接命中，conversationId={}，capabilityId={}", conversation.getId(), direct.capabilityId());
+                PhoneTurnMetrics.point("decisionComplete");
+                return new GuidedTurn(direct, null, null, null, "DIRECT_CAPABILITY");
+            }
+        }
         var path = GuidedTurnRouting.select(text, collecting);
         long retrievalStarted = System.nanoTime();
+        PhoneTurnMetrics.point("retrievalStart");
         boolean skipRetrieval = path == GuidedTurnRouting.Path.MODEL_NO_KNOWLEDGE
             || path == GuidedTurnRouting.Path.LIVE_QUERY || pendingCapabilityId != null;
         Retrieval retrieval = skipRetrieval
             ? new Retrieval("NONE", null, List.of(), false, null, null, null, null, path.name())
             : retrieve(agent, text);
         long retrievalFinished = System.nanoTime();
+        PhoneTurnMetrics.point("retrievalEnd");
         if (path == GuidedTurnRouting.Path.PROCEDURE && capabilities.isEmpty() && !collecting
             && !Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())
             && StringUtils.isBlank(handoffGuidance)
@@ -355,19 +366,22 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 (retrievalFinished - started) / 1_000_000L);
             var direct = new GuidedTurnDecision(GuidedCallPolicy.read(agent.getGuidedCallPolicyJson()).autoEnd()
                 ? GuidedTurnDecision.Action.CHECK_MORE : GuidedTurnDecision.Action.CHAT, retrieval.directAnswer(), Map.of(), null, null, null, null);
-            return new GuidedTurn(direct, null, null, null);
+            PhoneTurnMetrics.point("decisionComplete");
+            return new GuidedTurn(direct, null, null, null, "FAQ_DIRECT");
         }
         List<ChatMessage> messages = buildPrompt(agent, conversation.getId(), user, retrieval);
         String context = intake == null ? "本次不提供工单登记能力" : JsonUtils.toJsonString(Map.of(
             "fields", intake.collectionFields(), "currentValues", intake.values(), "missing", intake.missing(),
             "active", intake.active(), "saved", intake.saved()));
         String instruction = GUIDED_SYSTEM_INSTRUCTIONS;
+        PhoneTurnMetrics.count("protocolChars", instruction.length());
         if (!capabilities.isEmpty()) {
             instruction += """
 
                 先判断本轮是在回答当前事项，还是明确提出新的办理请求。上一问正在收集字段时，单独回答人名、地点、号码、
                 时间等，属于当前事项，应走 COLLECT 或 CONFIRM_FIELDS。不能因这些值恰好也是某项能力的入参而启动能力。
                 仅当用户本轮明确提出清单中的操作，或明确选择上一轮询问的办理项目时，返回 START_CAPABILITY，
+                目标明确即启动，缺少参数也必须启动，由子流程补采。不得用 CHAT 或 COLLECT 代替子流程询问参数。
                 并填写 capabilityId、capabilityRequestQuote、capabilityFields。请求依据必须是用户本轮原话中表达操作或选择的连续片段，
                 不是地址、号码等参数本身。参数只使用该能力声明的键、用户本轮原话中的值，不猜测。
                 用户原话可能指某个已配置能力但需要确认时，返回 ASK_CAPABILITY_CONFIRMATION、唯一候选的 capabilityId、
@@ -375,6 +389,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 同时提出多个事项且无先后顺序时，用 CHAT 问先办哪一个，不启动任何能力。转人工优先。
                 """ + "\n可用能力（配置数据）：" + JsonUtils.toJsonString(capabilities);
         }
+        PhoneTurnMetrics.count("capabilityChars", instruction.length() - GUIDED_SYSTEM_INSTRUCTIONS.length());
         if (previousTurn != null) {
             instruction += "\n上一轮已播完的问答（对话数据）：" + JsonUtils.toJsonString(previousTurn);
         }
@@ -393,7 +408,10 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             instruction += "\n当前没有待确认能力，不得返回 ACCEPT_CAPABILITY、REJECT_CAPABILITY 或 REASK_CAPABILITY。";
         }
         if (retrieval.directAnswer() != null) instruction += "\n已有参考答复：" + retrieval.directAnswer();
-        instruction += "\n办事与采集口径：" + StringUtils.defaultIfBlank(agent.getGuidedBusinessPrompt(), GUIDED_DEFAULT_BUSINESS_PROMPT);
+        String business = StringUtils.defaultIfBlank(agent.getGuidedBusinessPrompt(), GUIDED_DEFAULT_BUSINESS_PROMPT);
+        instruction += "\n办事与采集口径：" + business;
+        PhoneTurnMetrics.count("businessChars", business.length());
+        int ticketStart = instruction.length();
         if (Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())) {
             instruction += """
                 普通咨询自动留痕已开启。仅当客户本轮只问具体业务问题，而且本轮会直接答复（包括如实说明目前不能核实）时，
@@ -416,6 +434,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             instruction += "\n本单已记录有名称的地标，可作为待核实的位置线索。不要追问小区、门牌、片区或重复地标；"
                 + "不要把地标当作小区或填写推测的完整地址。仅采集其他缺项，齐全后复述事实并请求确认。";
         }
+        PhoneTurnMetrics.count("ticketRuleChars", instruction.length() - ticketStart);
+        PhoneTurnMetrics.count("ticketContextChars", context.length());
         if (StringUtils.isNotBlank(handoffGuidance)) instruction += "\n管理员的语义转人工口径：" + handoffGuidance;
         instruction += allowSemanticConfirmation
             ? "\n上一句已复述并请求确认。仅在客户这一句完整表达无条件同意按刚才信息登记，且没有更正、疑问或新要求时，"
@@ -425,27 +445,73 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         instruction += policy.instructions();
         if (intake != null && policy.protect()) instruction += "\n已问次数：" + JsonUtils.toJsonString(intake.questionCounts());
         messages.add(messages.size() - 1, new ChatMessage("system", instruction + "\n当前登记信息：" + context));
+        PhoneTurnMetrics.count("decisionSystemChars", messages.get(messages.size() - 2).content().length());
         AiModel model = requireModel(agent.getChatModelId(), "CHAT");
         AiModelProvider provider = requireProvider(model.getProviderId());
         long modelStarted = System.nanoTime();
-        ChatResult result = chatRegistry.get(provider.getProviderType()).chat(new ChatRequest(provider, model, messages,
-            agent.getTemperature(), Math.min(agent.getMaxOutputTokens() == null ? 2048 : agent.getMaxOutputTokens(), 2048)));
+        var decisionRequest = new ChatRequest(provider, model, messages, agent.getTemperature(),
+            Math.min(agent.getMaxOutputTokens() == null ? 2048 : agent.getMaxOutputTokens(), 2048), true);
+        PhoneTurnMetrics.point("modelPrepared");
+        GuidedTurnDecision decision = requestDecision(JsonUtils.getObjectMapper(), chatRegistry.get(provider.getProviderType()),
+            decisionRequest, conversation.getId());
         long modelFinished = System.nanoTime();
+        PhoneTurnMetrics.point("decisionComplete");
         log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，modelId={}，model={}，path={}，retrievalMs={}，promptPrepareMs={}，modelRoundTripMs={}，decisionTotalMs={}",
             agentId, conversation.getId(), model.getId(), model.getModelCode(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
             (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
             (modelFinished - started) / 1_000_000L);
-        String output = result == null ? null : result.content();
-        GuidedTurnDecision decision;
-        try {
-            decision = parseGuidedDecision(JsonUtils.getObjectMapper(), output);
-        } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException exception) {
-            log.warn("对话办事决策解析失败，conversationId={}，modelId={}，length={}，errorType={}",
-                conversation.getId(), model.getId(), StringUtils.length(output), exception.getClass().getSimpleName());
-            throw new ServiceException("未取得有效的对话办事结果");
-        }
+        log.info("AI 对话办事决策，conversationId={}，action={}，availableCapabilities={}，matchedCapabilityId={}",
+            conversation.getId(), decision.action(), capabilities.size(), capabilities.stream()
+                .map(GuidedTurnDecision.Capability::id).filter(id -> id.equals(decision.capabilityId())).findFirst().orElse(null));
         boolean learn = retrieval.learningMiss() && !collecting && GuidedTurnRouting.isFaqAnswer(text, decision);
-        return new GuidedTurn(decision, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore());
+        return new GuidedTurn(decision, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore(), path.name());
+    }
+
+    static GuidedTurnDecision directCapability(String text, List<GuidedTurnDecision.Capability> capabilities) {
+        String phrase = directPhrase(text);
+        if (phrase.isBlank() || phrase.matches("[0-9０-９\\s]+")) return null;
+        GuidedTurnDecision.Capability selected = null;
+        for (var capability : capabilities) {
+            // 只解析显式声明的整句；不从自然语言的反例、条件或能力名称中猜触发词。
+            boolean hit = Objects.toString(capability.triggerGuidance(), "").lines().map(String::strip)
+                .filter(line -> line.startsWith("直接触发：") || line.startsWith("直接触发:"))
+                .flatMap(line -> Arrays.stream(line.substring("直接触发：".length()).split("[、,，;；|]")))
+                .map(AiAgentApplicationServiceImpl::directPhrase).anyMatch(phrase::equals);
+            if (!hit) continue;
+            if (selected != null) return null;
+            selected = capability;
+        }
+        return selected == null ? null : new GuidedTurnDecision(GuidedTurnDecision.Action.START_CAPABILITY,
+            null, Map.of(), null, null, null, null, selected.id(), text.strip(), Map.of());
+    }
+
+    private static String directPhrase(String text) {
+        return Objects.toString(text, "").strip().replaceFirst("[。！？!?.，,\\s]+$", "");
+    }
+
+    static GuidedTurnDecision requestDecision(com.fasterxml.jackson.databind.ObjectMapper mapper, ChatProvider client,
+                                              ChatRequest request, Long conversationId) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            ChatResult result = client.chat(request);
+            String output = result == null ? null : result.content();
+            try {
+                PhoneTurnMetrics.point("decisionParseStart");
+                var decision = parseGuidedDecision(mapper, output);
+                PhoneTurnMetrics.point("decisionParsed");
+                return decision;
+            } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException ex) {
+                log.warn("对话办事决策解析失败，conversationId={}，modelId={}，attempt={}，length={}，errorType={}，retry={}",
+                    conversationId, request.model().getId(), attempt, StringUtils.length(output), ex.getClass().getSimpleName(), attempt == 1);
+                if (attempt == 2 || Thread.currentThread().isInterrupted()) break;
+                // 不回传无效输出，不重复保存用户消息或执行业务操作。
+                var corrected = new ArrayList<>(request.messages());
+                PhoneTurnMetrics.retry();
+                corrected.add(corrected.size() - 1, new ChatMessage("system",
+                    "上次决策格式无效。请按已有规则重新决策，只输出一个含合法 action 的 JSON 对象。禁止输出解释、Markdown 或裸文本。"));
+                request = new ChatRequest(request.provider(), request.model(), corrected, BigDecimal.ZERO, request.maxTokens(), true);
+            }
+        }
+        throw new ServiceException("未取得有效的对话办事结果");
     }
 
     static GuidedTurnDecision parseGuidedDecision(com.fasterxml.jackson.databind.ObjectMapper mapper, String output)
@@ -461,6 +527,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     }
 
     private static final String GUIDED_SYSTEM_INSTRUCTIONS = """
+            每轮在决策对象中增加字符串 businessPath，按办事口径中的分类填写“大类 > 子类 > 子主题”，只写有依据的层级。
+            回答上一问时沿用同一事项的分类，改口时按新诉求。未知或寒暄填 null。不得包含个人信息、理由、推理过程或节点名称。
             只返回一个 JSON 对象：{"action":"CHAT","reply":"给客户的简短口语答复","updates":{},"ticketTitle":null,"ticketSummary":null,"ticketKind":null}。
             动作：CHAT 普通回答或插问，COLLECT 登记诉求或采集，CONFIRM_FIELDS 复述采集事实并请求确认，
             CANCEL 客户明确取消登记，TRANSFER 客户要求人工或符合转接条件。禁止宣称已登记、工单已生成、转接已完成。
@@ -667,15 +735,18 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         AiModel model = requireModel(embeddingModelId, "EMBEDDING");
         AiModelProvider provider = requireProvider(model.getProviderId());
         long embeddingStarted = System.currentTimeMillis();
+        PhoneTurnMetrics.point("embeddingStart");
         EmbeddingResult embedding = embeddingRegistry.get(provider.getProviderType()).embed(
             new EmbeddingRequest(provider, model, List.of(question)));
         long embeddingCompleted = System.currentTimeMillis();
+        PhoneTurnMetrics.point("embeddingEnd");
         List<Long> kbIds = bindings.stream().map(item -> item.base().getId()).toList();
         String collection = bindings.get(0).base().getCollectionName();
         List<VectorSearchHit> faqHits = vectorStore.search(collection, embedding.vectors().get(0),
             Map.of("tenantId", TenantHelper.getTenantId(), "knowledgeBaseId", kbIds, "sourceType", "FAQ", "indexState", "ACTIVE"),
             Math.max(agent.getTopK(), 10));
         long faqSearchCompleted = System.currentTimeMillis();
+        PhoneTurnMetrics.point("faqEnd");
         log.info("AI 知识检索阶段完成，agentId={}，embeddingMs={}，faqSearchMs={}", agent.getId(),
             embeddingCompleted - embeddingStarted, faqSearchCompleted - embeddingCompleted);
         Double bestFaqScore = faqHits.stream().mapToDouble(VectorSearchHit::score).max().stream().boxed().findFirst().orElse(null);
@@ -693,6 +764,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         List<VectorSearchHit> docs = vectorStore.search(collection, embedding.vectors().get(0),
             Map.of("tenantId", TenantHelper.getTenantId(), "knowledgeBaseId", kbIds, "sourceType", "DOCUMENT", "indexState", "ACTIVE"),
             agent.getTopK());
+        PhoneTurnMetrics.point("documentEnd");
         log.info("AI 文档检索阶段完成，agentId={}，documentSearchMs={}", agent.getId(),
             System.currentTimeMillis() - faqSearchCompleted);
         Double bestDocumentScore = docs.stream().mapToDouble(VectorSearchHit::score).max().stream().boxed().findFirst().orElse(null);
@@ -745,6 +817,12 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
     private List<ChatMessage> buildPrompt(AiAgent agent, Long conversationId, AiMessage current, Retrieval retrieval) {
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(new ChatMessage("system", answerSystemPrompt(agent, retrieval)));
+        if (PhoneTurnMetrics.current() != null) {
+            PhoneTurnMetrics.count("systemChars", messages.get(0).content().length());
+            PhoneTurnMetrics.count("agentChars", StringUtils.length(agent.getSystemPrompt()));
+            PhoneTurnMetrics.count("knowledgeChars", retrieval.hits().stream().mapToInt(hit -> StringUtils.length(hit.content())).sum());
+            PhoneTurnMetrics.count("historyChars", 0);
+        }
         int limit = Math.max(0, agent.getHistoryMessageLimit());
         if (limit > 0) {
             List<AiMessage> history = messageMapper.selectList(new LambdaQueryWrapper<AiMessage>()
@@ -752,6 +830,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 .ne(AiMessage::getId, current.getId()).orderByDesc(AiMessage::getCreateTime).last("limit " + limit));
             Collections.reverse(history);
             history.forEach(item -> messages.add(new ChatMessage(item.getRole().toLowerCase(Locale.ROOT), item.getContent())));
+            if (PhoneTurnMetrics.current() != null) {
+                PhoneTurnMetrics.count("historyChars", history.stream().mapToInt(item -> StringUtils.length(item.getContent())).sum());
+            }
         }
         messages.add(new ChatMessage("user", current.getContent()));
         return messages;

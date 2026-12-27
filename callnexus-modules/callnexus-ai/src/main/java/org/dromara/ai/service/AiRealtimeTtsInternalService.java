@@ -130,6 +130,10 @@ public class AiRealtimeTtsInternalService {
         return generateStream(request, listener, false);
     }
 
+    long nowNanos() {
+        return System.nanoTime();
+    }
+
     public StreamingExecution generateStream(AiRealtimeTtsRequest request, StreamingTtsListener listener, boolean cacheOpening) {
         if (listener == null) {
             throw new ServiceException("AI 实时 TTS 流式合成缺少监听器");
@@ -156,7 +160,7 @@ public class AiRealtimeTtsInternalService {
         StreamingExecution execution = new StreamingExecution();
         AtomicBoolean timedOut = new AtomicBoolean();
         AtomicBoolean firstAudioReceived = new AtomicBoolean();
-        AtomicLong lastAudioActivityNanos = new AtomicLong(System.nanoTime());
+        AtomicLong lastAudioActivityNanos = new AtomicLong(nowNanos());
         StreamingTtsListener wrapped = new StreamingTtsListener() {
             private ByteArrayOutputStream openingAudio = openingKey == null ? null : new ByteArrayOutputStream();
 
@@ -171,7 +175,7 @@ public class AiRealtimeTtsInternalService {
                     return;
                 }
                 firstAudioReceived.set(true);
-                lastAudioActivityNanos.set(System.nanoTime());
+                lastAudioActivityNanos.set(nowNanos());
                 if (openingAudio != null && audioBytes != null) {
                     if (audioBytes.length > MAX_OPENING_PCM_BYTES - openingAudio.size()) openingAudio = null;
                     else openingAudio.writeBytes(audioBytes);
@@ -222,36 +226,36 @@ public class AiRealtimeTtsInternalService {
         try {
             session.append(request.getText());
             session.commit();
-            firstAudioWaitStartedNanos = System.nanoTime();
+            firstAudioWaitStartedNanos = nowNanos();
         } catch (Exception exception) {
             // 若发送控制事件本身失败，立刻走 onError 收尾。
             wrapped.onError("发送流式 TTS 事件失败：" + rootMessage(exception));
             throw new ServiceException("发送流式 TTS 事件失败：" + rootMessage(exception));
         }
 
-        ScheduledFuture<?> timer = aiRealtimeScheduler.scheduleWithFixedDelay(() -> {
-            if (execution.isFinished()) {
-                return;
-            }
-            long now = System.nanoTime();
-            boolean waitingFirstAudio = !firstAudioReceived.get();
-            long timeoutSeconds = waitingFirstAudio
-                ? FIRST_AUDIO_TIMEOUT_SECONDS : STREAM_AUDIO_IDLE_TIMEOUT_SECONDS;
-            long idleNanos = waitingFirstAudio
-                ? now - firstAudioWaitStartedNanos : now - lastAudioActivityNanos.get();
-            if (idleNanos < Duration.ofSeconds(timeoutSeconds).toNanos()) {
-                return;
-            }
-            if (!timedOut.compareAndSet(false, true)) {
-                return;
-            }
-            String stage = waitingFirstAudio ? "" : "连续音频";
-            log.warn("AI 实时 TTS {}等待超过 {}s，强制关闭 session，providerCode={}",
-                stage, timeoutSeconds, provider.getProviderCode());
-            wrapped.onError("流式 TTS " + stage + "等待超过" + timeoutSeconds + "秒");
-        }, Duration.ofSeconds(1));
-        execution.attachTimer(timer);
         try {
+            ScheduledFuture<?> timer = aiRealtimeScheduler.scheduleWithFixedDelay(() -> {
+                if (execution.isFinished()) {
+                    return;
+                }
+                long now = nowNanos();
+                boolean waitingFirstAudio = !firstAudioReceived.get();
+                long timeoutSeconds = waitingFirstAudio
+                    ? FIRST_AUDIO_TIMEOUT_SECONDS : STREAM_AUDIO_IDLE_TIMEOUT_SECONDS;
+                long idleNanos = waitingFirstAudio
+                    ? now - firstAudioWaitStartedNanos : now - lastAudioActivityNanos.get();
+                if (idleNanos < Duration.ofSeconds(timeoutSeconds).toNanos()) {
+                    return;
+                }
+                if (!timedOut.compareAndSet(false, true)) {
+                    return;
+                }
+                String stage = waitingFirstAudio ? "" : "连续音频";
+                log.warn("AI 实时 TTS {}等待超过 {}s，强制关闭 session，providerCode={}",
+                    stage, timeoutSeconds, provider.getProviderCode());
+                wrapped.onError("流式 TTS " + stage + "等待超过" + timeoutSeconds + "秒");
+            }, Duration.ofSeconds(1));
+            execution.attachTimer(timer);
             session.finish();
         } catch (Exception exception) {
             wrapped.onError("结束流式 TTS 输入失败：" + rootMessage(exception));

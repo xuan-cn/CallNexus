@@ -66,6 +66,7 @@ public class AiRealtimeAsrInternalService {
 
     AiRealtimeAsrResponse streamInTenant(Long nodeId, int rate, InputStream audio) {
         long started = System.nanoTime();
+        String asrRequestId = java.util.UUID.randomUUID().toString();
         var provider = speechProviderSelector.requireDefaultStreamingAsr();
         boolean sentence = FunAsrStreamingProvider.sentenceMode(provider);
         log.info("AI MRCP ASR 路由，nodeId={}，providerId={}，providerCode={}，type={}，mode={}",
@@ -75,19 +76,26 @@ public class AiRealtimeAsrInternalService {
             byte[] pcm;
             try {
                 pcm = audio.readNBytes(MAX_AUDIO_BYTES + 1);
+                // EOF is not the last voiced sample.
             } catch (IOException e) {
                 throw new ServiceException("FunASR 音频连接已断开");
             }
             if (pcm.length == 0 || pcm.length > MAX_AUDIO_BYTES || (pcm.length & 1) != 0) {
                 throw new ServiceException("FunASR PCM 长度无效");
             }
+            long eof = System.nanoTime();
             // The recording default may be a different provider. Keep this turn on the selected realtime endpoint.
             var target = new AiSpeechProvider();
             org.springframework.beans.BeanUtils.copyProperties(provider, target);
             target.setRecordingAsrEndpointUrl(FunAsrStreamingProvider.endpoint(provider));
             target.setRecordingAsrModel(StringUtils.blankToDefault(provider.getStreamingAsrModel(), provider.getRecordingAsrModel()));
+            long dispatch = System.nanoTime();
             var recognized = asrProviderRegistry.get(target.getProviderType()).transcribe(target,
                 new AsrTranscribeRequest(pcm, "pcm", rate, BUSINESS_TYPE, Map.of("nodeId", nodeId)));
+            long finished = System.nanoTime();
+            log.info("AI_ASR_PERF asrRequestId={} nodeId={} mode=HTTP_SENTENCE requestToEofUs={} "
+                + "providerUs={} requestToFinalUs={} firstPartial=NA lastVoiceFrame=NA vadEnd=NA",
+                asrRequestId, nodeId, (eof - started) / 1000, (finished - dispatch) / 1000, (finished - started) / 1000);
             return new AiRealtimeAsrResponse(StringUtils.trimToEmpty(recognized.fullText()), confidenceOf(recognized), DEFAULT_LANGUAGE);
         }
         var result = new CompletableFuture<AsrTranscribeResult>();
@@ -96,8 +104,8 @@ public class AiRealtimeAsrInternalService {
             @Override
             public void onResult(AsrSegment segment) {
                 if (StringUtils.isNotBlank(segment.text()) && firstText.compareAndSet(false, true)) {
-                    log.info("AI MRCP 流式 ASR 首字，nodeId={}，final={}，requestToFirstTextMs={}",
-                        nodeId, segment.finalResult(), (System.nanoTime() - started) / 1_000_000L);
+                    log.info("AI MRCP 流式 ASR 首字，asrRequestId={}，nodeId={}，final={}，requestToFirstTextMs={}",
+                        asrRequestId, nodeId, segment.finalResult(), (System.nanoTime() - started) / 1_000_000L);
                 }
             }
 
@@ -133,8 +141,11 @@ public class AiRealtimeAsrInternalService {
             session.finish();
             AsrTranscribeResult recognized = result.get(5, TimeUnit.SECONDS);
             String transcript = recognized == null ? null : recognized.fullText();
-            log.info("AI MRCP 流式 ASR 完成，nodeId={}，sampleRate={}，bytes={}，audioEndToFinalMs={}",
-                nodeId, rate, total, (System.nanoTime() - finishedAudio) / 1_000_000L);
+            long finished = System.nanoTime();
+            log.info("AI_ASR_PERF asrRequestId={} nodeId={} mode=STREAM sampleRate={} bytes={} requestToEofUs={} "
+                + "audioEndToFinalUs={} requestToFinalUs={} lastVoiceFrame=NA vadEnd=NA",
+                asrRequestId, nodeId, rate, total, (finishedAudio - started) / 1000,
+                (finished - finishedAudio) / 1000, (finished - started) / 1000);
             return new AiRealtimeAsrResponse(StringUtils.blankToDefault(transcript, "").trim(),
                 confidenceOf(recognized), DEFAULT_LANGUAGE);
         } catch (InterruptedException exception) {

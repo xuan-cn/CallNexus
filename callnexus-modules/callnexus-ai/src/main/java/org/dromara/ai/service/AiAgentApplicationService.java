@@ -36,7 +36,11 @@ public interface AiAgentApplicationService {
         return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation, List.of(), null, null).decision();
     }
     record GuidedTurn(GuidedTurnDecision decision, org.dromara.ai.domain.AiMessage faqQuestion,
-                      Double faqScore, Double documentScore) {}
+                      Double faqScore, Double documentScore, String route) {
+        public GuidedTurn(GuidedTurnDecision decision, org.dromara.ai.domain.AiMessage faqQuestion, Double faqScore, Double documentScore) {
+            this(decision, faqQuestion, faqScore, documentScore, null);
+        }
+    }
     GuidedTurn decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                        boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
                                        HistoryTurn previousTurn, String pendingCapabilityId);

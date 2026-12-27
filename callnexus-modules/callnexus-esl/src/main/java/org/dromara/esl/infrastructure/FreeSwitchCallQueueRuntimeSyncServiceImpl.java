@@ -175,13 +175,14 @@ public class FreeSwitchCallQueueRuntimeSyncServiceImpl implements CallQueueRunti
         return agents;
     }
 
-    private String contactDialString(QueueAgentRuntimeConfig config) {
+    String contactDialString(QueueAgentRuntimeConfig config) {
         if (config.extension() == null || config.extension().isBlank()) {
             throw new ServiceException("队列坐席分机号不能为空");
         }
-        StringBuilder variables = new StringBuilder();
-        variables.append("leg_timeout=").append(positiveSeconds(config.ringTimeoutSeconds(), "agent ring timeout"));
-        return "[" + variables + "]user/" + safeCode(config.extension()) + "@" + safeDomain(config.sipDomain());
+        // 仅限制坐席腿的音频编码，避免携带视频等冗余 SDP 导致 UDP INVITE 分片。
+        int timeout = positiveSeconds(config.ringTimeoutSeconds(), "agent ring timeout");
+        return "[leg_timeout=" + timeout + ",absolute_codec_string=" + FreeSwitchEslCommandGateway.INTERNAL_ENDPOINT_CODEC
+            + "]user/" + agentName(config.extension(), config.sipDomain());
     }
 
     private String mapStatus(AgentPresenceStatus status) {

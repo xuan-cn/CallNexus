@@ -5,7 +5,13 @@ import java.util.Map;
 public record GuidedTurnDecision(Action action, String reply, Map<String, Object> updates, String ticketTitle, String ticketSummary,
                                  String confirmationQuote, String ticketKind, String capabilityId,
                                  String capabilityRequestQuote, Map<String, Object> capabilityFields,
-                                 String askingField, boolean finishAfterReply) {
+                                 String askingField, boolean finishAfterReply, String businessPath) {
+    public GuidedTurnDecision(Action action, String reply, Map<String, Object> updates, String ticketTitle, String ticketSummary,
+                              String confirmationQuote, String ticketKind, String capabilityId,
+                              String capabilityRequestQuote, Map<String, Object> capabilityFields, String askingField, boolean finishAfterReply) {
+        this(action, reply, updates, ticketTitle, ticketSummary, confirmationQuote, ticketKind, capabilityId,
+            capabilityRequestQuote, capabilityFields, askingField, finishAfterReply, null);
+    }
     public GuidedTurnDecision(Action action, String reply, Map<String, Object> updates, String ticketTitle, String ticketSummary,
                               String confirmationQuote, String ticketKind, String capabilityId,
                               String capabilityRequestQuote, Map<String, Object> capabilityFields) {

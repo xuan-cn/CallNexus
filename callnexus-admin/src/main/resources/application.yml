@@ -292,6 +292,14 @@ ai:
   realtime-token-secret: ${CNX_REALTIME_TOKEN_SECRET:${CALLNEXUS_AI_REALTIME_TOKEN_SECRET:cnx_fs_dir_8f3d9c2b7a1e4f6a9c0d5b2ee}}
   realtime-token-ttl-seconds: ${CALLNEXUS_AI_REALTIME_TOKEN_TTL_SECONDS:300}
   realtime-worker-threads: ${CALLNEXUS_AI_REALTIME_WORKER_THREADS:8}
+  # 电话决策、WS 消费、阻塞 HTTP 合成分别限流。容量为等待任务数，0 表示不排队。
+  decision-threads: ${CALLNEXUS_AI_DECISION_THREADS:8}
+  decision-capacity: ${CALLNEXUS_AI_DECISION_CAPACITY:64}
+  tts-consumer-threads: ${CALLNEXUS_AI_TTS_CONSUMER_THREADS:32}
+  tts-consumer-capacity: ${CALLNEXUS_AI_TTS_CONSUMER_CAPACITY:32}
+  tts-http-threads: ${CALLNEXUS_AI_TTS_HTTP_THREADS:8}
+  tts-http-capacity: ${CALLNEXUS_AI_TTS_HTTP_CAPACITY:32}
+  tts-early-segment-enabled: ${CALLNEXUS_AI_TTS_EARLY_SEGMENT_ENABLED:true}
   # 实时通话意图识别总预算，包含线程排队、精确匹配、Embedding 与向量检索。
   realtime-intent-timeout-ms: ${CALLNEXUS_AI_REALTIME_INTENT_TIMEOUT_MS:1800}
   realtime-transport: ${CALLNEXUS_AI_REALTIME_TRANSPORT:UNIMRCP}

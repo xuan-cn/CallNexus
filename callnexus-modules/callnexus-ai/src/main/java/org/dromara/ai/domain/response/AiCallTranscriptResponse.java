@@ -22,4 +22,5 @@ public class AiCallTranscriptResponse {
     private LocalDateTime finishedAt;
     private Date createTime;
     private List<AiCallTranscriptSegmentResponse> segments;
+    private List<AiCallTurnResponse> turns;
 }

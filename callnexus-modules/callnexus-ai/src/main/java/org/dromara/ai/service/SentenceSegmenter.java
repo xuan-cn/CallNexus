@@ -26,6 +26,32 @@ public class SentenceSegmenter {
     private final StringBuilder buffer = new StringBuilder();
     private boolean firstSegment = true;
 
+    // Complete, approved replies: the terminal full stop must not hide an earlier pause.
+    // Unlike incremental deltas, never hard-cut a phrase just to meet a length target.
+    public static List<String> splitApprovedReply(String text) {
+        if (text.length() < 20 || PROTECTED_TEXT.matcher(text).find()) return List.of(text);
+        List<String> parts = new ArrayList<>();
+        int start = 0;
+        for (int i = 0; i < text.length() - 6; i++) {
+            int length = i + 1 - start;
+            if (length < (parts.isEmpty() ? 10 : 16)) continue;
+            if ("。；！？，,;".indexOf(text.charAt(i)) < 0) continue;
+            if ("，。！？；、".indexOf(text.charAt(i + 1)) >= 0) continue;
+            String phrase = text.substring(start, i + 1);
+            if (phrase.startsWith("如果") || phrase.startsWith("假如") || phrase.startsWith("若")
+                || phrase.startsWith("除非") || phrase.startsWith("只有")) continue;
+            parts.add(phrase);
+            start = i + 1;
+            if (parts.size() == 3) break;
+        }
+        parts.add(text.substring(start));
+        return parts;
+    }
+
+    private static final java.util.regex.Pattern PROTECTED_TEXT = java.util.regex.Pattern.compile(
+        "[\\p{N}零〇幺壹贰叁肆伍陆柒捌玖拾‘’“”《》（）()]|[一二三四五六七八九十百千万亿]+[元角分年月日时号栋楼室吨]"
+            + "|户号|号码|电话|地址|小区|单元|街道|路口|金额|余额|欠费|验证码|身份证|缴费记录");
+
     /**
      * 追加新增文本，返回可以立即发送的完整句子列表（可能为 0 到 N 个）。
      */
