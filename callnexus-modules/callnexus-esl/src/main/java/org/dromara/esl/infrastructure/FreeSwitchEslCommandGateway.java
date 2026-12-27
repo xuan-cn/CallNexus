@@ -32,7 +32,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
     private static final int READ_TIMEOUT_MILLIS = 5000;
     private static final int OUTBOUND_RING_TIMEOUT_SECONDS = 60;
     private static final String OUTBOUND_GATEWAY_CODEC = "PCMA";
-    private static final String INTERNAL_ENDPOINT_CODEC = "PCMA";
+    static final String INTERNAL_ENDPOINT_CODEC = "PCMA";
     private static final Pattern REGISTERED_USER_PATTERN = Pattern.compile("(?m)^User:\\s*([^@\\s]+)@.+$");
     private static final Pattern REGISTERED_AUTH_USER_PATTERN = Pattern.compile("(?m)^Auth-User:\\s*([^\\s]+)\\s*$");
 
@@ -672,7 +672,7 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
 
     void executeApiCommandIgnoringApplicationError(EslEndpoint endpoint, String command) {
         EslFrame response = executeCommand(endpoint, command);
-        log.debug("FreeSWITCH ESL 幂等命令已执行，忽略应用层返回，command={}，response={}", command, response.body());
+        log.debug("FreeSWITCH ESL 幂等命令已执行，忽略应用层返回，command={}", safeCommandSummary(command));
     }
 
     public void sendRawCommand(EslEndpoint endpoint, String command) {
@@ -909,24 +909,22 @@ public class FreeSwitchEslCommandGateway implements TelephonyCommandGateway {
             response = frame.body();
         }
         if (!isSuccessResponse(response)) {
-            log.warn("FreeSWITCH ESL 命令执行失败，errorCode={}，command={}，response={}",
-                errorCode, command, response);
-            // 坐席/跟进侧只给业务可懂结论，密码/节点等运维细节留在日志
+            log.warn("FreeSWITCH ESL 命令执行失败，errorCode={}，command={}", errorCode, safeCommandSummary(command));
             if ("FREESWITCH_ESL_AUTH_FAILED".equals(errorCode)
                 || (command != null && command.trim().toLowerCase().startsWith("auth"))) {
                 throw new ServiceException("话务服务暂时不可用，请稍后重试或联系管理员");
             }
             throw new ServiceException("话务服务暂时不可用，请稍后重试或联系管理员");
         }
-        log.info("FreeSWITCH ESL 命令执行成功，command={}，response={}", command, response);
+        log.info("FreeSWITCH ESL 命令执行成功，command={}", safeCommandSummary(command));
     }
 
     private String safeCommandSummary(String command) {
         if (command == null || command.isBlank()) {
             return "未知命令";
         }
-        String summary = command.replace('\r', ' ').replace('\n', ' ').trim();
-        return summary.length() <= 300 ? summary : summary.substring(0, 300);
+        String verb = command.stripLeading().split("\\s+", 2)[0];
+        return verb.matches("[a-zA-Z_]{1,32}") ? verb : "other";
     }
 
     private String errorSummary(String response, String fallback) {

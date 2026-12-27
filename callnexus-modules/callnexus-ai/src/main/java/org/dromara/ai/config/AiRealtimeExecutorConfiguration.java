@@ -9,6 +9,21 @@ import java.util.concurrent.Executor;
 
 @Configuration(proxyBeanMethods = false)
 public class AiRealtimeExecutorConfiguration {
+    @Bean("aiDecisionExecutor")
+    public RealtimePool decisions(AiKnowledgeProperties properties) {
+        return new RealtimePool("ai-decision", properties.getDecisionThreads(), properties.getDecisionCapacity());
+    }
+
+    @Bean("aiTtsConsumerExecutor")
+    public RealtimePool consumers(AiKnowledgeProperties properties) {
+        return new RealtimePool("ai-tts-consumer", properties.getTtsConsumerThreads(), properties.getTtsConsumerCapacity());
+    }
+
+    @Bean("aiTtsHttpExecutor")
+    public RealtimePool synthesis(AiKnowledgeProperties properties) {
+        return new RealtimePool("ai-tts-http", properties.getTtsHttpThreads(), properties.getTtsHttpCapacity());
+    }
+
 
     @Bean("aiRealtimeExecutor")
     public Executor aiRealtimeExecutor(AiKnowledgeProperties properties) {
@@ -20,7 +35,6 @@ public class AiRealtimeExecutorConfiguration {
         executor.setMaxPoolSize(workers * 2);
         executor.setQueueCapacity(200);
         executor.setThreadNamePrefix("ai-realtime-");
-        executor.initialize();
         return executor;
     }
 
@@ -35,7 +49,6 @@ public class AiRealtimeExecutorConfiguration {
         executor.setMaxPoolSize(workers);
         executor.setQueueCapacity(100);
         executor.setThreadNamePrefix("ai-realtime-intent-");
-        executor.initialize();
         return executor;
     }
 
@@ -44,7 +57,7 @@ public class AiRealtimeExecutorConfiguration {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
         scheduler.setPoolSize(2);
         scheduler.setThreadNamePrefix("ai-realtime-timer-");
-        scheduler.initialize();
+        scheduler.setRemoveOnCancelPolicy(true);
         return scheduler;
     }
 }

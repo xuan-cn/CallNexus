@@ -427,7 +427,12 @@ public class AiSpeechApplicationServiceImpl implements AiSpeechApplicationServic
         AiCallTranscript transcript = transcriptMapper.selectOne(new LambdaQueryWrapper<AiCallTranscript>()
             .eq(AiCallTranscript::getCallSessionId, callSessionId)
             .last("limit 1"));
-        return transcript == null ? null : transcriptResponse(transcript);
+        if (transcript == null) return null;
+        var response = transcriptResponse(transcript);
+        if (StringUtils.isNotBlank(transcript.getBusinessCallId())) {
+            response.setTurns(transcriptMapper.selectCallTurns(transcript.getTenantId(), transcript.getBusinessCallId()));
+        }
+        return response;
     }
 
     @Override

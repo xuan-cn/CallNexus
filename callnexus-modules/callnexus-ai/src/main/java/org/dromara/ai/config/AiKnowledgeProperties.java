@@ -21,6 +21,13 @@ public class AiKnowledgeProperties {
     private String realtimeTokenSecret;
     private Integer realtimeTokenTtlSeconds = 300;
     private Integer realtimeWorkerThreads = 8;
+    private int decisionThreads = 8;
+    private int decisionCapacity = 64;
+    private int ttsConsumerThreads = 32;
+    private int ttsConsumerCapacity = 32;
+    private int ttsHttpThreads = 8;
+    private int ttsHttpCapacity = 32;
+    private boolean ttsEarlySegmentEnabled = false;
     private Long realtimeIntentTimeoutMs = 1800L;
     private String realtimeTransport = "UNIMRCP";
     private Boolean callRealtimeAsrEnabled = false;

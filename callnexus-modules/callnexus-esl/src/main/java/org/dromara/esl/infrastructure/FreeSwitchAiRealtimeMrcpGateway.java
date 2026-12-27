@@ -46,9 +46,9 @@ public class FreeSwitchAiRealtimeMrcpGateway implements AiRealtimeTelephonyGatew
         String command = render(properties.getUnimrcp().getSpeakCommandTemplate(), customerLegUuid, text, voice);
         long startNanos = System.nanoTime();
         eslCommandGateway.sendRawCommand(endpoint, command);
-        log.info("AI UniMRCP 播报命令已提交，nodeId={}，customerLegUuid={}，voice={}，turnId={}，seq={}，generation={}，turnEnd={}，textLength={}，costMs={}，command={}",
+        log.info("AI UniMRCP 播报命令已提交，nodeId={}，customerLegUuid={}，voice={}，turnId={}，seq={}，generation={}，turnEnd={}，textLength={}，costMs={}",
             nodeId, customerLegUuid, voice, turnId, seq, generation, turnEnd, text == null ? 0 : text.length(),
-            elapsedMillis(startNanos), command);
+            elapsedMillis(startNanos));
     }
 
     @Override
@@ -65,8 +65,8 @@ public class FreeSwitchAiRealtimeMrcpGateway implements AiRealtimeTelephonyGatew
             + safeGrammar(withSensitivity(properties.getUnimrcp().getGrammar(), bargeInEnabled, bargeInMode));
         String command = render(properties.getUnimrcp().getRecognizeCommandTemplate(), customerLegUuid, null, null);
         eslCommandGateway.sendRawCommands(endpoint, List.of(variables, grammar, command));
-        log.info("AI UniMRCP 识别命令已提交，nodeId={}，customerLegUuid={}，bargeInEnabled={}，bargeInMode={}，costMs={}，command={}",
-            nodeId, customerLegUuid, bargeInEnabled, safeBargeInMode(bargeInMode), elapsedMillis(startNanos), command);
+        log.info("AI UniMRCP 识别命令已提交，nodeId={}，customerLegUuid={}，bargeInEnabled={}，bargeInMode={}，costMs={}",
+            nodeId, customerLegUuid, bargeInEnabled, safeBargeInMode(bargeInMode), elapsedMillis(startNanos));
     }
 
     @Override

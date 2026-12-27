@@ -22,6 +22,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@org.junit.jupiter.api.Tag("dev")
 class AiRealtimeTtsInternalServiceTest {
     @Test
     void cachesOnlyCompleteOpeningPcmForTheSameTenantAndText() {
@@ -93,5 +94,46 @@ class AiRealtimeTtsInternalServiceTest {
 
         verify(timer).cancel(false);
         verify(session).close();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void timeoutStopsSessionAndIgnoresLateAudio(boolean received) {
+        var mapper = mock(AiSpeechProviderMapper.class);
+        var provider = new AiSpeechProvider();
+        provider.setProviderType("TEST");
+        when(mapper.selectOne(any())).thenReturn(provider);
+        var registry = mock(StreamingTtsProviderRegistry.class);
+        var streaming = mock(StreamingTtsProvider.class);
+        when(registry.get("TEST")).thenReturn(streaming);
+        var callback = org.mockito.ArgumentCaptor.forClass(StreamingTtsListener.class);
+        var session = mock(StreamingTtsSession.class);
+        when(streaming.open(any(), any(), callback.capture())).thenReturn(session);
+        var scheduler = mock(ThreadPoolTaskScheduler.class);
+        var tick = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+        var timer = mock(ScheduledFuture.class);
+        when(scheduler.scheduleWithFixedDelay(tick.capture(), any(java.time.Duration.class))).thenReturn(timer);
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var service = new AiRealtimeTtsInternalService(null, mapper, mock(TtsProviderRegistry.class), registry, null, scheduler) {
+            @Override long nowNanos() { return clock.get(); }
+        };
+        var request = new AiRealtimeTtsRequest();
+        request.setTenantId("tenant-a");
+        request.setText("Test");
+        request.setSampleRate(8000);
+        var listener = mock(StreamingTtsListener.class);
+        var execution = service.generateStream(request, listener);
+        if (received) callback.getValue().onAudio(new byte[]{1, 2});
+        clock.set(java.time.Duration.ofSeconds(received ? 10 : 15).toNanos());
+        tick.getValue().run();
+        tick.getValue().run();
+        callback.getValue().onAudio(new byte[]{3, 4});
+        callback.getValue().onCompleted();
+        assertTrue(execution.isFinished());
+        verify(timer).cancel(false);
+        verify(session).close();
+        verify(listener).onError(any());
+        verify(listener, org.mockito.Mockito.times(received ? 1 : 0)).onAudio(any());
+        verify(listener, org.mockito.Mockito.never()).onCompleted();
     }
 }

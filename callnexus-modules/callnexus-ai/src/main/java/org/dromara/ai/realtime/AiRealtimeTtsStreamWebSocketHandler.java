@@ -7,6 +7,7 @@ import org.dromara.ai.domain.request.AiRealtimeTtsRequest;
 import org.dromara.ai.provider.StreamingTtsListener;
 import org.dromara.ai.service.AiRealtimeTtsInternalService;
 import org.dromara.ai.service.SentenceSegmenter;
+import org.dromara.ai.service.PhoneTurnMetrics;
 import org.dromara.common.core.utils.StringUtils;
 import org.dromara.common.tenant.helper.TenantHelper;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -30,6 +31,8 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -76,15 +79,12 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     private static final int SEGMENT_QUEUE_CAPACITY = 64;
     /** 消费循环单次 poll 超时，用于周期性检查 flush/cancel/idle 状态。 */
     private static final long POLL_TIMEOUT_MS = 200L;
-    /**
-     * 无显式 flush 的兜底：合成完一段后，若在该时长内既无新 text 也无 flush，
-     * 视为本轮结束，触发 completed + Close 1000。兼容"每次 SPEAK 只发单个 text 就断"的旧插件。
-     */
     /** 空闲超时：超过该时长无任何消息则强制 Close 1000，防止连接泄漏。 */
     private static final long SESSION_IDLE_TIMEOUT_MS = 45_000L;
 
     private final AiRealtimeTtsInternalService ttsService;
     private final Executor consumeExecutor;
+    private final Executor httpExecutor;
     private final ThreadPoolTaskScheduler scheduler;
     private final AiRealtimeTtsConnectionRegistry connectionRegistry;
     private final ApplicationEventPublisher eventPublisher;
@@ -92,12 +92,14 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     private final Map<String, StreamState> states = new ConcurrentHashMap<>();
 
     public AiRealtimeTtsStreamWebSocketHandler(AiRealtimeTtsInternalService ttsService,
-                                               @Qualifier("aiRealtimeExecutor") Executor consumeExecutor,
+                                               @Qualifier("aiTtsConsumerExecutor") Executor consumeExecutor,
+                                               @Qualifier("aiTtsHttpExecutor") Executor httpExecutor,
                                                @Qualifier("aiRealtimeScheduler") ThreadPoolTaskScheduler scheduler,
                                                AiRealtimeTtsConnectionRegistry connectionRegistry,
                                                ApplicationEventPublisher eventPublisher) {
         this.ttsService = ttsService;
         this.consumeExecutor = consumeExecutor;
+        this.httpExecutor = httpExecutor;
         this.scheduler = scheduler;
         this.connectionRegistry = connectionRegistry;
         this.eventPublisher = eventPublisher;
@@ -125,9 +127,8 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         try {
             node = MAPPER.readTree(payload);
         } catch (Exception exception) {
-            log.warn("AI 实时 TTS WS 收到非法 JSON，已忽略不断连，sessionId={}，len={}，payload={}，error={}",
-                session.getId(), payload == null ? 0 : payload.length(), payload, exception.getMessage());
-            sendError(session, "非法 JSON：" + exception.getMessage());
+            log.warn("AI TTS WS 非法 JSON，sessionId={}，len={}", session.getId(), payload == null ? 0 : payload.length());
+            sendError(session, "非法 JSON");
             return;
         }
         String type = node.path("type").asText();
@@ -147,6 +148,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
             return;
         }
         Integer sequence = node.path("seq").isInt() ? node.path("seq").asInt() : null;
+        if (state.expired()) return;
         eventPublisher.publishEvent(new AiRealtimeTtsAudioReadyEvent(
             state.tenantId, state.callId, state.turnId, sequence));
         log.info("AI 实时 TTS WS 已确认首段音频进入插件缓冲，sessionId={}，callId={}，turnId={}，seq={}",
@@ -158,6 +160,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         StreamState removed = states.remove(session.getId());
         if (removed != null) {
             removed.cancelled.set(true);
+            removed.segmentQueue.clear();
             removed.consuming.set(false);
             cancelActiveTts(removed);
             cancelIdleTimer(removed);
@@ -167,6 +170,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void handleStart(WebSocketSession session, StreamState state, JsonNode node) {
+        if (state.closing.get() || !state.started.compareAndSet(false, true)) return;
         state.tenantId = node.path("tenantId").asText(null);
         state.callId = node.path("callId").asText(null);
         state.turnId = node.path("turnId").asText(null);
@@ -178,12 +182,20 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         state.flushReceived.set(false);
         if (StringUtils.isBlank(state.tenantId)) {
             sendError(session, "start 缺少 tenantId");
+            closeSession(session, state, CloseStatus.BAD_DATA);
             return;
         }
+        state.metrics = PhoneTurnMetrics.find(state.tenantId, state.callId, state.turnId);
         connectionRegistry.register(state.callId, state.turnId, session.getId(),
             () -> cancelSession(session, state, "call ended", false));
-        startConsumeLoop(session, state);
-        scheduleIdleTimer(session, state);
+        try {
+            scheduleIdleTimer(session, state);
+            startConsumeLoop(session, state);
+        } catch (RejectedExecutionException saturated) {
+            sendError(session, "TTS 队列繁忙");
+            cancelSession(session, state, "busy", false);
+            return;
+        }
         sendJson(session, Map.of("type", "started", "turnId", StringUtils.blankToDefault(state.turnId, "")));
         log.info("AI 实时 TTS WS 会话开始，sessionId={}，tenantId={}，callId={}，turnId={}，voice={}，format={}，sampleRate={}",
             session.getId(), state.tenantId, state.callId, state.turnId, state.voice, state.format, state.sampleRate);
@@ -215,6 +227,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         if (!accepted) {
             sendError(session, "TTS 队列已满");
             log.warn("AI 实时 TTS WS 段队列已满，丢弃文本，sessionId={}", session.getId());
+            cancelSession(session, state, "queue full", false);
         }
     }
 
@@ -248,11 +261,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         closeSession(session, state, new CloseStatus(1000, reason));
     }
 
-    /**
-     * 每条连接一个消费循环，串行从段队列取文本并合成，避免占用 WS IO 线程。
-     * 循环在收到 flush 且队列排空、或无 flush 但空闲超过 {@link #IMPLICIT_FLUSH_IDLE_MS}
-     * 时结束本轮，发送 completed 并主动 Close 1000。
-     */
+    /** 收到 flush 且队列排空后发送 completed，由插件关闭；异常连接由空闲定时器回收。 */
     private void startConsumeLoop(WebSocketSession session, StreamState state) {
         if (!state.consuming.compareAndSet(false, true)) {
             return;
@@ -262,7 +271,14 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
                 while (state.consuming.get() && !state.cancelled.get() && session.isOpen()) {
                     Segment segment = state.segmentQueue.poll(POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                     if (segment != null) {
-                        synthesizeSegment(session, state, segment);
+                        if (state.metrics == null) {
+                            synthesizeSegment(session, state, segment);
+                        } else if (state.metrics.active()) {
+                            state.metrics.scoped(() -> synthesizeSegment(session, state, segment));
+                        } else {
+                            cancelSession(session, state, "expired turn", false);
+                            return null;
+                        }
                         continue;
                     }
                     // 队列暂空。判断是否应结束本轮。
@@ -277,8 +293,8 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (Exception exception) {
-                log.warn("AI 实时 TTS WS 消费循环异常，sessionId={}", session.getId(), exception);
-                sendError(session, exception.getMessage());
+                log.warn("AI 实时 TTS WS 消费循环异常，sessionId={}，errorType={}", session.getId(), exception.getClass().getSimpleName());
+                sendError(session, "TTS 处理失败");
                 closeSession(session, state, new CloseStatus(1011, "tts synthesis failed"));
             }
             return null;
@@ -286,7 +302,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void completeTurn(WebSocketSession session, StreamState state, String reason) {
-        if (state.cancelled.get() || !session.isOpen()) {
+        if (state.expired() || !session.isOpen()) {
             return;
         }
         state.consuming.set(false);
@@ -315,6 +331,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void sendSegmentCompleted(WebSocketSession session, StreamState state, Segment segment, int bytes) {
+        if (state.expired()) return;
         if (!sendJson(session, Map.of("type", "segmentEnd", "bytes", bytes))) {
             log.warn("AI 实时 TTS WS 段结束标记发送失败，不发布音频发送完成事件，sessionId={}，callId={}，turnId={}，seq={}",
                 session.getId(), state.callId, state.turnId, segment.seq());
@@ -341,6 +358,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         if (StringUtils.isBlank(sentence) || state.cancelled.get()) {
             return;
         }
+        if (state.metrics != null) state.metrics.mark("ttsConsumer");
         long startNanos = System.nanoTime();
         AiRealtimeTtsRequest request = buildRequest(state, sentence);
         AiRealtimeTtsInternalService.RealtimeTtsAudio cached = ttsService.findCachedForStream(request);
@@ -351,7 +369,9 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
                 for (int offset = 0; offset < pcm.length; offset += 8192) {
                     if (state.cancelled.get() || !session.isOpen()) return;
                     synchronized (session) {
+                        if (state.expired()) return;
                         session.sendMessage(new BinaryMessage(ByteBuffer.wrap(pcm, offset, Math.min(8192, pcm.length - offset))));
+                        if (state.metrics != null) state.metrics.mark("wsFirstPcm");
                     }
                 }
                 sendSegmentCompleted(session, state, segment, cached.bytes().length);
@@ -359,13 +379,13 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
                     session.getId(), sentence.length(), cached.bytes().length,
                     (System.nanoTime() - startNanos) / 1_000_000L);
             } catch (Exception exception) {
-                log.warn("AI 实时 TTS WS 推送预热音频失败，sessionId={}，seq={}",
-                    session.getId(), segment.seq(), exception);
-                sendError(session, exception.getMessage());
+                log.warn("AI TTS 缓存推送失败，sessionId={}，seq={}", session.getId(), segment.seq());
+                closeSession(session, state, new CloseStatus(1011, "cache send failed"));
             }
             return;
         }
         CountDownLatch done = new CountDownLatch(1);
+        AtomicBoolean retryHttp = new AtomicBoolean();
         AtomicInteger totalBytes = new AtomicInteger();
         AtomicBoolean firstChunk = new AtomicBoolean(true);
         AtomicBoolean fallbackTriggered = new AtomicBoolean();
@@ -384,23 +404,27 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
                 }
                 try {
                     synchronized (session) {
+                        if (state.expired() || fallbackTriggered.get()) return;
+                        totalBytes.addAndGet(chunk.length);
                         session.sendMessage(new BinaryMessage(ByteBuffer.wrap(chunk)));
+                        if (state.metrics != null) state.metrics.mark("wsFirstPcm");
                     }
-                    totalBytes.addAndGet(chunk.length);
                     if (firstChunk.compareAndSet(true, false)) {
                         log.info("AI 实时 TTS WS 首字节，sessionId={}，textLen={}，ttfbMs={}",
                             session.getId(), sentence.length(),
                             (System.nanoTime() - startNanos) / 1_000_000L);
                     }
                 } catch (Exception exception) {
-                    log.warn("AI 实时 TTS WS 推送 chunk 失败，sessionId={}", session.getId(), exception);
+                    log.warn("AI TTS WS 推送失败，sessionId={}，errorType={}", session.getId(), exception.getClass().getSimpleName());
+                    cancelSession(session, state, "send failed", false);
+                    done.countDown();
                 }
             }
 
             @Override
             public void onCompleted() {
                 try {
-                if (state.cancelled.get() || !session.isOpen()) {
+                if (state.expired() || !session.isOpen()) {
                     return;
                 }
                 sendSegmentCompleted(session, state, segment, totalBytes.get());
@@ -414,21 +438,20 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
 
             @Override
             public void onError(String message) {
-                if (!fallbackTriggered.compareAndSet(false, true)) {
-                    return;
+                int emittedBytes;
+                synchronized (session) {
+                    if (!fallbackTriggered.compareAndSet(false, true)) return;
+                    emittedBytes = totalBytes.get();
                 }
-                int emittedBytes = totalBytes.get();
                 if (emittedBytes > 0) {
-                    log.warn("AI TTS 上游流式合成在已发送音频后失败，不执行整句 HTTP 重放，sessionId={}，seq={}，audioBytes={}，error={}",
-                        session.getId(), segment.seq(), emittedBytes, message);
-                    sendError(session, "流式 TTS 播放中断：" + message);
+                    log.warn("AI TTS 中途失败，不重放，sessionId={}，seq={}，audioBytes={}", session.getId(), segment.seq(), emittedBytes);
+                    sendError(session, "流式 TTS 播放中断");
                     closeSession(session, state, new CloseStatus(1011, "upstream tts interrupted"));
                     done.countDown();
                     return;
                 }
-                log.warn("AI TTS 上游流式合成失败，将回退到 HTTP 一次性 TTS（FreeSWITCH 侧仍为内部 WS），sessionId={}，text={}，error={}",
-                    session.getId(), sentence, message);
-                fallbackHttp(session, state, segment, message);
+                log.warn("AI TTS 流式合成未出音，回退 HTTP，sessionId={}，seq={}", session.getId(), segment.seq());
+                retryHttp.set(true);
                 done.countDown();
             }
         };
@@ -448,24 +471,23 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
                 done.countDown();
             }
         } catch (Exception exception) {
-            if (fallbackTriggered.compareAndSet(false, true)) {
-                log.warn("AI TTS 上游流式入口异常，回退 HTTP（FreeSWITCH 侧仍为内部 WS），sessionId={}，text={}",
-                    session.getId(), sentence, exception);
-                fallbackHttp(session, state, segment, exception.getMessage());
-            }
-            done.countDown();
+            listener.onError("流式合成入口异常");
         }
         try {
             // 服务层负责检测连续无音频超时。这里仅等待段真正结束，避免长文本超过固定总时长后
             // 消费下一段，造成同一低配 CPU 上多个 Kokoro 请求并发、进一步拖慢合成。
-            while (session.isOpen() && !state.cancelled.get() && !done.await(1, TimeUnit.SECONDS)) {
-                // Periodically re-check WebSocket and cancellation state.
+            while (session.isOpen() && !state.expired() && !done.await(100, TimeUnit.MILLISECONDS)) {
+                // Cancellation may end a provider without a terminal callback.
+            }
+            if (retryHttp.get() && !state.expired() && session.isOpen()) {
+                fallbackHttp(session, state, segment, "STREAM_FAILED");
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } finally {
             if (execution != null) {
                 state.activeTts.compareAndSet(execution, null);
+                execution.cancel();
             }
         }
     }
@@ -479,35 +501,58 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
             state.tenantId, state.callId, state.turnId, segment.seq(), reason));
         long startNanos = System.nanoTime();
         try {
-            List<String> parts = splitHttpFallbackText(sentence);
+            List<String> parts = state.metrics != null && state.metrics.early()
+                ? SentenceSegmenter.splitApprovedReply(sentence) : splitHttpFallbackText(sentence);
             int totalBytes = 0;
             for (int index = 0; index < parts.size(); index++) {
                 String part = parts.get(index);
                 AiRealtimeTtsRequest request = buildRequest(state, part);
-                AiRealtimeTtsInternalService.RealtimeTtsAudio audio = ttsService.generateForStream(request);
+                if (state.expired()) return;
+                var task = new FutureTask<>(() -> TenantHelper.dynamic(state.tenantId, () -> {
+                    if (state.expired()) throw new java.util.concurrent.CancellationException();
+                    if (state.metrics != null) {
+                        state.metrics.segment();
+                        state.metrics.mark("fallbackHttpStart");
+                    }
+                    return ttsService.generateForStream(request);
+                }));
+                state.fallback.set(task);
+                AiRealtimeTtsInternalService.RealtimeTtsAudio audio;
+                try {
+                    if (state.expired()) return;
+                    httpExecutor.execute(task);
+                    audio = task.get(15, TimeUnit.SECONDS);
+                } finally {
+                    state.fallback.compareAndSet(task, null);
+                    task.cancel(true);
+                }
+                if (audio.bytes().length == 0) throw new IllegalStateException("HTTP fallback returned empty audio");
                 if (state.cancelled.get() || !session.isOpen()) {
                     return;
                 }
                 synchronized (session) {
+                    if (state.expired()) return;
                     session.sendMessage(new BinaryMessage(ByteBuffer.wrap(audio.bytes())));
+                    if (state.metrics != null) state.metrics.mark("wsFirstPcm");
                 }
                 totalBytes += audio.bytes().length;
                 log.info("AI 实时 TTS WS HTTP fallback 分句已推送，sessionId={}，part={}/{}, textLen={}，bytes={}，costMs={}",
                     session.getId(), index + 1, parts.size(), part.length(), audio.bytes().length,
                     (System.nanoTime() - startNanos) / 1_000_000L);
             }
+            if (state.expired()) return;
             sendSegmentCompleted(session, state, segment, totalBytes);
             log.info("AI 实时 TTS WS 段合成完成（http fallback），sessionId={}，textLen={}，parts={}，bytes={}，costMs={}",
                 session.getId(), sentence.length(), parts.size(), totalBytes,
                 (System.nanoTime() - startNanos) / 1_000_000L);
         } catch (Exception exception) {
-            log.warn("AI 实时 TTS WS HTTP fallback 失败，sessionId={}，text={}",
-                session.getId(), sentence, exception);
-            String message = exception.getMessage();
-            if (message == null) {
-                message = exception.getClass().getName();
-            }
-            sendError(session, message);
+            if (state.expired() || !session.isOpen()) return;
+            log.warn("AI 实时 TTS WS HTTP fallback 失败，sessionId={}，errorType={}",
+                session.getId(), exception.getClass().getSimpleName());
+            eventPublisher.publishEvent(new AiRealtimeTtsFallbackFailedEvent(
+                state.tenantId, state.callId, state.turnId, segment.seq()));
+            sendError(session, "HTTP TTS 合成失败");
+            closeSession(session, state, new CloseStatus(1011, "HTTP fallback failed"));
         }
     }
 
@@ -577,9 +622,12 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         if (!state.closing.compareAndSet(false, true)) {
             return;
         }
+        state.cancelled.set(true);
+        state.segmentQueue.clear();
         state.consuming.set(false);
         cancelActiveTts(state);
         cancelIdleTimer(state);
+        connectionRegistry.unregister(state.callId, session.getId());
         if (!session.isOpen()) {
             return;
         }
@@ -593,6 +641,8 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void cancelActiveTts(StreamState state) {
+        var fallback = state.fallback.getAndSet(null);
+        if (fallback != null) fallback.cancel(true);
         AiRealtimeTtsInternalService.StreamingExecution execution = state.activeTts.getAndSet(null);
         if (execution != null) {
             execution.cancel();
@@ -632,6 +682,13 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
     }
 
     private static final class StreamState {
+        volatile PhoneTurnMetrics metrics;
+        final AtomicReference<FutureTask<?>> fallback = new AtomicReference<>();
+
+        boolean expired() {
+            return cancelled.get() || (metrics != null && !metrics.active());
+        }
+
         volatile String tenantId;
         volatile String callId;
         volatile String turnId;
@@ -642,6 +699,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         volatile SentenceSegmenter segmenter;
         volatile ScheduledFuture<?> idleTimer;
         final BlockingQueue<Segment> segmentQueue = new LinkedBlockingQueue<>(SEGMENT_QUEUE_CAPACITY);
+        final AtomicBoolean started = new AtomicBoolean();
         final AtomicBoolean cancelled = new AtomicBoolean();
         final AtomicBoolean flushReceived = new AtomicBoolean();
         final AtomicBoolean consuming = new AtomicBoolean();
