@@ -847,17 +847,23 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         if (!StringUtils.hasText(form.getArrivalOnTime())) {
             form.setArrivalOnTime("及时");
         }
-        if (!StringUtils.hasText(form.getOvertime())) {
-            form.setOvertime("未超时");
+        if (ticket != null) {
+            form.setOvertime(inferCloseOvertime(ticket, form.getWorkHours()));
+            form.setResent("是".equals(blankTo(ticket.getResentFlag(), "")) ? "是" : "否");
+            form.setTerminated("是".equals(blankTo(ticket.getTerminatedFlag(), "")) ? "是" : "否");
+        } else {
+            if (!StringUtils.hasText(form.getOvertime())) {
+                form.setOvertime("未超时");
+            }
+            if (!StringUtils.hasText(form.getResent())) {
+                form.setResent("否");
+            }
+            if (!StringUtils.hasText(form.getTerminated())) {
+                form.setTerminated("否");
+            }
         }
         if (!StringUtils.hasText(form.getQualified())) {
             form.setQualified("合格");
-        }
-        if (!StringUtils.hasText(form.getResent())) {
-            form.setResent("否");
-        }
-        if (!StringUtils.hasText(form.getTerminated())) {
-            form.setTerminated("否");
         }
         if (!StringUtils.hasText(form.getMisjudged())) {
             form.setMisjudged("没有误判");
@@ -990,6 +996,17 @@ public class TicketApplicationServiceImpl implements TicketApplicationService {
         }
         String username = LoginHelper.getUsername();
         return StringUtils.hasText(username) ? username : "系统";
+    }
+
+    private String inferCloseOvertime(Ticket ticket, BigDecimal workHours) {
+        Date signTime = ticket.getSignTime();
+        Date reportTime = ticket.getReportTime();
+        if (signTime == null || reportTime == null || workHours == null || reportTime.before(signTime)) {
+            return "未超时";
+        }
+        long elapsed = reportTime.getTime() - signTime.getTime();
+        long limit = workHours.multiply(BigDecimal.valueOf(3_600_000L)).longValue();
+        return elapsed > limit ? "超时" : "未超时";
     }
 
     private String blankTo(String value, String fallback) {
