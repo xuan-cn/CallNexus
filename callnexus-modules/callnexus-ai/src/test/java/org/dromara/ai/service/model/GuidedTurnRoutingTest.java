@@ -10,6 +10,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @org.junit.jupiter.api.Tag("dev")
 class GuidedTurnRoutingTest {
     @Test
+    void skipsOnlyRepliesCompatibleWithThePriorQuestion() {
+        String address = "请问您的具体地址是哪里？";
+        assertTrue(GuidedTurnRouting.answersIntakeQuestion("三号楼二单元101。", address));
+        assertTrue(GuidedTurnRouting.answersIntakeQuestion("供水公司。", "请问是交给物业还是供水公司？"));
+        assertTrue(GuidedTurnRouting.answersIntakeQuestion("用本机号码", "请提供回拨号码。"));
+        assertFalse(GuidedTurnRouting.answersIntakeQuestion("三号楼二单元101。", "请问什么时候发生的？"));
+        assertFalse(GuidedTurnRouting.answersIntakeQuestion("阳光花园，过户要带什么材料？", address));
+        assertFalse(GuidedTurnRouting.answersIntakeQuestion("锦绣苑有人受伤", address));
+        assertFalse(GuidedTurnRouting.answersIntakeQuestion("我要查余额", address));
+    }
+
+    @Test
     void learnsPublicQuestionsButNotFieldsOrWorkflowActions() {
         var answer = new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT, "可以在线申请。", null, null, null, null, null);
         assertTrue(GuidedTurnRouting.isFaqAnswer("如何申请？", answer));

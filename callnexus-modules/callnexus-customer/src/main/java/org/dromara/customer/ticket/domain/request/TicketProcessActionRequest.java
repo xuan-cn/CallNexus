@@ -30,6 +30,22 @@ public class TicketProcessActionRequest {
     private String district;
     /** 重发改派：建议处置单位编码 */
     private String suggestedDeptCode;
-    /** 重发改派：建议处置单位名称 */
+    /** 重发改派：建议处置单位名称；内部催办时表示催进部门 */
     private String suggestedDeptName;
+    /** 催办/跟进附件 OSS ID，逗号分隔 */
+    private String attachments;
+    /** EDIT: 户号 */
+    private String accountNo;
+    /** EDIT: 联系人 */
+    private String contactName;
+    /** EDIT: 联系电话 */
+    private String contactPhone;
+    /** EDIT: 联系地址 */
+    private String address;
+    /** EDIT: 小区名称 */
+    private String communityName;
+    /** EDIT: 工单来源（表单值或系统来源码） */
+    private String callSource;
+    /** EDIT: 紧急程度 */
+    private Long urgencyLevelId;
 }

@@ -93,8 +93,27 @@ public class WaterOutageController {
 
     @PostMapping("/{id}/restore")
     @SaCheckPermission(value = {"callcenter:water-outage:edit", "callcenter:water:view", "callcenter:water:biz-config", "callcenter:water:config:edit"}, mode = SaMode.OR)
-    public R<WaterOutageDtos.NoticeView> restore(@PathVariable Long id) {
-        return R.ok(waterOutageService.restore(id));
+    public R<WaterOutageDtos.NoticeView> restore(@PathVariable Long id,
+                                                 @RequestBody(required = false) WaterOutageDtos.RestoreRequest request) {
+        return R.ok(waterOutageService.restore(id, "MANUAL", request));
+    }
+
+    @PostMapping("/{id}/postpone")
+    @SaCheckPermission(value = {"callcenter:water-outage:edit", "callcenter:water:view", "callcenter:water:biz-config", "callcenter:water:config:edit"}, mode = SaMode.OR)
+    public R<WaterOutageDtos.NoticeView> postpone(@PathVariable Long id, @RequestBody WaterOutageDtos.PostponeRequest request) {
+        return R.ok(waterOutageService.postpone(id, request));
+    }
+
+    @PostMapping("/{id}/re-outage")
+    @SaCheckPermission(value = {"callcenter:water-outage:edit", "callcenter:water:view", "callcenter:water:biz-config", "callcenter:water:config:edit"}, mode = SaMode.OR)
+    public R<WaterOutageDtos.NoticeView> reOutage(@PathVariable Long id, @RequestBody WaterOutageDtos.ReoutageRequest request) {
+        return R.ok(waterOutageService.reOutage(id, request));
+    }
+
+    @PostMapping("/{id}/archive")
+    @SaCheckPermission(value = {"callcenter:water-outage:edit", "callcenter:water:view", "callcenter:water:biz-config", "callcenter:water:config:edit"}, mode = SaMode.OR)
+    public R<WaterOutageDtos.NoticeView> archive(@PathVariable Long id) {
+        return R.ok(waterOutageService.archive(id));
     }
 
     @PostMapping("/{id}/void")

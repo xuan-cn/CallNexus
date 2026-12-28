@@ -11,6 +11,40 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag("dev")
 class GuidedIntakeTest {
     @Test
+    void prematureClosingRequiresActualConfirmationBeforeAskingForMore() {
+        intake.collect(Map.of("category", "repair", "topic", "leak"), false);
+        assertNotNull(intake.nextConfirmationQuestion());
+        assertFalse(intake.confirms("是的"));
+        intake.collect(Map.of("address", "阳光花园"), false);
+        String question = intake.nextConfirmationQuestion();
+        assertEquals(intake.confirmationSpeech(), question);
+        assertFalse(intake.confirmedForEnd());
+        assertTrue(intake.confirms("是的"));
+        assertTrue(intake.confirmForEnd());
+        assertNull(intake.nextConfirmationQuestion());
+    }
+
+    @Test
+    void confirmationIsEditableUntilTheCallEnds() {
+        intake.collect(Map.of("category", "repair", "topic", "leak", "address", "阳光花园"), true);
+        assertTrue(intake.confirmForEnd());
+        assertFalse(intake.saved());
+        assertFalse(intake.confirms("好的"));
+        intake.interruptConfirmation();
+        assertTrue(intake.confirmedForEnd());
+        intake.collect(Map.of("address", "锦绣苑"), true);
+        assertFalse(intake.confirmedForEnd());
+        assertTrue(intake.needsReconfirmation());
+        assertTrue(intake.confirms("确认"));
+        assertTrue(intake.confirmForEnd());
+        assertEquals("锦绣苑", intake.values().get("address"));
+        assertFalse(intake.needsReconfirmation());
+        intake.cancel();
+        assertFalse(intake.confirmedForEnd());
+        assertFalse(intake.hasDraftContent());
+    }
+
+    @Test
     void finalHandlingKindReplacesEarlierSuggestionAndUncertainStaysEmpty() {
         var intake = new GuidedIntake(new AiTicketTemplateContext(null, null, "模板", java.util.List.of()));
         intake.summarizeTicketKind("simple");

@@ -1,0 +1,759 @@
+{
+  "schemaVersion": "1.0",
+  "variables": [
+    {
+      "key": "workflow.custom_biz_category",
+      "label": "一级分类编码",
+      "type": "STRING",
+      "description": "consult/feedback/repair/complaint"
+    },
+    {
+      "key": "workflow.custom_biz_topic",
+      "label": "二级主题编码",
+      "type": "STRING",
+      "description": "如 pipelineFault"
+    },
+    {
+      "key": "workflow.custom_ticket_source",
+      "label": "工单来源",
+      "type": "STRING"
+    },
+    {
+      "key": "workflow.custom_district",
+      "label": "所属区域编码",
+      "type": "STRING"
+    },
+    {
+      "key": "workflow.custom_address",
+      "label": "联系地址",
+      "type": "STRING"
+    },
+    {
+      "key": "workflow.custom_contact_name",
+      "label": "联系人",
+      "type": "STRING"
+    },
+    {
+      "key": "workflow.custom_contact_mobile",
+      "label": "联系电话",
+      "type": "STRING"
+    },
+    {
+      "key": "workflow.custom_problem_desc",
+      "label": "问题描述",
+      "type": "STRING"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "start",
+      "type": "START",
+      "name": "开始",
+      "x": 80,
+      "y": 320,
+      "config": {}
+    },
+    {
+      "id": "n_welcome",
+      "type": "TEMPLATE_REPLY",
+      "name": "欢迎语",
+      "x": 280,
+      "y": 320,
+      "config": {
+        "text": "您好，这里是西宁供水服务热线，我是智能客服。请问您想咨询、报修、投诉，还是反馈现场情况？",
+        "requiredDisclosure": false,
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01",
+        "nodeBargeInMode": "INHERIT"
+      }
+    },
+    {
+      "id": "n_l1_route",
+      "type": "DIALOGUE_STEP",
+      "name": "一级分流",
+      "x": 520,
+      "y": 320,
+      "config": {
+        "aiUnderstandingEnabled": true,
+        "aiConfidenceThresholdPercent": 85,
+        "collectedFields": [],
+        "reuseCollectedFields": false,
+        "aiAutoAdvance": true,
+        "answerMode": "OFF",
+        "acceptedMatchMode": "EXACT",
+        "acceptedAnswers": "",
+        "acceptedKeywordMode": "ANY",
+        "acceptedExcludedKeywords": "",
+        "acceptedIntentCodes": [],
+        "declinedMatchMode": "EXACT",
+        "declinedAnswers": "不方便说\n不提供\n我不想继续\n算了",
+        "declinedKeywordMode": "ANY",
+        "declinedExcludedKeywords": "",
+        "declinedIntentCodes": [],
+        "maxRetries": 1,
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01",
+        "nodeBargeInMode": "INHERIT",
+        "nodeControlMaxCount": 2,
+        "nodeControlCooldownMs": 5000,
+        "retryText": "请再简单说明一下；如果说不清，我帮您转人工坐席。",
+        "text": "请问您这次来电，主要是业务咨询、信息反馈、业务报修，还是业务投诉？",
+        "goal": "仅根据客户原话判断属于：业务咨询、信息反馈、业务报修、业务投诉。本步只分流，不采集地址和电话，不判断故障原因。\n转人工：客户明确要求人工，或报告紧急事件（大量冒水影响通行、井盖缺失危及行人、疑似严重水质污染、饮用后身体不适、人员受伤等）优先转人工。\n业务咨询：询问政策、缴费方式、停水公告、水质常识等，不要求登记处理。\n信息反馈：现场人员或相关方反馈进场、工作内容、欠费停水、停水信息等已知事实。普通用户问何时来水不属于信息反馈。\n业务报修：报告漏水、冒水、井盖、水表、协助停水等需要核查处理的事项。\n业务投诉：明确投诉态度、工程质量、无水水压、路面恢复、水质问题等。\n诉求不清只澄清一次，仍不清转人工。不猜原因，不承诺处理时间。",
+        "answerOptions": [
+          {
+            "code": "ANSWER_L1_CONSULT000000000001",
+            "label": "业务咨询",
+            "answers": "咨询\n我想问一下\n问个事\n缴费怎么弄\n停水吗\n水费怎么交\n政策\n过户",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          },
+          {
+            "code": "ANSWER_L1_FEEDBACK00000000001",
+            "label": "信息反馈",
+            "answers": "反馈一下\n已经进场了\n改期\n欠费停水反馈\n现场已恢复\n工作内容反馈",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          },
+          {
+            "code": "ANSWER_L1_REPAIR0000000000001",
+            "label": "业务报修",
+            "answers": "报修\n漏水\n冒水\n井盖没了\n要停水协助\n水表坏了\n管道破了\n路面冒水",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          },
+          {
+            "code": "ANSWER_L1_COMPLAINT0000000001",
+            "label": "业务投诉",
+            "answers": "投诉\n态度不好\n修完又漏\n路面没恢复\n要投诉",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          },
+          {
+            "code": "ANSWER_L1_HUMAN00000000000001",
+            "label": "转人工",
+            "answers": "转人工\n找人工\n要客服\n人工服务",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "n_place_consult",
+      "type": "TEMPLATE_REPLY",
+      "name": "咨询支路占位",
+      "x": 820,
+      "y": 80,
+      "config": {
+        "text": "咨询相关业务本阶段先由人工协助办理，正在为您转接坐席，请稍等。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_place_feedback",
+      "type": "TEMPLATE_REPLY",
+      "name": "反馈支路占位",
+      "x": 820,
+      "y": 180,
+      "config": {
+        "text": "信息反馈本阶段先由人工登记，正在为您转接坐席，请稍等。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_place_complaint",
+      "type": "TEMPLATE_REPLY",
+      "name": "投诉支路占位",
+      "x": 820,
+      "y": 480,
+      "config": {
+        "text": "投诉受理本阶段先由人工处理，正在为您转接坐席，请稍等。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_l2_repair",
+      "type": "DIALOGUE_STEP",
+      "name": "报修二级分流",
+      "x": 820,
+      "y": 320,
+      "config": {
+        "aiUnderstandingEnabled": true,
+        "aiConfidenceThresholdPercent": 85,
+        "collectedFields": [],
+        "reuseCollectedFields": false,
+        "aiAutoAdvance": true,
+        "answerMode": "OFF",
+        "acceptedMatchMode": "EXACT",
+        "acceptedAnswers": "",
+        "acceptedKeywordMode": "ANY",
+        "acceptedExcludedKeywords": "",
+        "acceptedIntentCodes": [],
+        "declinedMatchMode": "EXACT",
+        "declinedAnswers": "不方便说\n不提供\n我不想继续\n算了",
+        "declinedKeywordMode": "ANY",
+        "declinedExcludedKeywords": "",
+        "declinedIntentCodes": [],
+        "maxRetries": 1,
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01",
+        "nodeBargeInMode": "INHERIT",
+        "nodeControlMaxCount": 2,
+        "nodeControlCooldownMs": 5000,
+        "retryText": "请再简单说明一下；如果说不清，我帮您转人工坐席。",
+        "text": "请问是漏水、冒水、井盖或井室一类问题，还是协助停水、水表、管线指位等其他报修？",
+        "goal": "根据客户原话判断报修大类。本步只分流，不采集地址电话，不判断故障原因。\n漏水与井室：井内或地面冒水、管道漏水、井盖缺失或井室损坏。\n用水与其他报修：协助停水、水表/户表/抄表收费、管线指位等。\n明确要人工或紧急（人员受伤、井盖危及通行、路面塌陷、大量冒水影响交通）→ 转人工。\n仅问停水公告或缴费方式的，不按报修受理。设施类型不清只澄清一次。",
+        "answerOptions": [
+          {
+            "code": "ANSWER_L2_LEAKWELL00000000001",
+            "label": "漏水与井室",
+            "answers": "漏水\n冒水\n井盖没了\n管道破了\n井室\n表井\n给水井",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          },
+          {
+            "code": "ANSWER_L2_WATEROTHER000000001",
+            "label": "用水与其他报修",
+            "answers": "协助停水\n水表不准\n要指一下管线\n抄表有问题\n户表\n管线指位",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "n_place_water_other",
+      "type": "TEMPLATE_REPLY",
+      "name": "用水其他报修占位",
+      "x": 1100,
+      "y": 420,
+      "config": {
+        "text": "该类报修本阶段先由人工登记，正在为您转接坐席，请稍等。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_l3_leak_facility",
+      "type": "DIALOGUE_STEP",
+      "name": "漏水设施子类",
+      "x": 1100,
+      "y": 280,
+      "config": {
+        "aiUnderstandingEnabled": true,
+        "aiConfidenceThresholdPercent": 85,
+        "collectedFields": [],
+        "reuseCollectedFields": false,
+        "aiAutoAdvance": true,
+        "answerMode": "OFF",
+        "acceptedMatchMode": "EXACT",
+        "acceptedAnswers": "",
+        "acceptedKeywordMode": "ANY",
+        "acceptedExcludedKeywords": "",
+        "acceptedIntentCodes": [],
+        "declinedMatchMode": "EXACT",
+        "declinedAnswers": "不方便说\n不提供\n我不想继续\n算了",
+        "declinedKeywordMode": "ANY",
+        "declinedExcludedKeywords": "",
+        "declinedIntentCodes": [],
+        "maxRetries": 1,
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01",
+        "nodeBargeInMode": "INHERIT",
+        "nodeControlMaxCount": 2,
+        "nodeControlCooldownMs": 5000,
+        "retryText": "请再简单说明一下；如果说不清，我帮您转人工坐席。",
+        "text": "请问更接近管道故障、井盖井室，还是表井、给水井或其他井室问题？说不清也可以说转人工。",
+        "goal": "在漏水与井室范围内再分设施子类。本步只分流。\n管道故障：路面、绿化带、人行道、过河管等管道冒水漏水（本阶段主路径）。\n其他漏水井室：表井、给水井、井盖井室、非给水井等，本阶段转人工。\n紧急或要人工优先转人工。不猜责任方。",
+        "answerOptions": [
+          {
+            "code": "ANSWER_L3_PIPELINE00000000001",
+            "label": "管道故障",
+            "answers": "管道\n马路冒水\n绿化带冒水\n人行道漏水\n过河管\n主管道",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          },
+          {
+            "code": "ANSWER_L3_OTHERLEAK0000000001",
+            "label": "其他漏水井室",
+            "answers": "表井\n给水井\n井盖\n井室\n电缆井\n下水井",
+            "matchMode": "KEYWORD",
+            "keywordMode": "ANY",
+            "excludedKeywords": "",
+            "intentCodes": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "n_place_leak_other",
+      "type": "TEMPLATE_REPLY",
+      "name": "其他井室占位",
+      "x": 1380,
+      "y": 420,
+      "config": {
+        "text": "该类井室报修本阶段先由人工登记，正在为您转接坐席，请稍等。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_collect_pipe",
+      "type": "DIALOGUE_STEP",
+      "name": "管道故障采集",
+      "x": 1380,
+      "y": 240,
+      "config": {
+        "aiUnderstandingEnabled": true,
+        "aiConfidenceThresholdPercent": 85,
+        "collectedFields": [
+          {
+            "key": "workflow.custom_address",
+            "label": "联系地址",
+            "type": "STRING"
+          },
+          {
+            "key": "workflow.custom_contact_mobile",
+            "label": "联系电话",
+            "type": "STRING"
+          },
+          {
+            "key": "workflow.custom_problem_desc",
+            "label": "问题描述",
+            "type": "STRING"
+          }
+        ],
+        "reuseCollectedFields": true,
+        "aiAutoAdvance": true,
+        "answerMode": "OFF",
+        "acceptedMatchMode": "EXACT",
+        "acceptedAnswers": "",
+        "acceptedKeywordMode": "ANY",
+        "acceptedExcludedKeywords": "",
+        "acceptedIntentCodes": [],
+        "declinedMatchMode": "EXACT",
+        "declinedAnswers": "不方便说\n不提供\n我不想继续\n算了",
+        "declinedKeywordMode": "ANY",
+        "declinedExcludedKeywords": "",
+        "declinedIntentCodes": [],
+        "maxRetries": 3,
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01",
+        "nodeBargeInMode": "INHERIT",
+        "nodeControlMaxCount": 2,
+        "nodeControlCooldownMs": 5000,
+        "retryText": "还需要补充位置或联系电话；如果说不清或遇到紧急情况，我帮您转人工。",
+        "text": "请告诉我具体位置（区、路、街巷、门牌或小区地标），冒水或漏水情况，以及方便联系的手机号。",
+        "goal": "采集管道故障正式工单必填信息。只记录客户观察到的现象，不推断漏点责任。\n先问位置和现象，再按需补问冒水点、流量、时长、异味浑浊、联系人。\n无门牌但有地标时记录原话。气味/色泽说不清留空，不要把不知道写成没有。\n采集中出现严重污染、饮用不适、危及通行 → 立即转人工，不等字段齐。\n必须尽量确认：联系地址、联系电话；问题描述可汇总现象。"
+      }
+    },
+    {
+      "id": "n_set_source",
+      "type": "SET_VARIABLE",
+      "name": "写入工单来源",
+      "x": 1640,
+      "y": 120,
+      "config": {
+        "key": "workflow.custom_ticket_source",
+        "value": "AI热线"
+      }
+    },
+    {
+      "id": "n_set_category",
+      "type": "SET_VARIABLE",
+      "name": "写入工单类别",
+      "x": 1640,
+      "y": 200,
+      "config": {
+        "key": "workflow.custom_biz_category",
+        "value": "repair"
+      }
+    },
+    {
+      "id": "n_set_topic",
+      "type": "SET_VARIABLE",
+      "name": "写入工单主题",
+      "x": 1640,
+      "y": 280,
+      "config": {
+        "key": "workflow.custom_biz_topic",
+        "value": "pipelineFault"
+      }
+    },
+    {
+      "id": "n_set_district",
+      "type": "SET_VARIABLE",
+      "name": "写入默认区域",
+      "x": 1640,
+      "y": 360,
+      "config": {
+        "key": "workflow.custom_district",
+        "value": "other"
+      }
+    },
+    {
+      "id": "n_ticket_create",
+      "type": "TICKET_CREATE",
+      "name": "生成正式工单",
+      "x": 1880,
+      "y": 240,
+      "config": {
+        "templateId": "2125887812610863105",
+        "fieldMappings": {
+          "fld_e4db41f6c44ea30e54aa6e65": "workflow.custom_ticket_source",
+          "fld_1694c3ff3c9a13af67460876": "workflow.custom_biz_category",
+          "fld_4a4534ef9e3657c8cd18e914": "workflow.custom_biz_topic",
+          "fld_f3bcc0567352698c280f1676": "workflow.custom_district",
+          "fld_5203f6601a31a8ed6bb7bdf8": "workflow.custom_address",
+          "fld_e04abcbf96de7b2e0948cd20": "workflow.custom_contact_mobile",
+          "fld_3227fe740946c30da1e28944": "workflow.custom_problem_desc"
+        }
+      }
+    },
+    {
+      "id": "n_ticket_ok",
+      "type": "CONDITION",
+      "name": "建单是否成功",
+      "x": 2120,
+      "y": 240,
+      "config": {
+        "variable": "ticket.created",
+        "operator": "EQ",
+        "compareValue": "true"
+      }
+    },
+    {
+      "id": "n_ticket_ok_reply",
+      "type": "TEMPLATE_REPLY",
+      "name": "建单成功告知",
+      "x": 2360,
+      "y": 160,
+      "config": {
+        "text": "已为您登记管道故障报修工单，后续由相关部门核实处理。如需人工协助请说转人工。感谢来电。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "HANGUP"
+      }
+    },
+    {
+      "id": "n_ticket_fail_reply",
+      "type": "TEMPLATE_REPLY",
+      "name": "建单失败转人工",
+      "x": 2360,
+      "y": 320,
+      "config": {
+        "text": "工单登记未完成，正在为您转接人工坐席，请稍等。",
+        "conversationRuleMode": "INHERIT",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_end",
+      "type": "END",
+      "name": "结束",
+      "x": 2600,
+      "y": 160,
+      "config": {}
+    },
+    {
+      "id": "n_transfer_reply",
+      "type": "TEMPLATE_REPLY",
+      "name": "转人工提示",
+      "x": 1100,
+      "y": 560,
+      "config": {
+        "text": "正在为您转接人工坐席，请稍等。",
+        "conversationRuleMode": "DISABLED",
+        "playbackFailureAction": "TRANSFER_QUEUE",
+        "playbackFailureQueueCode": "callin_01"
+      }
+    },
+    {
+      "id": "n_transfer",
+      "type": "TRANSFER_QUEUE",
+      "name": "转人工技能组",
+      "x": 1380,
+      "y": 560,
+      "config": {
+        "queueCode": "callin_01"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "44313d8e-ba64-4c9b-9b81-732931b7339e",
+      "source": "start",
+      "target": "n_welcome",
+      "condition": ""
+    },
+    {
+      "id": "7ca43436-0f2b-4ebe-aa80-cb949a3c0d93",
+      "source": "n_welcome",
+      "target": "n_l1_route",
+      "condition": ""
+    },
+    {
+      "id": "680decfa-61a9-439d-aac0-38e1258bb47b",
+      "source": "n_l1_route",
+      "target": "n_place_consult",
+      "condition": "OPTION_ANSWER_L1_CONSULT000000000001"
+    },
+    {
+      "id": "afb85761-bf7e-441f-9179-954ffae35d17",
+      "source": "n_l1_route",
+      "target": "n_place_feedback",
+      "condition": "OPTION_ANSWER_L1_FEEDBACK00000000001"
+    },
+    {
+      "id": "aa7d520f-f2b3-43b0-9ccf-3dfab4161b4a",
+      "source": "n_l1_route",
+      "target": "n_l2_repair",
+      "condition": "OPTION_ANSWER_L1_REPAIR0000000000001"
+    },
+    {
+      "id": "f6574eb6-3483-4573-b430-77909433a945",
+      "source": "n_l1_route",
+      "target": "n_place_complaint",
+      "condition": "OPTION_ANSWER_L1_COMPLAINT0000000001"
+    },
+    {
+      "id": "16cec14f-bc2e-46c4-b94a-7af060cfefb0",
+      "source": "n_l1_route",
+      "target": "n_transfer_reply",
+      "condition": "OPTION_ANSWER_L1_HUMAN00000000000001"
+    },
+    {
+      "id": "97d04a19-c9b0-4062-9bab-3f9bfa6cdf99",
+      "source": "n_l1_route",
+      "target": "n_transfer_reply",
+      "condition": "DECLINED"
+    },
+    {
+      "id": "bc9bd9f6-fd24-4b8d-aa52-e213013384c7",
+      "source": "n_l1_route",
+      "target": "n_transfer_reply",
+      "condition": "LIMIT"
+    },
+    {
+      "id": "7f35bac5-993c-4b53-9e70-81634645e184",
+      "source": "n_place_consult",
+      "target": "n_transfer",
+      "condition": ""
+    },
+    {
+      "id": "c9b428ed-b3b8-403a-9c55-37b524bce62a",
+      "source": "n_place_feedback",
+      "target": "n_transfer",
+      "condition": ""
+    },
+    {
+      "id": "ffc06bd2-d022-41ee-a5a5-e1b249feaeb1",
+      "source": "n_place_complaint",
+      "target": "n_transfer",
+      "condition": ""
+    },
+    {
+      "id": "7ff91a2c-0577-445e-b736-471415fcf5c6",
+      "source": "n_l2_repair",
+      "target": "n_l3_leak_facility",
+      "condition": "OPTION_ANSWER_L2_LEAKWELL00000000001"
+    },
+    {
+      "id": "d9b5ec46-ae41-4bcf-9f0e-5dcabd45f17d",
+      "source": "n_l2_repair",
+      "target": "n_place_water_other",
+      "condition": "OPTION_ANSWER_L2_WATEROTHER000000001"
+    },
+    {
+      "id": "3788efe1-8946-4f62-8506-548f9b5627c2",
+      "source": "n_l2_repair",
+      "target": "n_transfer_reply",
+      "condition": "DECLINED"
+    },
+    {
+      "id": "e03ee211-a874-432d-9e7d-1897ca06e443",
+      "source": "n_l2_repair",
+      "target": "n_transfer_reply",
+      "condition": "LIMIT"
+    },
+    {
+      "id": "b70e775b-c363-4a51-bc34-639b1c33cb63",
+      "source": "n_place_water_other",
+      "target": "n_transfer",
+      "condition": ""
+    },
+    {
+      "id": "6a35a5f5-4a69-4654-a6eb-274228862789",
+      "source": "n_l3_leak_facility",
+      "target": "n_collect_pipe",
+      "condition": "OPTION_ANSWER_L3_PIPELINE00000000001"
+    },
+    {
+      "id": "1df1cbcb-fc40-4999-ad42-13e844577c8c",
+      "source": "n_l3_leak_facility",
+      "target": "n_place_leak_other",
+      "condition": "OPTION_ANSWER_L3_OTHERLEAK0000000001"
+    },
+    {
+      "id": "9854f945-da97-4403-88f2-d216bcc4c35c",
+      "source": "n_l3_leak_facility",
+      "target": "n_transfer_reply",
+      "condition": "DECLINED"
+    },
+    {
+      "id": "7c45d788-08b3-483e-81a7-58ed0553ef28",
+      "source": "n_l3_leak_facility",
+      "target": "n_transfer_reply",
+      "condition": "LIMIT"
+    },
+    {
+      "id": "d2ac3223-d582-421a-ab70-69cff73ce344",
+      "source": "n_place_leak_other",
+      "target": "n_transfer",
+      "condition": ""
+    },
+    {
+      "id": "b38b7856-b1e7-40e7-b1ac-d2fd6c1e77ba",
+      "source": "n_collect_pipe",
+      "target": "n_set_source",
+      "condition": "COMPLETE"
+    },
+    {
+      "id": "4af17377-2a26-410c-a6cc-8289c3869613",
+      "source": "n_collect_pipe",
+      "target": "n_transfer_reply",
+      "condition": "DECLINED"
+    },
+    {
+      "id": "8a6c9f51-86f3-4ab5-a7df-dc7c9b1fda3f",
+      "source": "n_collect_pipe",
+      "target": "n_transfer_reply",
+      "condition": "LIMIT"
+    },
+    {
+      "id": "34806026-b542-49ef-a34b-ecf7421c842d",
+      "source": "n_set_source",
+      "target": "n_set_category",
+      "condition": ""
+    },
+    {
+      "id": "89ae21df-acd2-4f0a-a5e5-013b64181bbc",
+      "source": "n_set_category",
+      "target": "n_set_topic",
+      "condition": ""
+    },
+    {
+      "id": "168ea67a-a349-495a-9590-c34a5d494215",
+      "source": "n_set_topic",
+      "target": "n_set_district",
+      "condition": ""
+    },
+    {
+      "id": "5e62e5c8-8561-40a6-9795-c78e903b2cb6",
+      "source": "n_set_district",
+      "target": "n_ticket_create",
+      "condition": ""
+    },
+    {
+      "id": "b27efa71-ce1e-412c-b53f-be917a5cc39d",
+      "source": "n_ticket_create",
+      "target": "n_ticket_ok",
+      "condition": ""
+    },
+    {
+      "id": "de9c1acb-01e5-41d8-934f-b254a7d3882b",
+      "source": "n_ticket_ok",
+      "target": "n_ticket_ok_reply",
+      "condition": "TRUE"
+    },
+    {
+      "id": "3c61415f-bab9-4336-b934-fdff60ef1255",
+      "source": "n_ticket_ok",
+      "target": "n_ticket_fail_reply",
+      "condition": "FALSE"
+    },
+    {
+      "id": "f9f39a47-c4d5-47b3-ab75-b0d8bd012dcd",
+      "source": "n_ticket_ok_reply",
+      "target": "n_end",
+      "condition": ""
+    },
+    {
+      "id": "41a0445c-90c4-4318-bbc0-710961c8fc0c",
+      "source": "n_ticket_fail_reply",
+      "target": "n_transfer",
+      "condition": ""
+    },
+    {
+      "id": "bab74db8-8cee-4cc2-92a1-5af76be999be",
+      "source": "n_transfer_reply",
+      "target": "n_transfer",
+      "condition": ""
+    }
+  ],
+  "settings": {
+    "conversationRules": [
+      {
+        "event": "TRANSFER",
+        "action": "TRANSFER_QUEUE",
+        "enabled": true,
+        "matchMode": "KEYWORD",
+        "keywordMode": "ANY",
+        "phrases": "转人工\n找人工\n要客服\n人工坐席\n人工服务\n冒水影响通行\n井盖缺失\n路面塌陷\n严重污染\n身体不适\n人员受伤\n化学品气味",
+        "excludedKeywords": "不要转人工\n不是找人工",
+        "aiUnderstandingEnabled": true,
+        "queueCode": "callin_01",
+        "replyText": "好的，正在为您转接人工坐席，请稍等。"
+      },
+      {
+        "event": "SILENCE",
+        "action": "HANGUP",
+        "enabled": true,
+        "retryText": "您好，请问您还在吗？",
+        "replyText": "您好，这边听不到您说话，我先挂断了。"
+      },
+      {
+        "event": "INVALID",
+        "action": "HANGUP",
+        "enabled": false
+      },
+      {
+        "event": "OUT_OF_SCOPE",
+        "action": "TRANSFER_QUEUE",
+        "enabled": true,
+        "maxCount": 2,
+        "queueCode": "callin_01",
+        "replyText": "这边暂时无法处理该问题，正在为您转接人工坐席，请稍等。"
+      }
+    ]
+  }
+}

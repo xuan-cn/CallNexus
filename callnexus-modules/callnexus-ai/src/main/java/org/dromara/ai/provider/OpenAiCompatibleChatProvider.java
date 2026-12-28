@@ -66,16 +66,58 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
         try {
             PhoneTurnMetrics.point("modelPrepareStart");
             var body = body(request, true);
+            if (request.jsonObject()) body.putIfAbsent("stream_options", Map.of("include_usage", true));
             var client = OpenAiCompatibleSupport.client(request.provider());
             var http = OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body);
             var handler = HttpResponse.BodyHandlers.ofLines();
             var attempt = PhoneTurnMetrics.attempt(body);
             HttpResponse<Stream<String>> response = attempt == null ? client.send(http, handler) : attempt.send(client, http, handler);
+            if ((response.statusCode() == 400 || response.statusCode() == 422) && request.jsonObject()
+                && !OpenAiCompatibleSupport.options(request.model()).containsKey("response_format")) {
+                String error;
+                try (Stream<String> lines = response.body()) { error = String.join("\n", lines.toList()); }
+                if (error.toLowerCase(Locale.ROOT).contains("stream")) {
+                    PhoneTurnMetrics.retry();
+                    return chat(request);
+                }
+                if (error.contains("response_format") && body.remove("response_format") != null) {
+                    PhoneTurnMetrics.retry();
+                    http = OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body);
+                    attempt = PhoneTurnMetrics.attempt(body);
+                    response = attempt == null ? client.send(http, handler) : attempt.send(client, http, handler);
+                } else {
+                    OpenAiCompatibleSupport.requireSuccess(response.statusCode(), error, "Chat");
+                }
+            }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 String error;
                 try (Stream<String> lines = response.body()) { error = String.join("\n", lines.toList()); }
+                if (request.jsonObject() && (response.statusCode() == 400 || response.statusCode() == 422)
+                    && error.toLowerCase(Locale.ROOT).contains("stream")) {
+                    PhoneTurnMetrics.retry();
+                    return chat(request);
+                }
                 OpenAiCompatibleSupport.requireSuccess(response.statusCode(), error, "Chat");
             }
+            // Some compatible endpoints ignore stream=true and return a normal completion.
+            if (request.jsonObject() && response.headers().firstValue("Content-Type").orElse("")
+                .toLowerCase(Locale.ROOT).startsWith("application/json")) {
+                try (Stream<String> lines = response.body()) {
+                    if (attempt != null) attempt.track(lines);
+                    var root = JsonUtils.getObjectMapper().readTree(String.join("\n", lines.toList()));
+                    if (attempt != null) {
+                        attempt.usage(root);
+                        attempt.parsed();
+                    }
+                    var choice = root.path("choices").path(0);
+                    var content = choice.path("message").path("content").asText("");
+                    if (root.hasNonNull("error") || content.isBlank() || !"stop".equals(choice.path("finish_reason").asText("stop"))) {
+                        throw new ServiceException("结构化决策返回不完整");
+                    }
+                    return new ChatResult(content, number(root, "prompt_tokens"), number(root, "completion_tokens"));
+                }
+            }
+            boolean terminal = false;
             try (Stream<String> lines = response.body()) {
                 if (attempt != null) attempt.track(lines);
                 for (String line : (Iterable<String>) lines::iterator) {
@@ -83,10 +125,18 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
                     if (attempt != null) attempt.first("firstSse");
                     String data = line.substring(5).trim();
                     if ("[DONE]".equals(data)) {
+                        terminal = true;
                         if (attempt != null) attempt.parsed();
                         break;
                     }
                     JsonNode root = JsonUtils.getObjectMapper().readTree(data);
+                    if (request.jsonObject()) {
+                        String reason = root.path("choices").path(0).path("finish_reason").asText("");
+                        if (root.hasNonNull("error") || (!reason.isEmpty() && !"stop".equals(reason))) {
+                            throw new ServiceException("结构化决策流异常结束");
+                        }
+                        if ("stop".equals(reason)) terminal = true;
+                    }
                     if (attempt != null) attempt.usage(root);
                     String delta = root.path("choices").path(0).path("delta").path("content").asText("");
                     if (!delta.isEmpty()) {
@@ -96,6 +146,7 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
                     }
                 }
             }
+            if (request.jsonObject() && !terminal) throw new ServiceException("结构化决策流中断");
             if (answer.isEmpty()) throw new ServiceException("Chat 模型未返回回答内容");
             return new ChatResult(answer.toString(), null, null);
         } catch (ServiceException e) {
@@ -124,7 +175,7 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
         body.put("model", request.model().getModelName());
         body.put("messages", request.messages());
         body.put("stream", stream);
-        if (request.jsonObject() && !stream && !body.containsKey("structured_outputs")) {
+        if (request.jsonObject() && !body.containsKey("structured_outputs")) {
             body.putIfAbsent("response_format", Map.of("type", "json_object"));
         }
         // CallNexus 全局会把 BigDecimal 序列化为字符串，而 OpenAI 协议要求 temperature 是 JSON 数字。

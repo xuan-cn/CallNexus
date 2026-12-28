@@ -15,12 +15,16 @@ import lombok.RequiredArgsConstructor;
 import org.apache.poi.ss.usermodel.HorizontalAlignment;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.VerticalAlignment;
+import org.dromara.agent.domain.response.CallQueueMonitorOverviewResponse;
+import org.dromara.agent.service.CallQueueMonitorService;
 import org.dromara.ai.domain.AiRealtimeCallSession;
 import org.dromara.ai.mapper.AiRealtimeCallSessionMapper;
 import org.dromara.call.domain.CallRecord;
 import org.dromara.call.domain.VoiceMailMessage;
+import org.dromara.call.domain.response.DispatchExtensionStatusResponse;
 import org.dromara.call.mapper.CallRecordMapper;
 import org.dromara.call.mapper.VoiceMailMessageMapper;
+import org.dromara.call.service.DispatchCallMonitorService;
 import org.dromara.common.core.utils.file.FileUtils;
 import org.dromara.common.excel.utils.ExcelUtil;
 import org.dromara.common.tenant.helper.TenantHelper;
@@ -29,6 +33,8 @@ import org.dromara.customer.form.mapper.FormFieldOptionMapper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.domain.TicketStatus;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.support.InternalTicketStageSupport;
+import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterQueryLog;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.mapper.WaterQueryLogMapper;
@@ -101,6 +107,9 @@ public class WaterHotlineStatsService {
     private final AiRealtimeCallSessionMapper aiRealtimeCallSessionMapper;
     private final FormFieldOptionMapper formFieldOptionMapper;
     private final WaterDistrictCatalog districtCatalog;
+    private final InternalTicketStageSupport stageSupport;
+    private final CallQueueMonitorService callQueueMonitorService;
+    private final DispatchCallMonitorService dispatchCallMonitorService;
 
     public Map<String, Object> dashboard(LocalDate day) {
         LocalDate target = day == null ? LocalDate.now() : day;
@@ -121,21 +130,40 @@ public class WaterHotlineStatsService {
         long assign = tickets.stream().filter(this::isFormal).count();
         long finished = dispatches.stream().filter(d -> "办结".equals(d.getDispatchStatus())).count();
         long simpleFinish = countSimple(tickets);
+        long toAgent = countToAgent(tickets, begin, end, aiRecv);
         SatAgg sat = calcSat(dispatches);
         long trafficBase = Math.max(consult + repair + feedback + complain, 1);
+        boolean today = target.equals(LocalDate.now());
+        String inboundLabel = today ? "今日呼入" : "当日呼入";
+        String ticketLabel = today ? "今日工单" : "当日工单";
+        long ticketTotal = tickets.size();
+        long ticketOpen = tickets.stream().filter(t -> t.getTicketStatus() == TicketStatus.OPEN
+            || t.getTicketStatus() == TicketStatus.PROCESSING).count();
+        long ticketDone = tickets.stream().filter(t -> t.getTicketStatus() == TicketStatus.RESOLVED
+            || t.getTicketStatus() == TicketStatus.CLOSED).count();
+        long overtime = dispatches.stream().filter(d -> "超时".equals(d.getOvertime())).count();
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("day", target.toString());
         result.put("source", "live");
         result.put("topKpis", List.of(
-            kpi("inbound", "今日呼入", String.valueOf(traffic.inbound()), "通", "cyan",
+            kpi("inbound", inboundLabel, String.valueOf(traffic.inbound()), "通", "cyan",
                 "有效 " + traffic.valid() + " · 无效 " + traffic.invalid()),
-            kpi("consult", "业务咨询", String.valueOf(consult), "通", "ok", shareText(consult, trafficBase)),
+            kpi("ai", "智能体接待", String.valueOf(aiRecv), "通", "ok",
+                "自助办结 " + simpleFinish + " · 转人工 " + toAgent),
+            kpi("ticket", ticketLabel, String.valueOf(ticketTotal), "件", "warn",
+                "交办 " + assign + " · 办结 " + finished),
+            kpi("open", "在办工单", String.valueOf(ticketOpen), "件", "warn", "超时 " + overtime),
             kpi("repair", "业务报修", String.valueOf(repair), "通", "cyan", shareText(repair, trafficBase)),
-            kpi("complain", "业务投诉", String.valueOf(complain), "通", "warn", shareText(complain, trafficBase)),
-            kpi("assign", "今日交办", String.valueOf(assign), "件", "warn", "办结 " + finished),
             kpi("sat", "满意率", formatRate(sat.rate), "%", "ok", "不满意 " + sat.unsat + " · 未做 " + sat.noSat)
         ));
+        Map<String, Object> ticketSummary = new LinkedHashMap<>();
+        ticketSummary.put("total", ticketTotal);
+        ticketSummary.put("assign", assign);
+        ticketSummary.put("open", ticketOpen);
+        ticketSummary.put("finished", Math.max(finished, ticketDone));
+        ticketSummary.put("overtime", overtime);
+        result.put("ticketSummary", ticketSummary);
         result.put("bizCategoryMix", categoryMix(consult, repair, feedback, complain));
         Map<String, Object> dailyTraffic = new LinkedHashMap<>();
         dailyTraffic.put("inbound", traffic.inbound());
@@ -152,19 +180,128 @@ public class WaterHotlineStatsService {
         result.put("aiBrief", List.of(
             Map.of("label", "智能客服接待量", "value", String.valueOf(aiRecv), "unit", "通"),
             Map.of("label", "直接办结", "value", String.valueOf(simpleFinish), "unit", "通"),
-            Map.of("label", "转人工", "value", String.valueOf(assign), "unit", "通")
+            Map.of("label", "转人工", "value", String.valueOf(toAgent), "unit", "通"),
+            Map.of("label", "自助解决率", "value", formatRate(rate(simpleFinish, aiRecv)), "unit", "%"),
+            Map.of("label", "转人工率", "value", formatRate(rate(toAgent, aiRecv)), "unit", "%")
         ));
         result.put("aiSummary", buildAiSummary(tickets, assign, aiRecv, leaveMsg, traffic));
         result.put("intentRank", intentRank(tickets));
-        result.put("districts", districtRows(tickets));
+        result.put("districts", districtRows(tickets, dispatchByTicket));
+        result.put("callStatus", callStatus());
         result.put("ticketFlow", ticketFlow(dispatches));
         result.put("ticketList", watchTickets(tickets, dispatchByTicket));
         result.put("deptAssign", deptAssign(tickets, dispatchByTicket));
-        result.put("ticketException", ticketException(dispatches));
+        result.put("ticketException", ticketException(tickets, dispatchByTicket));
         result.put("govItems", govItems(tickets, dispatchByTicket));
         result.put("satSummary", Map.of("rate", sat.rate, "unsat", sat.unsat, "noSat", sat.noSat));
         result.put("queryLogCount", countQueryLogs(begin, end));
         return result;
+    }
+
+    /** 大屏话务状态：坐席在岗、排队与当日接通，供实时刷新 */
+    public Map<String, Object> callStatus() {
+        long total = 0;
+        long online = 0;
+        long idle = 0;
+        long talking = 0;
+        long wrap = 0;
+        long away = 0;
+        try {
+            List<DispatchExtensionStatusResponse> extensions = dispatchCallMonitorService.listExtensionStatuses();
+            if (extensions != null) {
+                for (DispatchExtensionStatusResponse ext : extensions) {
+                    if (ext == null || ext.getAgentId() == null) {
+                        continue;
+                    }
+                    total++;
+                    String status = ext.getAgentPresenceStatus() == null
+                        ? ""
+                        : ext.getAgentPresenceStatus().trim().toUpperCase(Locale.ROOT);
+                    switch (status) {
+                        case "IDLE" -> {
+                            online++;
+                            idle++;
+                        }
+                        case "BUSY" -> {
+                            online++;
+                            talking++;
+                        }
+                        case "AFTER_CALL" -> {
+                            online++;
+                            wrap++;
+                        }
+                        default -> away++;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // 分机状态不可用时回退队列监控
+        }
+
+        long waiting = 0;
+        long ringing = 0;
+        long entered = 0;
+        long answered = 0;
+        long abandoned = 0;
+        long timeout = 0;
+        long answerRate = 0;
+        long abandonRate = 0;
+        long avgWait = 0;
+        long longestWait = 0;
+        try {
+            CallQueueMonitorOverviewResponse overview = callQueueMonitorService.overview();
+            if (overview != null) {
+                waiting = nz(overview.getCurrentWaitingCount());
+                ringing = nz(overview.getCurrentRingingCount());
+                entered = nz(overview.getTodayEnteredCount());
+                answered = nz(overview.getTodayAnsweredCount());
+                abandoned = nz(overview.getTodayAbandonedCount());
+                timeout = nz(overview.getTodayTimeoutCount());
+                answerRate = nz(overview.getAnswerRate());
+                abandonRate = nz(overview.getAbandonRate());
+                avgWait = nz(overview.getAverageWaitSeconds());
+                longestWait = nz(overview.getLongestWaitSeconds());
+                if (total == 0) {
+                    total = nz(overview.getTotalAgentCount());
+                    online = nz(overview.getOnlineAgentCount());
+                    idle = nz(overview.getIdleAgentCount());
+                    talking = nz(overview.getBusyAgentCount());
+                    away = Math.max(0, total - online);
+                }
+            }
+        } catch (Exception ignored) {
+            // 队列监控不可用时仍返回坐席与话务底数
+        }
+
+        LocalDate today = LocalDate.now();
+        CallTraffic traffic = callTraffic(today.atStartOfDay(), today.atTime(LocalTime.MAX));
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("total", total);
+        status.put("online", online);
+        status.put("idle", idle);
+        status.put("talking", talking);
+        status.put("wrap", wrap);
+        status.put("away", away);
+        status.put("waiting", waiting);
+        status.put("ringing", ringing);
+        status.put("entered", entered);
+        status.put("answered", answered);
+        status.put("abandoned", abandoned);
+        status.put("timeout", timeout);
+        status.put("answerRate", answerRate);
+        status.put("abandonRate", abandonRate);
+        status.put("avgWaitSeconds", avgWait);
+        status.put("longestWaitSeconds", longestWait);
+        status.put("inbound", traffic.inbound());
+        status.put("valid", traffic.valid());
+        status.put("invalid", traffic.invalid());
+        status.put("outbound", traffic.outbound());
+        status.put("connectRate", Math.round(rate(traffic.valid(), traffic.inbound())));
+        return status;
+    }
+
+    private long nz(Long value) {
+        return value == null ? 0L : value;
     }
 
     public Map<String, Object> report(String reportId, LocalDate beginDate, LocalDate endDate) {
@@ -706,40 +843,134 @@ public class WaterHotlineStatsService {
 
     private Map<String, Object> detailSheet(List<Ticket> tickets, LocalDate begin, LocalDate end,
                                             List<Ticket> ytdTickets, Map<Long, WaterTicketDispatch> allDispatch) {
-        Map<Long, WaterTicketDispatch> periodDispatch = indexDispatch(filterDispatches(allDispatch, tickets));
-        Map<Long, WaterTicketDispatch> ytdDispatch = indexDispatch(filterDispatches(allDispatch, ytdTickets));
-        Map<String, Map<String, Long>> period = buildDetailMatrix(tickets, periodDispatch);
-        Map<String, Map<String, Long>> ytd = buildDetailMatrix(ytdTickets, ytdDispatch);
-        LinkedHashSet<String> keys = new LinkedHashSet<>();
-        keys.addAll(period.keySet());
-        keys.addAll(ytd.keySet());
-        List<String[]> detailCols = districtCols(districtCatalog.listForDetail());
+        List<Ticket> stageTickets = listStageTickets(begin.atStartOfDay(), end.atTime(LocalTime.MAX));
+        Map<Long, WaterTicketDispatch> dispatchByTicket = indexDispatch(filterDispatches(allDispatch, tickets));
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (String key : keys) {
-            String[] parts = key.split("\\|\\|", 3);
-            Map<String, Object> row = newDistrictRow(detailCols);
-            row.put("dept", parts[0]);
-            row.put("work", parts[1]);
-            row.put("reason", parts.length > 2 ? parts[2] : "—");
-            long total = fillDistrictCols(row, period.getOrDefault(key, Map.of()), detailCols, null);
-            row.put("total", total);
-            row.put("ytd", sumDistrict(ytd.getOrDefault(key, Map.of())));
-            rows.add(row);
+        for (Ticket ticket : stageTickets) {
+            rows.add(stageDetailRow(ticket, dispatchByTicket.get(ticket.getId())));
         }
-        rows.sort(Comparator
-            .comparing((Map<String, Object> r) -> String.valueOf(r.get("dept")))
-            .thenComparing(r -> String.valueOf(r.get("work")))
-            .thenComparing(r -> String.valueOf(r.get("reason"))));
-        List<Map<String, Object>> columns = new ArrayList<>();
-        columns.add(col("dept", "交办部门", 120));
-        columns.add(col("work", "工作内容", 160));
-        columns.add(col("reason", "原因", 100));
-        for (String[] d : detailCols) {
-            columns.add(col(d[0], d[1], 80));
+        List<Map<String, Object>> columns = List.of(
+            col("ticketNo", "工单号", 130),
+            col("title", "标题", 160),
+            col("bizCategory", "工单类别", 100),
+            col("bizTopic", "工单主题", 120),
+            col("district", "区域", 90),
+            col("dept", "交办部门", 120),
+            col("stage", "当前环节", 90),
+            col("dispatchAt", "派单时间", 140),
+            col("dispatchPerson", "派单人", 140),
+            col("signTime", "签收时间", 140),
+            col("signPerson", "签收人", 140),
+            col("assignTime", "派工时间", 140),
+            col("handler", "责任人", 140),
+            col("arrivalAt", "进场时间", 140),
+            col("arrivePerson", "进场人", 140),
+            col("arrivalOnTime", "进场及时", 90),
+            col("processAt", "处理中时间", 140),
+            col("processPerson", "处理人", 140),
+            col("completeAt", "处理完毕时间", 140),
+            col("completePerson", "完毕人", 140),
+            col("reportTime", "上报时间", 140),
+            col("reporter", "上报人", 140),
+            col("closeTime", "办结时间", 140),
+            col("closer", "办结人", 140)
+        );
+        return sheet("客服工单办理事项详单", columns, rows,
+            "按工单展示派单、签收、派工、进场、处理中、处理完毕、上报、办结各阶段时间与负责人。人员展示为姓名（手机）。派工后超过1小时进场记为未及时。");
+    }
+
+    private List<Ticket> listStageTickets(LocalDateTime begin, LocalDateTime end) {
+        Date beginDate = Date.from(begin.atZone(ZONE).toInstant());
+        Date endDate = Date.from(end.atZone(ZONE).toInstant());
+        return ticketMapper.selectList(new LambdaQueryWrapper<Ticket>()
+            .select(
+                Ticket::getId, Ticket::getTicketNo, Ticket::getTitle, Ticket::getTicketKind,
+                Ticket::getBizCategory, Ticket::getBizTopic, Ticket::getDistrict,
+                Ticket::getAssignDeptName, Ticket::getHandlePath, Ticket::getCurrentNodeName,
+                Ticket::getTicketStatus, Ticket::getCreateTime, Ticket::getCreateBy, Ticket::getClosedAt, Ticket::getResolvedAt,
+                Ticket::getDispatchAt, Ticket::getDispatchPerson, Ticket::getDispatchPhone,
+                Ticket::getSignTime, Ticket::getSignPerson, Ticket::getSignPhone,
+                Ticket::getAssignTime, Ticket::getInternalHandlerName, Ticket::getResponsiblePhone,
+                Ticket::getArrivalAt, Ticket::getArrivePerson, Ticket::getArrivePhone, Ticket::getSkipArrival,
+                Ticket::getArrivalOnTime, Ticket::getExpectedArrivalAt,
+                Ticket::getProcessAt, Ticket::getProcessPerson, Ticket::getProcessPhone,
+                Ticket::getCompleteAt, Ticket::getCompletePerson, Ticket::getCompletePhone,
+                Ticket::getReportTime, Ticket::getReporterName, Ticket::getReportPhone,
+                Ticket::getCloserName, Ticket::getCloserPhone
+            )
+            .ge(Ticket::getCreateTime, beginDate)
+            .le(Ticket::getCreateTime, endDate)
+            .orderByDesc(Ticket::getCreateTime));
+    }
+
+    private Map<String, Object> stageDetailRow(Ticket ticket, WaterTicketDispatch dispatch) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        boolean internal = TicketHandlePaths.isInternal(ticket.getHandlePath());
+        if (internal) {
+            stageSupport.fillMissingStagePeople(ticket);
         }
-        columns.add(col("total", "合计", 70));
-        columns.add(col("ytd", "1-" + end.getMonthValue() + "月累计", 110));
-        return sheet("客服工单办理事项详单", columns, rows, "");
+        row.put("ticketNo", defaultText(ticket.getTicketNo(), "-"));
+        row.put("title", defaultText(ticket.getTitle(), "-"));
+        row.put("bizCategory", defaultText(ticket.getBizCategory(), "-"));
+        row.put("bizTopic", defaultText(ticket.getBizTopic(), "-"));
+        row.put("district", defaultText(ticket.getDistrict(), "-"));
+        row.put("dept", defaultText(ticket.getAssignDeptName(), "-"));
+        String stage = internal
+            ? TicketHandlePaths.normalizeInternalNode(ticket.getCurrentNodeName())
+            : (dispatch == null ? "-" : defaultText(dispatch.getDispatchStatus(), "-"));
+        row.put("stage", defaultText(stage, "-"));
+        row.put("dispatchAt", formatDateTime(ticket.getDispatchAt() != null ? ticket.getDispatchAt() : ticket.getCreateTime()));
+        row.put("dispatchPerson", InternalTicketStageSupport.namePhone(ticket.getDispatchPerson(), ticket.getDispatchPhone()));
+        row.put("signTime", formatDateTime(ticket.getSignTime()));
+        row.put("signPerson", InternalTicketStageSupport.namePhone(ticket.getSignPerson(), ticket.getSignPhone()));
+        row.put("assignTime", formatDateTime(ticket.getAssignTime()));
+        row.put("handler", InternalTicketStageSupport.namePhone(ticket.getInternalHandlerName(), ticket.getResponsiblePhone()));
+        row.put("arrivalAt", Boolean.TRUE.equals(ticket.getSkipArrival()) ? "无需进场" : formatDateTime(ticket.getArrivalAt()));
+        row.put("arrivePerson", InternalTicketStageSupport.namePhone(ticket.getArrivePerson(), ticket.getArrivePhone()));
+        row.put("arrivalOnTime", resolveArrivalOnTime(ticket, dispatch));
+        row.put("processAt", formatDateTime(ticket.getProcessAt()));
+        row.put("processPerson", InternalTicketStageSupport.namePhone(ticket.getProcessPerson(), ticket.getProcessPhone()));
+        row.put("completeAt", formatDateTime(ticket.getCompleteAt()));
+        row.put("completePerson", InternalTicketStageSupport.namePhone(ticket.getCompletePerson(), ticket.getCompletePhone()));
+        row.put("reportTime", formatDateTime(ticket.getReportTime()));
+        row.put("reporter", InternalTicketStageSupport.namePhone(ticket.getReporterName(), ticket.getReportPhone()));
+        Date closeAt = ticket.getClosedAt() != null ? ticket.getClosedAt() : ticket.getResolvedAt();
+        row.put("closeTime", formatDateTime(closeAt));
+        row.put("closer", InternalTicketStageSupport.namePhone(ticket.getCloserName(), ticket.getCloserPhone()));
+        if (!internal && dispatch != null) {
+            row.put("signPerson", defaultText(dispatch.getSignPerson(), "-"));
+        }
+        return row;
+    }
+
+    private String resolveArrivalOnTime(Ticket ticket, WaterTicketDispatch dispatch) {
+        if (Boolean.TRUE.equals(ticket.getSkipArrival())) {
+            return "无需进场";
+        }
+        if (StringUtils.hasText(ticket.getArrivalOnTime())) {
+            return ticket.getArrivalOnTime().trim();
+        }
+        if (dispatch != null && StringUtils.hasText(dispatch.getArrivalOnTime())) {
+            return dispatch.getArrivalOnTime().trim();
+        }
+        Date expected = ticket.getExpectedArrivalAt();
+        if (expected == null && ticket.getAssignTime() != null) {
+            expected = Date.from(ticket.getAssignTime().toInstant().plusSeconds(3600));
+        }
+        if (ticket.getArrivalAt() == null) {
+            return expected != null && new Date().after(expected) ? "未及时" : "-";
+        }
+        if (expected == null) {
+            return "-";
+        }
+        return ticket.getArrivalAt().after(expected) ? "未及时" : "及时";
+    }
+
+    private String formatDateTime(Date value) {
+        if (value == null) {
+            return "-";
+        }
+        return toLocalDateTime(value).toString().replace('T', ' ');
     }
 
     private Map<String, Object> ticketSheet(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket,
@@ -853,14 +1084,14 @@ public class WaterHotlineStatsService {
         long resend = dispatchByTicket.values().stream().filter(d -> "是".equals(d.getResent())).count();
         long stop = dispatchByTicket.values().stream()
             .filter(d -> "是".equals(d.getIsTerminated()) || "终止".equals(d.getDispatchStatus())).count();
-        long late = dispatchByTicket.values().stream().filter(d -> "未及时".equals(d.getArrivalOnTime())).count();
+        long late = countLateArrivals(tickets, dispatchByTicket);
         long bad = dispatchByTicket.values().stream().filter(d -> "不合格".equals(d.getQualified())).count();
         long selfChangedBad = dispatchByTicket.values().stream().filter(this::isSelfChangedUnqualified).count();
         long mis = dispatchByTicket.values().stream().filter(d -> "有误判".equals(d.getMisjudged())).count();
         long overtime = dispatchByTicket.values().stream().filter(d -> "超时".equals(d.getOvertime())).count();
         rows.add(statRow("5.工单办理情况", "重发工单", "二级办理表", resend, "件"));
         rows.add(statRow("5.工单办理情况", "终止工单", "二级办理表", stop, "件"));
-        rows.add(statRow("5.工单办理情况", "未及时进场工单", "二级办理表", late, "件"));
+        rows.add(statRow("5.工单办理情况", "未及时进场工单", "办理表", late, "件"));
         rows.add(statRow("5.工单办理情况", "不合格工单", "二级办理表", bad, "件"));
         rows.add(statRow("5.工单办理情况", "不满意工单", "二级办理表", sat.unsat, "件"));
         rows.add(statRow("5.工单办理情况", "未做满意度工单", "二级办理表", sat.noSat, "件"));
@@ -942,8 +1173,12 @@ public class WaterHotlineStatsService {
             note);
     }
 
+    private static final List<String> FLOW_CATEGORY_ORDER = List.of("业务咨询", "信息反馈", "业务报修", "业务投诉");
+
     private Map<String, Object> flowSheet(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
-        Map<String, long[]> byDept = new LinkedHashMap<>();
+        Map<String, String> labels = bizOptionLabels();
+        Map<String, long[]> grouped = new LinkedHashMap<>();
+        Map<String, String[]> groupDims = new LinkedHashMap<>();
         long[] total = new long[6]; // consult, flow, rejudge, pushOk, callback, pushHoursSum
         for (Ticket ticket : tickets) {
             boolean consult = isConsultTicket(ticket);
@@ -951,10 +1186,13 @@ public class WaterHotlineStatsService {
             if (!consult && !flow) {
                 continue;
             }
+            String category = resolveBizLabel(ticket.getBizCategory(), labels);
             String dept = flow
                 ? defaultText(ticket.getAssignDeptName(), "未指定部门")
                 : "咨询台账";
-            long[] arr = byDept.computeIfAbsent(dept, k -> new long[6]);
+            String groupKey = category + "||" + dept;
+            long[] arr = grouped.computeIfAbsent(groupKey, k -> new long[6]);
+            groupDims.putIfAbsent(groupKey, new String[] {category, dept});
             if (consult) {
                 arr[0]++;
                 total[0]++;
@@ -984,32 +1222,18 @@ public class WaterHotlineStatsService {
             }
         }
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (Map.Entry<String, long[]> e : byDept.entrySet()) {
-            long[] v = e.getValue();
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("dept", e.getKey());
-            row.put("consult", v[0]);
-            row.put("flow", v[1]);
-            row.put("rejudgeRate", formatRate(rate(v[2], v[1])) + "%");
-            row.put("pushOkRate", formatRate(rate(v[3], v[1])) + "%");
-            row.put("avgPushHours", v[3] == 0 ? 0 : Math.round(v[5] * 1.0 / v[3]));
-            row.put("callbackRate", formatRate(rate(v[4], Math.max(v[3], 1))) + "%");
-            row.put("rowType", "normal");
-            rows.add(row);
+        for (Map.Entry<String, long[]> e : grouped.entrySet()) {
+            String[] dims = groupDims.get(e.getKey());
+            rows.add(flowRow(dims[0], dims[1], e.getValue(), "normal"));
         }
-        rows.sort(Comparator.comparing((Map<String, Object> r) -> -((Number) r.get("flow")).longValue()));
-        Map<String, Object> sum = new LinkedHashMap<>();
-        sum.put("dept", "合计");
-        sum.put("consult", total[0]);
-        sum.put("flow", total[1]);
-        sum.put("rejudgeRate", formatRate(rate(total[2], total[1])) + "%");
-        sum.put("pushOkRate", formatRate(rate(total[3], total[1])) + "%");
-        sum.put("avgPushHours", total[3] == 0 ? 0 : Math.round(total[5] * 1.0 / total[3]));
-        sum.put("callbackRate", formatRate(rate(total[4], Math.max(total[3], 1))) + "%");
-        sum.put("rowType", "subtotal");
-        rows.add(sum);
+        rows.sort(Comparator
+            .comparingInt((Map<String, Object> r) -> flowCategoryOrder(String.valueOf(r.get("bizCategory"))))
+            .thenComparing((Map<String, Object> r) -> -(((Number) r.get("flow")).longValue() + ((Number) r.get("consult")).longValue()))
+            .thenComparing(r -> String.valueOf(r.get("dept"))));
+        rows.add(flowRow("合计", "—", total, "subtotal"));
         return sheet("工单分类与流转报表",
             List.of(
+                col("bizCategory", "工单类型", 110),
                 col("dept", "处置单位/台账", 140),
                 col("consult", "咨询工单", 90),
                 col("flow", "流转工单", 90),
@@ -1019,7 +1243,29 @@ public class WaterHotlineStatsService {
                 col("callbackRate", "回调及时率", 100)
             ),
             rows,
-            "咨询=简易/反馈单；流转=正式交办；改判≈审核退回/RETURNED；推送成功=已有二级单号或推送时间；回调=有 lastCallbackAt");
+            "按工单类型和处置单位汇总。咨询=简易/反馈单；流转=正式交办；改判≈审核退回/RETURNED；推送成功=已有二级单号或推送时间；回调=有 lastCallbackAt");
+    }
+
+    private Map<String, Object> flowRow(String category, String dept, long[] v, String rowType) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("bizCategory", category);
+        row.put("dept", dept);
+        row.put("consult", v[0]);
+        row.put("flow", v[1]);
+        row.put("rejudgeRate", formatRate(rate(v[2], v[1])) + "%");
+        row.put("pushOkRate", formatRate(rate(v[3], v[1])) + "%");
+        row.put("avgPushHours", v[3] == 0 ? 0 : Math.round(v[5] * 1.0 / v[3]));
+        row.put("callbackRate", formatRate(rate(v[4], Math.max(v[3], 1))) + "%");
+        row.put("rowType", rowType);
+        return row;
+    }
+
+    private int flowCategoryOrder(String category) {
+        int idx = FLOW_CATEGORY_ORDER.indexOf(category);
+        if (idx >= 0) {
+            return idx;
+        }
+        return "未分类".equals(category) ? FLOW_CATEGORY_ORDER.size() + 1 : FLOW_CATEGORY_ORDER.size();
     }
 
     private Map<String, Object> agentSheet(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket,
@@ -1416,7 +1662,16 @@ public class WaterHotlineStatsService {
                 Ticket::getAiAgentId,
                 Ticket::getSourceType,
                 Ticket::getVisitStatus,
-                Ticket::getCreateTime
+                Ticket::getCreateTime,
+                Ticket::getCreateBy,
+                Ticket::getUrgencyCode,
+                Ticket::getUrgencyName,
+                Ticket::getHandlePath,
+                Ticket::getArrivalOnTime,
+                Ticket::getSkipArrival,
+                Ticket::getAssignTime,
+                Ticket::getArrivalAt,
+                Ticket::getExpectedArrivalAt
             )
             .ge(Ticket::getCreateTime, beginDate)
             .le(Ticket::getCreateTime, endDate));
@@ -1662,12 +1917,12 @@ public class WaterHotlineStatsService {
             : new CallTraffic(0, 0, 0, 0, 0);
         long assign = list.stream().filter(this::isFormal).count();
         long finish = dispatchList.stream().filter(d -> "办结".equals(d.getDispatchStatus())).count();
-        long ontime = dispatchList.stream().filter(d -> "及时".equals(d.getArrivalOnTime())).count();
+        long ontime = countOntimeArrivals(list, indexDispatch(dispatchList));
         long overtime = dispatchList.stream().filter(d -> "超时".equals(d.getOvertime())).count();
         long urge = dispatchList.stream().filter(d -> "是".equals(d.getUrged())).count();
         long resend = dispatchList.stream().filter(d -> "是".equals(d.getResent())).count();
         long stop = dispatchList.stream().filter(d -> "是".equals(d.getIsTerminated()) || "终止".equals(d.getDispatchStatus())).count();
-        long late = dispatchList.stream().filter(d -> "未及时".equals(d.getArrivalOnTime())).count();
+        long late = countLateArrivals(list, indexDispatch(dispatchList));
         long bad = dispatchList.stream().filter(d -> "不合格".equals(d.getQualified())).count();
         return new PeriodBundle(
             traffic,
@@ -1761,19 +2016,38 @@ public class WaterHotlineStatsService {
         return BIZ_CODE_LABELS.getOrDefault(raw, raw);
     }
 
-    private List<Map<String, Object>> districtRows(List<Ticket> tickets) {
+    private List<Map<String, Object>> districtRows(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
         List<WaterDistrictCatalog.DistrictDef> defs = districtCatalog.listAll();
         Map<String, long[]> map = new LinkedHashMap<>();
         Map<String, WaterDistrictCatalog.DistrictDef> byLabel = new LinkedHashMap<>();
         for (WaterDistrictCatalog.DistrictDef d : defs) {
-            map.put(d.label(), new long[2]);
+            map.put(d.label(), new long[10]);
             byLabel.put(d.label(), d);
         }
+        Map<String, String> labels = bizOptionLabels();
         for (Ticket ticket : tickets) {
             String name = districtCatalog.normalize(ticket.getDistrict());
-            long[] arr = map.computeIfAbsent(name, k -> new long[2]);
+            long[] arr = map.computeIfAbsent(name, k -> new long[10]);
             arr[0]++;
             if (isFormal(ticket)) arr[1]++;
+            String category = resolveBizLabel(ticket.getBizCategory(), labels);
+            if ("业务咨询".equals(category)) arr[2]++;
+            else if ("业务报修".equals(category)) arr[3]++;
+            else if ("信息反馈".equals(category)) arr[4]++;
+            else if ("业务投诉".equals(category)) arr[5]++;
+            WaterTicketDispatch dispatch = ticket.getId() == null || dispatchByTicket == null
+                ? null
+                : dispatchByTicket.get(ticket.getId());
+            boolean finished = dispatch != null && "办结".equals(dispatch.getDispatchStatus());
+            boolean stopped = dispatch != null && ("终止".equals(dispatch.getDispatchStatus()) || "是".equals(dispatch.getIsTerminated()));
+            if (finished) arr[7]++;
+            if (!finished && !stopped && (isFormal(ticket)
+                || ticket.getTicketStatus() == TicketStatus.OPEN
+                || ticket.getTicketStatus() == TicketStatus.PROCESSING)) {
+                arr[6]++;
+            }
+            if (dispatch != null && "超时".equals(dispatch.getOvertime())) arr[8]++;
+            if (isLateArrival(ticket, dispatch)) arr[9]++;
         }
         List<Map<String, Object>> rows = new ArrayList<>();
         int i = 0;
@@ -1783,6 +2057,14 @@ public class WaterHotlineStatsService {
             row.put("name", e.getKey());
             row.put("inbound", e.getValue()[0]);
             row.put("tickets", e.getValue()[1]);
+            row.put("consult", e.getValue()[2]);
+            row.put("repair", e.getValue()[3]);
+            row.put("feedback", e.getValue()[4]);
+            row.put("complain", e.getValue()[5]);
+            row.put("open", e.getValue()[6]);
+            row.put("finished", e.getValue()[7]);
+            row.put("overtime", e.getValue()[8]);
+            row.put("late", e.getValue()[9]);
             WaterDistrictCatalog.DistrictDef def = byLabel.get(e.getKey());
             row.put("lat", def != null && def.lat() != null ? def.lat() : 36.62);
             row.put("lng", def != null && def.lng() != null ? def.lng() : 101.78);
@@ -1807,21 +2089,25 @@ public class WaterHotlineStatsService {
 
     private List<Map<String, Object>> watchTickets(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
         return tickets.stream()
-            .filter(t -> {
-                String code = String.valueOf(t.getUrgencyCode() == null ? "" : t.getUrgencyCode()).toUpperCase(Locale.ROOT);
-                String name = t.getUrgencyName() == null ? "" : t.getUrgencyName();
-                return name.contains("紧急") || "URGENT".equals(code) || "CRITICAL".equals(code) || isGovOrMedia(t);
+            .sorted((a, b) -> {
+                Date left = a.getCreateTime();
+                Date right = b.getCreateTime();
+                if (left == null && right == null) return 0;
+                if (left == null) return 1;
+                if (right == null) return -1;
+                return right.compareTo(left);
             })
             .limit(12)
             .map(t -> {
                 WaterTicketDispatch d = dispatchByTicket.get(t.getId());
+                String urgency = t.getUrgencyName() == null ? "" : t.getUrgencyName();
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("id", t.getTicketNo());
                 row.put("type", defaultText(t.getBizTopic(), defaultText(t.getBizCategory(), "工单")));
                 row.put("title", defaultText(t.getCallReason(), t.getTicketNo()));
                 row.put("unit", defaultText(t.getAssignDeptName(), "-"));
-                row.put("urgent", (t.getUrgencyName() != null && t.getUrgencyName().contains("非常")) ? "very" : "normal");
-                row.put("status", d == null ? ticketStatusLabel(t.getTicketStatus()) : d.getDispatchStatus());
+                row.put("urgent", urgency.contains("非常") || urgency.contains("紧急") ? "very" : "normal");
+                row.put("status", d == null ? ticketStatusLabel(t.getTicketStatus()) : defaultText(d.getDispatchStatus(), ticketStatusLabel(t.getTicketStatus())));
                 row.put("from", callSourceLabel(t.getCallSource()));
                 return row;
             })
@@ -1859,11 +2145,12 @@ public class WaterHotlineStatsService {
             .toList();
     }
 
-    private List<Map<String, Object>> ticketException(List<WaterTicketDispatch> dispatches) {
+    private List<Map<String, Object>> ticketException(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
+        List<WaterTicketDispatch> dispatches = dispatchByTicket == null ? List.of() : new ArrayList<>(dispatchByTicket.values());
         long urge = dispatches.stream().filter(d -> "是".equals(d.getUrged())).count();
         long resend = dispatches.stream().filter(d -> "是".equals(d.getResent())).count();
         long stop = dispatches.stream().filter(d -> "是".equals(d.getIsTerminated()) || "终止".equals(d.getDispatchStatus())).count();
-        long late = dispatches.stream().filter(d -> "未及时".equals(d.getArrivalOnTime())).count();
+        long late = countLateArrivals(tickets, dispatchByTicket);
         long overtime = dispatches.stream().filter(d -> "超时".equals(d.getOvertime())).count();
         long bad = dispatches.stream().filter(d -> "不合格".equals(d.getQualified())).count();
         long unsat = dispatches.stream().filter(d -> "不满意".equals(d.getSatisfaction())).count();
@@ -1908,6 +2195,52 @@ public class WaterHotlineStatsService {
         long evaluated = Math.max(done - noSat, 0);
         double rate = evaluated == 0 ? 100.0 : ((evaluated - unsat) * 100.0 / evaluated);
         return new SatAgg(round2(rate), unsat, noSat);
+    }
+
+    private long countLateArrivals(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
+        return countArrival(tickets, dispatchByTicket, true);
+    }
+
+    private long countOntimeArrivals(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
+        return countArrival(tickets, dispatchByTicket, false);
+    }
+
+    private long countArrival(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket, boolean late) {
+        if (tickets == null || tickets.isEmpty()) {
+            return 0;
+        }
+        long count = 0;
+        for (Ticket ticket : tickets) {
+            if (!isFormal(ticket)) {
+                continue;
+            }
+            WaterTicketDispatch dispatch = ticket.getId() == null || dispatchByTicket == null
+                ? null
+                : dispatchByTicket.get(ticket.getId());
+            if (late ? isLateArrival(ticket, dispatch) : isOntimeArrival(ticket, dispatch)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean isLateArrival(Ticket ticket, WaterTicketDispatch dispatch) {
+        return "未及时".equals(arrivalFlag(ticket, dispatch));
+    }
+
+    private boolean isOntimeArrival(Ticket ticket, WaterTicketDispatch dispatch) {
+        return "及时".equals(arrivalFlag(ticket, dispatch));
+    }
+
+    private String arrivalFlag(Ticket ticket, WaterTicketDispatch dispatch) {
+        if (ticket == null) {
+            return "";
+        }
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath()) || dispatch == null) {
+            String flag = resolveArrivalOnTime(ticket, dispatch);
+            return "-".equals(flag) ? "" : flag;
+        }
+        return dispatch.getArrivalOnTime() == null ? "" : dispatch.getArrivalOnTime().trim();
     }
 
     private boolean isFormal(Ticket ticket) {
@@ -2121,6 +2454,8 @@ public class WaterHotlineStatsService {
             row.put("ticketStatus", ticketStatusLabel(t.getTicketStatus()));
             row.put("dispatchStatus", d == null ? "-" : defaultText(d.getDispatchStatus(), "-"));
             row.put("createTime", t.getCreateTime() == null ? "" : toLocalDateTime(t.getCreateTime()).toString().replace('T', ' '));
+            Map<String, Object> stage = stageDetailRow(t, d);
+            row.putAll(stage);
             rows.add(row);
         }
 
@@ -2153,6 +2488,8 @@ public class WaterHotlineStatsService {
                 Ticket::getBizTopic,
                 Ticket::getDistrict,
                 Ticket::getAssignDeptName,
+                Ticket::getHandlePath,
+                Ticket::getCurrentNodeName,
                 Ticket::getCallReason,
                 Ticket::getAiAgentId,
                 Ticket::getSourceType,
@@ -2161,7 +2498,18 @@ public class WaterHotlineStatsService {
                 Ticket::getExternalTicketNo,
                 Ticket::getOutageHit,
                 Ticket::getCreateTime,
-                Ticket::getCreateBy
+                Ticket::getCreateBy,
+                Ticket::getClosedAt,
+                Ticket::getResolvedAt,
+                Ticket::getDispatchAt, Ticket::getDispatchPerson, Ticket::getDispatchPhone,
+                Ticket::getSignTime, Ticket::getSignPerson, Ticket::getSignPhone,
+                Ticket::getAssignTime, Ticket::getInternalHandlerName, Ticket::getResponsiblePhone,
+                Ticket::getArrivalAt, Ticket::getArrivePerson, Ticket::getArrivePhone, Ticket::getSkipArrival,
+                Ticket::getArrivalOnTime, Ticket::getExpectedArrivalAt,
+                Ticket::getProcessAt, Ticket::getProcessPerson, Ticket::getProcessPhone,
+                Ticket::getCompleteAt, Ticket::getCompletePerson, Ticket::getCompletePhone,
+                Ticket::getReportTime, Ticket::getReporterName, Ticket::getReportPhone,
+                Ticket::getCloserName, Ticket::getCloserPhone
             )
             .ge(Ticket::getCreateTime, beginDate)
             .le(Ticket::getCreateTime, endDate)
@@ -2181,10 +2529,10 @@ public class WaterHotlineStatsService {
             case "feedbackCnt" -> "信息反馈".equals(defaultText(ticket.getBizCategory(), "")) || "feedback".equalsIgnoreCase(ticket.getTicketKind());
             case "complainCnt" -> "业务投诉".equals(defaultText(ticket.getBizCategory(), ""));
             case "assignCnt", "flowTicketCnt", "judgeCnt" -> isFormal(ticket);
-            case "ontimeEntry", "ontimeRate" -> isFormal(ticket) && dispatch != null && "及时".equals(dispatch.getArrivalOnTime());
-            case "overtimeCnt", "overtimeRate", "lateEntry" ->
-                isFormal(ticket) && dispatch != null
-                    && ("超时".equals(dispatch.getOvertime()) || "未及时".equals(dispatch.getArrivalOnTime()));
+            case "ontimeEntry", "ontimeRate" -> isFormal(ticket) && isOntimeArrival(ticket, dispatch);
+            case "lateEntry" -> isFormal(ticket) && isLateArrival(ticket, dispatch);
+            case "overtimeCnt", "overtimeRate" ->
+                isFormal(ticket) && dispatch != null && "超时".equals(dispatch.getOvertime());
             case "finishCnt", "finishRate" -> isFormal(ticket) && dispatch != null && "办结".equals(dispatch.getDispatchStatus());
             case "resendCnt", "urgeCnt" ->
                 isFormal(ticket) && dispatch != null
@@ -2227,7 +2575,8 @@ public class WaterHotlineStatsService {
                 expect.equals(defaultText(ticket.getAssignDeptName(), "未指定部门"))
                     || ("咨询台账".equals(expect) && isConsultTicket(ticket));
             case "cat", "category", "bizcategory" ->
-                expect.equals(defaultText(ticket.getBizCategory(), "其他"));
+                expect.equals(resolveBizLabel(ticket.getBizCategory(), bizOptionLabels()))
+                    || expect.equals(defaultText(ticket.getBizCategory(), "其他"));
             case "topic", "biztopic", "work" ->
                 expect.equals(defaultText(ticket.getBizTopic(), "未分类"));
             case "district" -> {

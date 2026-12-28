@@ -363,6 +363,7 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
         AiRealtimeTtsRequest request = buildRequest(state, sentence);
         AiRealtimeTtsInternalService.RealtimeTtsAudio cached = ttsService.findCachedForStream(request);
         if (cached != null) {
+            if (state.metrics != null) state.metrics.discardSpeechPreview();
             sendSegmentStarted(session, segment);
             try {
                 byte[] pcm = cached.bytes();
@@ -458,13 +459,16 @@ public class AiRealtimeTtsStreamWebSocketHandler extends TextWebSocketHandler {
 
         AiRealtimeTtsInternalService.StreamingExecution execution = null;
         try {
-            execution = "opening".equals(state.turnId)
-                ? ttsService.generateStream(request, listener, true) : ttsService.generateStream(request, listener);
+            if (state.metrics != null) execution = state.metrics.claimSpeechPreview(request, listener);
+            if (execution == null) {
+                execution = "opening".equals(state.turnId)
+                    ? ttsService.generateStream(request, listener, true) : ttsService.generateStream(request, listener);
+            }
             AiRealtimeTtsInternalService.StreamingExecution previous = state.activeTts.getAndSet(execution);
             if (previous != null && previous != execution) {
                 previous.cancel();
             }
-            if (state.cancelled.get() || !session.isOpen()) {
+            if (state.expired() || !session.isOpen()) {
                 if (state.activeTts.compareAndSet(execution, null)) {
                     execution.cancel();
                 }

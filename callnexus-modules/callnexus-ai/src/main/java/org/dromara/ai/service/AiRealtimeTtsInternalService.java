@@ -42,9 +42,8 @@ public class AiRealtimeTtsInternalService {
 
     private static final int DEFAULT_SAMPLE_RATE = 8000;
     private static final int MAX_TEXT_LENGTH = 2000;
-    private static final long CACHE_TTL_MILLIS = 10 * 60 * 1000L;
     private static final int MAX_CACHE_ENTRIES = 256;
-    private static final int MAX_OPENING_PCM_BYTES = 320_000;
+    private static final int MAX_CACHE_PCM_BYTES = 320_000;
     private static final long FIRST_AUDIO_TIMEOUT_SECONDS = 15L;
     private static final long STREAM_AUDIO_IDLE_TIMEOUT_SECONDS = 10L;
 
@@ -102,6 +101,9 @@ public class AiRealtimeTtsInternalService {
         int sampleRate = request.getSampleRate() == null || request.getSampleRate() <= 0
             ? DEFAULT_SAMPLE_RATE : request.getSampleRate();
         String voice = realtimeVoice(request, provider);
+        if (!RealtimeTtsCachePolicy.reusable(request.getText())) {
+            return null;
+        }
         String cacheKey = cacheKey(request.getTenantId(), provider, voice, outputFormat, sampleRate, request.getText());
         CachedAudio cached = audioCache.get(cacheKey);
         if (cached == null) {
@@ -124,7 +126,7 @@ public class AiRealtimeTtsInternalService {
      * 每次收到音频都会刷新活动时间，只有连续无音频达到阈值才关闭 session。该超时不能按整段
      * 总时长计算，否则长文本在正常持续返回 PCM 时也会被错误中断。</p>
      *
-     * <p>普通实时回复不进入缓存；固定开场白可在完整合成后缓存 PCM。</p>
+     * <p>固定话术和公开答复在完整合成后缓存 PCM；带客户具体值的句子不入库。</p>
      */
     public StreamingExecution generateStream(AiRealtimeTtsRequest request, StreamingTtsListener listener) {
         return generateStream(request, listener, false);
@@ -135,6 +137,15 @@ public class AiRealtimeTtsInternalService {
     }
 
     public StreamingExecution generateStream(AiRealtimeTtsRequest request, StreamingTtsListener listener, boolean cacheOpening) {
+        return generateStream(request, listener, cacheOpening, true, new StreamingExecution());
+    }
+
+    void generatePreview(AiRealtimeTtsRequest request, StreamingTtsListener listener, StreamingExecution execution) {
+        generateStream(request, listener, false, false, execution);
+    }
+
+    private StreamingExecution generateStream(AiRealtimeTtsRequest request, StreamingTtsListener listener,
+                                               boolean cacheOpening, boolean allowCache, StreamingExecution execution) {
         if (listener == null) {
             throw new ServiceException("AI 实时 TTS 流式合成缺少监听器");
         }
@@ -153,16 +164,18 @@ public class AiRealtimeTtsInternalService {
         Integer sampleRate = request.getSampleRate();
         String voice = "CUSTOM_HTTP".equals(provider.getProviderType()) ? realtimeVoice(request, provider) : request.getVoice();
         StreamingTtsRequest streamingRequest = new StreamingTtsRequest(voice, format, sampleRate, Map.of());
-        String openingKey = cacheOpening && sampleRate != null && sampleRate > 0
+        boolean cacheAudio = allowCache && sampleRate != null && sampleRate > 0
+            && (cacheOpening || RealtimeTtsCachePolicy.cacheable(request.getText()));
+        String streamCacheKey = cacheAudio
             ? cacheKey(request.getTenantId(), provider, normalizeVoice(voice, provider.getDefaultVoice()),
                 format, sampleRate, request.getText()) : null;
 
-        StreamingExecution execution = new StreamingExecution();
+        if (execution.isFinished()) return execution;
         AtomicBoolean timedOut = new AtomicBoolean();
         AtomicBoolean firstAudioReceived = new AtomicBoolean();
         AtomicLong lastAudioActivityNanos = new AtomicLong(nowNanos());
         StreamingTtsListener wrapped = new StreamingTtsListener() {
-            private ByteArrayOutputStream openingAudio = openingKey == null ? null : new ByteArrayOutputStream();
+            private ByteArrayOutputStream cachedAudio = streamCacheKey == null ? null : new ByteArrayOutputStream();
 
             @Override
             public void onStarted() {
@@ -176,9 +189,9 @@ public class AiRealtimeTtsInternalService {
                 }
                 firstAudioReceived.set(true);
                 lastAudioActivityNanos.set(nowNanos());
-                if (openingAudio != null && audioBytes != null) {
-                    if (audioBytes.length > MAX_OPENING_PCM_BYTES - openingAudio.size()) openingAudio = null;
-                    else openingAudio.writeBytes(audioBytes);
+                if (cachedAudio != null && audioBytes != null) {
+                    if (audioBytes.length > MAX_CACHE_PCM_BYTES - cachedAudio.size()) cachedAudio = null;
+                    else cachedAudio.writeBytes(audioBytes);
                 }
                 try {
                     listener.onAudio(audioBytes);
@@ -192,8 +205,8 @@ public class AiRealtimeTtsInternalService {
                 if (!execution.markFinished()) {
                     return;
                 }
-                if (openingAudio != null && openingAudio.size() > 0 && openingAudio.size() % 2 == 0) {
-                    putCache(openingKey, new RealtimeTtsAudio(openingAudio.toByteArray(),
+                if (cachedAudio != null && cachedAudio.size() > 0 && cachedAudio.size() % 2 == 0) {
+                    putCache(streamCacheKey, new RealtimeTtsAudio(cachedAudio.toByteArray(),
                         "audio/L16;rate=" + sampleRate + ";channels=1"));
                 }
                 safeInvoke(listener::onCompleted, "onCompleted");
@@ -221,6 +234,7 @@ public class AiRealtimeTtsInternalService {
             throw new ServiceException("打开流式 TTS 会话失败：" + rootMessage(exception));
         }
         execution.attachSession(session);
+        if (execution.isFinished()) return execution;
 
         long firstAudioWaitStartedNanos;
         try {
@@ -256,7 +270,7 @@ public class AiRealtimeTtsInternalService {
                 wrapped.onError("流式 TTS " + stage + "等待超过" + timeoutSeconds + "秒");
             }, Duration.ofSeconds(1));
             execution.attachTimer(timer);
-            session.finish();
+            if (!execution.isFinished()) session.finish();
         } catch (Exception exception) {
             wrapped.onError("结束流式 TTS 输入失败：" + rootMessage(exception));
             throw new ServiceException("结束流式 TTS 输入失败：" + rootMessage(exception));
@@ -370,11 +384,13 @@ public class AiRealtimeTtsInternalService {
         log.info("AI MRCP TTS 路由，providerCode={}，type={}，mode=HTTP，sampleRate={}",
             provider.getProviderCode(), provider.getProviderType(), sampleRate);
         String cacheKey = cacheKey(request.getTenantId(), provider, voice, outputFormat, sampleRate, request.getText());
-        CachedAudio cached = audioCache.get(cacheKey);
-        if (cached != null && !cached.expired()) {
-            log.info("AI 实时 TTS 命中缓存，nodeId={}，providerCode={}，voice={}，format={}，sampleRate={}，bytes={}",
-                nodeId, provider.getProviderCode(), voice, outputFormat, sampleRate, cached.audio().bytes().length);
-            return cached.audio();
+        if (RealtimeTtsCachePolicy.reusable(request.getText())) {
+            CachedAudio cached = audioCache.get(cacheKey);
+            if (cached != null && !cached.expired()) {
+                log.info("AI 实时 TTS 命中缓存，nodeId={}，providerCode={}，voice={}，format={}，sampleRate={}，bytes={}",
+                    nodeId, provider.getProviderCode(), voice, outputFormat, sampleRate, cached.audio().bytes().length);
+                return cached.audio();
+            }
         }
 
         // 使用 HashMap 而非 Map.of：WS 流式路径下 nodeId 可能为 null（不需要节点鉴权），
@@ -396,7 +412,9 @@ public class AiRealtimeTtsInternalService {
             contentType = "audio/L16;rate=" + sampleRate + ";channels=1";
         }
         RealtimeTtsAudio generated = new RealtimeTtsAudio(audio, contentType);
-        putCache(cacheKey, generated);
+        if (RealtimeTtsCachePolicy.cacheable(request.getText()) && audio.length <= MAX_CACHE_PCM_BYTES) {
+            putCache(cacheKey, generated);
+        }
         log.info("AI 实时 TTS 生成成功，nodeId={}，providerCode={}，voice={}，format={}，sampleRate={}，bytes={}",
             nodeId, provider.getProviderCode(), voice, outputFormat, sampleRate, audio.length);
         return generated;
@@ -507,7 +525,7 @@ public class AiRealtimeTtsInternalService {
         if (audioCache.size() >= MAX_CACHE_ENTRIES) {
             cleanupCache(true);
         }
-        audioCache.put(cacheKey, new CachedAudio(audio, System.currentTimeMillis() + CACHE_TTL_MILLIS));
+        audioCache.put(cacheKey, new CachedAudio(audio, Long.MAX_VALUE));
     }
 
     private void cleanupCache(boolean forceEvictOne) {

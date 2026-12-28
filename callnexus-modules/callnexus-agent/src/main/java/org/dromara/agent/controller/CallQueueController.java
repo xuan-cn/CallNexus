@@ -1,6 +1,7 @@
 package org.dromara.agent.controller;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.annotation.SaMode;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.dromara.agent.domain.request.CallQueueRequest;
@@ -18,7 +19,17 @@ public class CallQueueController {
     private final CallQueueService service;
 
     @GetMapping
-    @SaCheckPermission("callcenter:call-queue:list")
+    @SaCheckPermission(value = {
+        "callcenter:call-queue:list",
+        "callcenter:call-queue:query",
+        "callcenter:ivr-flow:list",
+        "callcenter:ivr-flow:query",
+        "callcenter:ivr-flow:update",
+        "callcenter:inbound-did:list",
+        "callcenter:ai-agent:list",
+        "callcenter:ai-intent:list",
+        "callcenter:ai-workflow:list"
+    }, mode = SaMode.OR)
     public R<List<CallQueueResponse>> list() {
         return R.ok(service.list());
     }

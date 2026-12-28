@@ -56,17 +56,21 @@ final class OpenAiCompatibleSupport {
 
     static HttpRequest request(AiModelProvider provider, String path, Object body) {
         String base = provider.getBaseUrl().replaceAll("/+$", "");
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
+        return post(provider, base + path, JsonUtils.toJsonString(body)).build();
+    }
+
+    static HttpRequest.Builder post(AiModelProvider provider, String url, String json) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
             .timeout(Duration.ofSeconds(defaultValue(provider.getReadTimeoutSeconds(), 120)))
             .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body)));
+            .POST(HttpRequest.BodyPublishers.ofString(json));
         if (StringUtils.isNotBlank(provider.getApiKey())) {
             builder.header("Authorization", "Bearer " + provider.getApiKey());
         }
         if (StringUtils.isNotBlank(provider.getOrganizationId())) {
             builder.header("OpenAI-Organization", provider.getOrganizationId());
         }
-        return builder.build();
+        return builder;
     }
 
     static Map<String, Object> options(AiModel model) {
@@ -75,6 +79,7 @@ final class OpenAiCompatibleSupport {
         try {
             node = JsonUtils.getObjectMapper().readTree(model.getRequestOptionsJson());
             if (!node.isObject()) throw new IllegalArgumentException();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) node).remove("cnxPrefixWarmup");
             return JsonUtils.getObjectMapper().convertValue(node, Map.class);
         } catch (Exception e) {
             throw new ServiceException("模型扩展参数不是合法 JSON 对象");

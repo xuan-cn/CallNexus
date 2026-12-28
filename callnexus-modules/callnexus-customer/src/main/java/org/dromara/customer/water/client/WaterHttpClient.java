@@ -4,6 +4,7 @@ import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.customer.water.domain.WaterIntegrationConfig;
 import org.dromara.customer.water.domain.dto.WaterDtos;
+import org.dromara.customer.water.support.WaterCustomizeApiMapper;
 import org.dromara.customer.water.support.WaterDefaults;
 import org.dromara.customer.water.support.WaterUnibpmTicketMapper;
 import org.springframework.stereotype.Component;
@@ -17,8 +18,11 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -38,7 +42,7 @@ public class WaterHttpClient {
     }
 
     public WaterDtos.AccountByPhoneResult accountByPhone(WaterIntegrationConfig config, String phone) {
-        return adaptAccountByPhone(getRaw(config, "accountByPhone", Map.of("phone", phone)), phone);
+        return adaptAccountByPhone(getRaw(config, "accountByPhone", meterQueryParams(config, phone)), phone);
     }
 
     public WaterDtos.AccountProfile accountProfile(WaterIntegrationConfig config, String accountNo) {
@@ -110,13 +114,50 @@ public class WaterHttpClient {
     }
 
     public WaterDtos.TicketPushResult ticketPush(WaterIntegrationConfig config, WaterDtos.TicketPushRequest request) {
-        String path = pathOf(config, "ticketPush");
-        WaterDtos.PlatformConfig platform = platformOf(config, "ticketPush");
-        String remark = platform == null ? null : platform.getRemark();
-        if (WaterUnibpmTicketMapper.isUnibpmPath(path) || isUnibpmAdapter(remark)) {
-            return ticketPushUnibpm(config, request, path, remark);
+        WaterDtos.PlatformConfig platform = pipePlatform(config, "ticketPush");
+        Map<String, Object> remarkMap = parseRemarkMap(platform == null ? null : platform.getRemark());
+        return ticketPushCustomize(config, request, remarkMap);
+    }
+
+    /**
+     * 管网二级：POST /bpm/customize-api/{processId}/create-order/
+     */
+    private WaterDtos.TicketPushResult ticketPushCustomize(WaterIntegrationConfig config,
+                                                          WaterDtos.TicketPushRequest request,
+                                                          Map<String, Object> remarkMap) {
+        String processId = WaterCustomizeApiMapper.resolveProcessId(
+            pathOf(config, "ticketPush"),
+            firstRemark(remarkMap, "processId", "process_id", "processCode", "id"));
+        if (!StringUtils.hasText(processId)) {
+            throw new ServiceException("管网二级推送未配置流程ID processId（平台 PIPE 的 remark）");
         }
-        return post(config, "ticketPush", request, WaterDtos.TicketPushResult.class);
+        String creatorId = firstRemark(remarkMap, "creatorId", "creator_id", "HTUserID");
+        String creatorName = firstRemark(remarkMap, "creatorName", "creator_nm", "person");
+        if (!StringUtils.hasText(creatorId)) {
+            throw new ServiceException("管网二级推送未配置 creatorId（写在平台 PIPE 的 remark）");
+        }
+        if (!StringUtils.hasText(creatorName)) {
+            creatorName = "智能客服";
+        }
+        Map<String, Object> body;
+        try {
+            body = WaterCustomizeApiMapper.toCreateBody(request, creatorId, creatorName);
+        } catch (IllegalArgumentException ex) {
+            throw new ServiceException(ex.getMessage());
+        }
+        String configured = pathOf(config, "ticketPush");
+        String template = WaterCustomizeApiMapper.isCustomizePath(configured)
+            ? configured : WaterCustomizeApiMapper.CREATE_PATH;
+        String path = WaterCustomizeApiMapper.applyProcessId(template, processId);
+        Object parsed = customizeExchange(config, "ticketPush", "POST", path, body);
+        if (!WaterCustomizeApiMapper.accepted(parsed)) {
+            throw new ServiceException("管网二级创建工单失败: " + WaterCustomizeApiMapper.messageOf(parsed, "创建失败"));
+        }
+        WaterDtos.TicketPushResult result = new WaterDtos.TicketPushResult();
+        result.setAccepted(true);
+        result.setExternalTicketNo(WaterCustomizeApiMapper.extractExternalTicketNo(parsed, request.getTicketNo()));
+        result.setMessage(WaterCustomizeApiMapper.messageOf(parsed, "创建工单成功"));
+        return result;
     }
 
     /**
@@ -288,16 +329,148 @@ public class WaterHttpClient {
     public WaterDtos.TicketSecondaryOpResult ticketSecondaryOp(WaterIntegrationConfig config,
                                                                String apiKey,
                                                                WaterDtos.TicketSecondaryOpRequest request) {
-        return post(config, apiKey, request, WaterDtos.TicketSecondaryOpResult.class);
+        if ("ticketTerminate".equals(apiKey)) {
+            return ticketTerminateCustomize(config, request);
+        }
+        throw new ServiceException("管网二级仅提供创建、查询、终止接口，不支持" + apiKey);
+    }
+
+    private WaterDtos.TicketSecondaryOpResult ticketTerminateCustomize(WaterIntegrationConfig config,
+                                                                      WaterDtos.TicketSecondaryOpRequest request) {
+        String ticketNo = StringUtils.hasText(request.getTicketNo())
+            ? request.getTicketNo() : request.getExternalTicketNo();
+        String configured = pathOf(config, "ticketTerminate");
+        String template = WaterCustomizeApiMapper.isCustomizePath(configured)
+            ? configured : WaterCustomizeApiMapper.TERMINATE_PATH;
+        String path = WaterCustomizeApiMapper.applyTicketNo(template, ticketNo);
+        Object parsed = customizeExchange(config, "ticketTerminate", "POST", path,
+            WaterCustomizeApiMapper.toTerminateBody(request));
+        WaterDtos.TicketSecondaryOpResult result = new WaterDtos.TicketSecondaryOpResult();
+        boolean ok = WaterCustomizeApiMapper.accepted(parsed);
+        result.setAccepted(ok);
+        result.setMessage(WaterCustomizeApiMapper.messageOf(parsed, ok ? "终止成功" : "终止失败"));
+        if (!ok) {
+            throw new ServiceException("管网二级终止失败: " + result.getMessage());
+        }
+        return result;
     }
 
     public WaterDtos.DispatchStatusView ticketStatus(WaterIntegrationConfig config, String ticketNo, String externalTicketNo) {
-        Map<String, String> params = new java.util.LinkedHashMap<>();
-        params.put("ticketNo", ticketNo);
-        if (externalTicketNo != null && !externalTicketNo.isBlank()) {
-            params.put("externalTicketNo", externalTicketNo);
+        WaterDtos.PlatformConfig platform = pipePlatform(config, "ticketStatus");
+        Map<String, Object> remarkMap = parseRemarkMap(platform == null ? null : platform.getRemark());
+        return ticketStatusCustomize(config, ticketNo, externalTicketNo, remarkMap);
+    }
+
+    private WaterDtos.DispatchStatusView ticketStatusCustomize(WaterIntegrationConfig config,
+                                                              String ticketNo,
+                                                              String externalTicketNo,
+                                                              Map<String, Object> remarkMap) {
+        String key = StringUtils.hasText(ticketNo) ? ticketNo : externalTicketNo;
+        try {
+            String configured = pathOf(config, "ticketStatus");
+            String template = WaterCustomizeApiMapper.isCustomizePath(configured)
+                ? configured : WaterCustomizeApiMapper.HISTORY_PATH;
+            String historyPath = WaterCustomizeApiMapper.applyTicketNo(template, key);
+            Object parsed = customizeExchange(config, "ticketStatus", "GET", historyPath, null);
+            if (WaterCustomizeApiMapper.accepted(parsed)) {
+                return WaterCustomizeApiMapper.toStatusView(parsed, ticketNo, key);
+            }
+        } catch (ServiceException ignored) {
+            // 历史查询失败时再走列表/详情
         }
-        return get(config, "ticketStatus", params, WaterDtos.DispatchStatusView.class);
+        String processId = WaterCustomizeApiMapper.resolveProcessId(
+            pathOf(config, "ticketPush"),
+            firstRemark(remarkMap, "processId", "process_id", "processCode", "id"));
+        if (!StringUtils.hasText(processId)) {
+            throw new ServiceException("管网二级状态查询失败，且未配置流程ID processId");
+        }
+        Object listParsed = customizeExchange(config, "ticketStatus", "POST",
+            WaterCustomizeApiMapper.applyProcessId(WaterCustomizeApiMapper.LIST_PATH, processId),
+            Map.of());
+        Map<String, Object> row = WaterCustomizeApiMapper.findListRow(listParsed, ticketNo, externalTicketNo);
+        if (row == null) {
+            throw new ServiceException("管网二级未找到工单：" + key);
+        }
+        String instanceId = WaterCustomizeApiMapper.processInstanceIdOf(row);
+        if (StringUtils.hasText(instanceId)) {
+            Object detailParsed = customizeExchange(config, "ticketStatus", "POST",
+                WaterCustomizeApiMapper.applyProcessId(WaterCustomizeApiMapper.DETAIL_PATH, processId),
+                WaterCustomizeApiMapper.toDetailBody(instanceId));
+            if (WaterCustomizeApiMapper.accepted(detailParsed)) {
+                WaterDtos.DispatchStatusView view = WaterCustomizeApiMapper.toStatusView(detailParsed, ticketNo, key);
+                if (!StringUtils.hasText(view.getStatus()) || "待签收".equals(view.getStatus())) {
+                    WaterDtos.DispatchStatusView fromList = WaterCustomizeApiMapper.toStatusView(row, ticketNo, key);
+                    if (StringUtils.hasText(fromList.getStatus())) {
+                        view.setStatus(fromList.getStatus());
+                    }
+                }
+                return view;
+            }
+        }
+        return WaterCustomizeApiMapper.toStatusView(row, ticketNo, key);
+    }
+
+    private boolean useCustomizeApi(String path, Map<String, Object> remarkMap) {
+        String adapter = firstRemark(remarkMap, "adapter");
+        String processCode = firstRemark(remarkMap, "processCode", "processId", "process_id");
+        return WaterCustomizeApiMapper.useCustomizeApi(path, adapter, processCode);
+    }
+
+    private Object customizeExchange(WaterIntegrationConfig config, String apiKey, String method, String path, Object body) {
+        ResolvedTarget target = resolveTarget(config, apiKey);
+        String url = buildUrlWithPath(target, path);
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(Duration.ofMillis(target.timeoutMs()));
+        if ("GET".equalsIgnoreCase(method) || body == null) {
+            builder.GET();
+        } else {
+            builder.header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JsonUtils.toJsonString(body), StandardCharsets.UTF_8));
+        }
+        applyAuth(builder, target);
+        String raw = sendCustomize(builder.build(), target.timeoutMs());
+        return JsonUtils.parseObject(raw, Object.class);
+    }
+
+    private String sendCustomize(HttpRequest request, int timeoutMs) {
+        try {
+            HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(timeoutMs))
+                .version(HttpClient.Version.HTTP_1_1)
+                .build();
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                return response.body() == null ? "" : response.body();
+            }
+            throw new ServiceException("HTTP " + response.statusCode() + ": " + abbreviate(response.body()));
+        } catch (ServiceException e) {
+            throw e;
+        } catch (Exception e) {
+            String detail = e.getMessage();
+            if (detail == null || detail.isBlank()) {
+                detail = e.getClass().getSimpleName();
+            }
+            throw new ServiceException("管网二级接口调用失败: " + detail);
+        }
+    }
+
+    private WaterDtos.PlatformConfig pipePlatform(WaterIntegrationConfig config, String apiKey) {
+        WaterDtos.PlatformConfig bound = platformOf(config, apiKey);
+        if (bound != null) {
+            return bound;
+        }
+        WaterDtos.PlatformConfig stored = parsePlatforms(config.getPlatformsJson()).stream()
+            .filter(item -> "PIPE".equals(item.getCode()))
+            .findFirst()
+            .orElse(null);
+        if (stored != null) {
+            return stored;
+        }
+        return WaterDefaults.platforms().stream()
+            .filter(item -> "PIPE".equals(item.getCode()))
+            .findFirst()
+            .orElse(null);
     }
 
     public WaterDtos.OutageResult outage(WaterIntegrationConfig config, String accountNo) {
@@ -637,7 +810,11 @@ public class WaterHttpClient {
             .filter(item -> apiKey.equals(item.getKey()))
             .findFirst()
             .orElse(null);
-        String platformCode = endpoint == null ? null : endpoint.getPlatformCode();
+        String boundCode = endpoint == null ? null : endpoint.getPlatformCode();
+        if (!hasText(boundCode) && isPipeTicketApi(apiKey)) {
+            boundCode = "PIPE";
+        }
+        final String platformCode = boundCode;
         if (hasText(platformCode)) {
             WaterDtos.PlatformConfig platform = parsePlatforms(config.getPlatformsJson()).stream()
                 .filter(item -> platformCode.equals(item.getCode()))
@@ -686,7 +863,7 @@ public class WaterHttpClient {
 
     private String pathOf(WaterIntegrationConfig config, String apiKey) {
         List<WaterDtos.EndpointConfig> endpoints = parseEndpoints(config.getEndpointsJson());
-        return endpoints.stream()
+        String path = endpoints.stream()
             .filter(item -> apiKey.equals(item.getKey()))
             .map(WaterDtos.EndpointConfig::getPath)
             .findFirst()
@@ -695,6 +872,46 @@ public class WaterHttpClient {
                 .map(WaterDtos.EndpointConfig::getPath)
                 .findFirst()
                 .orElse("/" + apiKey));
+        if ("accountByPhone".equals(apiKey) && (!hasText(path) || "/account-by-phone".equals(path.trim()))) {
+            return "/meterInfo";
+        }
+        return path;
+    }
+
+    /**
+     * 营收「获取用户水表信息」：网关风格传 phone/MOBILE；
+     * 原始 CSApi 路径再补 accessToken、queryJson、pagination。
+     */
+    private Map<String, String> meterQueryParams(WaterIntegrationConfig config, String phone) {
+        String mobile = phone == null ? "" : phone.trim();
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("phone", mobile);
+        params.put("MOBILE", mobile);
+        String path = pathOf(config, "accountByPhone");
+        if (isMeterCsApi(path)) {
+            Map<String, String> queryJson = new LinkedHashMap<>();
+            queryJson.put("MOBILE", mobile);
+            Map<String, Object> pagination = new LinkedHashMap<>();
+            pagination.put("rows", 100);
+            pagination.put("page", 1);
+            pagination.put("sidx", "");
+            pagination.put("sord", "ASC");
+            params.put("queryJson", JsonUtils.toJsonString(queryJson));
+            params.put("pagination", JsonUtils.toJsonString(pagination));
+            String token = resolveBearerToken(resolveTarget(config, "accountByPhone"));
+            if (hasText(token)) {
+                params.put("accessToken", token);
+            }
+        }
+        return params;
+    }
+
+    private boolean isMeterCsApi(String path) {
+        if (!hasText(path)) {
+            return false;
+        }
+        String normalized = path.toLowerCase();
+        return normalized.contains("getusermeterinfo") || normalized.contains("csapi");
     }
 
     public List<WaterDtos.EndpointConfig> parseEndpoints(String json) {
@@ -858,25 +1075,65 @@ public class WaterHttpClient {
 
     @SuppressWarnings("unchecked")
     private WaterDtos.AccountByPhoneResult adaptAccountByPhone(String raw, String phone) {
+        WaterDtos.AccountByPhoneResult result = new WaterDtos.AccountByPhoneResult();
+        result.setPhone(phone);
         WaterDtos.AccountByPhoneResult direct = tryParse(raw, WaterDtos.AccountByPhoneResult.class);
-        if (direct != null && hasText(direct.getAccountNo())) {
+        if (direct != null && hasText(direct.getAccountNo()) && (direct.getAccountNos() == null || direct.getAccountNos().isEmpty())) {
             if (!hasText(direct.getPhone())) {
                 direct.setPhone(phone);
             }
+            direct.setAccountNos(new ArrayList<>(List.of(direct.getAccountNo())));
             return direct;
         }
-        WaterDtos.AccountByPhoneResult result = new WaterDtos.AccountByPhoneResult();
-        result.setPhone(phone);
         Object parsed = JsonUtils.parseObject(raw, Object.class);
+        Set<String> accountNos = new LinkedHashSet<>();
         if (parsed instanceof Map<?, ?> map) {
             Object cons = map.get("C_CONS");
             if (cons instanceof Map<?, ?> consMap) {
-                result.setAccountNo(str(consMap.get("CONS_NO")));
-            } else {
-                result.setAccountNo(str(firstNonBlank(map.get("accountNo"), map.get("CONS_NO"))));
+                addAccountNo(accountNos, consMap.get("CONS_NO"));
             }
+            addAccountNo(accountNos, firstNonBlank(map.get("accountNo"), map.get("CONS_NO")));
+            collectMeterAccountNos(accountNos, extractRows(parsed), phone);
+        } else {
+            collectMeterAccountNos(accountNos, extractRows(parsed), phone);
+        }
+        result.setAccountNos(new ArrayList<>(accountNos));
+        if (!accountNos.isEmpty()) {
+            result.setAccountNo(accountNos.iterator().next());
         }
         return result;
+    }
+
+    private void collectMeterAccountNos(Set<String> accountNos, List<Map<String, Object>> rows, String phone) {
+        if (rows == null || rows.isEmpty()) {
+            return;
+        }
+        List<Map<String, Object>> matched = new ArrayList<>();
+        String expect = digits(phone);
+        for (Map<String, Object> row : rows) {
+            String mobile = digits(str(firstNonBlank(row.get("MOBILE"), row.get("HOMEPHONE"), row.get("phone"))));
+            if (!hasText(expect) || !hasText(mobile) || mobile.equals(expect) || mobile.endsWith(expect) || expect.endsWith(mobile)) {
+                matched.add(row);
+            }
+        }
+        List<Map<String, Object>> source = matched.isEmpty() ? rows : matched;
+        for (Map<String, Object> row : source) {
+            addAccountNo(accountNos, firstNonBlank(row.get("CONS_NO"), row.get("accountNo")));
+        }
+    }
+
+    private void addAccountNo(Set<String> accountNos, Object value) {
+        String accountNo = str(value);
+        if (hasText(accountNo)) {
+            accountNos.add(accountNo);
+        }
+    }
+
+    private String digits(String value) {
+        if (!hasText(value)) {
+            return "";
+        }
+        return value.replaceAll("\\D+", "");
     }
 
     @SuppressWarnings("unchecked")
@@ -907,6 +1164,10 @@ public class WaterHttpClient {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private boolean isPipeTicketApi(String apiKey) {
+        return "ticketPush".equals(apiKey) || "ticketTerminate".equals(apiKey) || "ticketStatus".equals(apiKey);
     }
 
     private boolean hasText(String value) {

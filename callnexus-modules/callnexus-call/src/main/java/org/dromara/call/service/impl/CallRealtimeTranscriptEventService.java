@@ -18,6 +18,7 @@ import org.dromara.ai.domain.response.AiCallTranscriptSegmentResponse;
 import org.dromara.ai.service.AiAgentAssistService;
 import org.dromara.ai.service.AiAgentAssistStreamService;
 import org.dromara.ai.service.AiCallTranscriptStreamService;
+import org.dromara.ai.service.AiTicketDraftTriggerService;
 import org.dromara.ai.provider.AsrSegment;
 import org.dromara.agent.domain.CallQueue;
 import org.dromara.agent.domain.SkillGroup;
@@ -76,6 +77,7 @@ public class CallRealtimeTranscriptEventService {
     private final SkillGroupMapper skillGroupMapper;
     private final SkillGroupMemberMapper skillGroupMemberMapper;
     private final AiAgentAssistService agentAssistService;
+    private final AiTicketDraftTriggerService ticketDraftTriggerService;
 
     public void handle(TelephonyEvent event) {
         if (!EslEventNames.DETECTED_SPEECH.equals(event.eventName())) {
@@ -187,8 +189,20 @@ public class CallRealtimeTranscriptEventService {
 
         transcriptStreamService.publishSegment(tenantId, source.getId(), transcript.getId(), segment);
         publishAgentAssist(tenantId, source, segment);
+        refreshAgentTicketDraft(tenantId, source.getBusinessCallId(), transcript.getId(), segment);
         log.info("Realtime call transcript segment saved, sessionId={}, businessCallId={}, legUuid={}, speaker={}, sentenceIndex={}",
             source.getId(), source.getBusinessCallId(), leg.getLegUuid(), segment.getSpeaker(), segment.getSentenceIndex());
+    }
+
+    private void refreshAgentTicketDraft(String tenantId, String businessCallId, Long transcriptId, AiCallTranscriptSegment segment) {
+        if (StringUtils.isBlank(businessCallId) || !Boolean.TRUE.equals(segment.getFinalResult())) {
+            return;
+        }
+        try {
+            ticketDraftTriggerService.onAgentTranscriptSegment(tenantId, businessCallId, transcriptId);
+        } catch (Exception exception) {
+            log.warn("Agent call ticket draft refresh failed, businessCallId={}, error={}", businessCallId, exception.getMessage());
+        }
     }
 
     private void publishAgentAssist(String tenantId, AiCallRecordingSource source, AiCallTranscriptSegment segment) {

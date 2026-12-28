@@ -70,7 +70,8 @@ public class AiTicketDraftGenerator {
         AiAgent agent = require(agentMapper.selectById(task.getAiAgentId()), "AI 助手不存在");
         AiCallRecordingSource source = source(task);
         AiCallTranscript transcript = transcript(task);
-        if (StringUtils.isBlank(transcript.getFullText())) throw new SkipGenerationException("本次通话没有可用的转写文本");
+        String conversation = conversation(transcript);
+        if (StringUtils.isBlank(conversation)) throw new SkipGenerationException("本次通话没有可用的转写文本");
         AiTicketBusinessContextProvider contextProvider = contextProviders.getIfAvailable();
         if (contextProvider == null) throw new ServiceException("工单业务上下文提供器未加载");
         if (contextProvider.hasFormalTicket(task.getBusinessCallId())) {
@@ -85,7 +86,6 @@ public class AiTicketDraftGenerator {
         AiTicketTemplateContext template = contextProvider.load(policy.getTicketTemplateId(), callerNumber);
         AiTicketPromptVersion promptVersion = activePrompt(policy);
         String promptContent = promptVersion == null ? AiTicketPromptProtocol.DEFAULT_PROMPT : promptVersion.getPromptContent();
-        String conversation = conversation(transcript);
         AiRealtimeCallSession voiceSession = voiceSession(task.getBusinessCallId());
         if (voiceSession != null && Boolean.TRUE.equals(voiceSession.getGuidedReviewRequired())) {
             throw new SkipGenerationException("本次通话由对话办事保存待审核草稿");
@@ -105,8 +105,13 @@ public class AiTicketDraftGenerator {
             "callContext", callContext(source, task)
         ));
         AiTicketModelOutput output = invoke(agent, compiled);
-        if (!output.shouldCreate() && !"MANUAL_TICKET".equals(task.getTriggerType())) {
+        if (!output.shouldCreate() && !fillTrigger(task.getTriggerType())) {
             throw new SkipGenerationException("模型判断本次通话无需创建工单");
+        }
+        if (!output.shouldCreate() && "REALTIME_UPDATE".equals(task.getTriggerType())
+            && (output.formData() == null || output.formData().isEmpty())
+            && StringUtils.isBlank(output.summary())) {
+            throw new SkipGenerationException("当前通话还没有可补充的工单信息");
         }
         ValidatedOutput validated = validateOutput(output, template, defaults);
         var classificationFields = "REALTIME_UPDATE".equals(task.getTriggerType()) ? null
@@ -140,11 +145,15 @@ public class AiTicketDraftGenerator {
         draft.setMissingFieldsJson(JsonUtils.toJsonString(validated.missingFields()));
         draft.setEvidenceJson(JsonUtils.toJsonString(evidence));
         draft.setVersion(0);
+        if (contextProvider.hasFormalTicket(task.getBusinessCallId())) {
+            throw new SkipGenerationException("本次通话已经存在正式工单");
+        }
         AiTicketDraft existing = draftMapper.selectOne(new LambdaQueryWrapper<AiTicketDraft>()
             .eq(AiTicketDraft::getPolicyId, policy.getId())
             .eq(AiTicketDraft::getSourceCallId, task.getBusinessCallId()).last("LIMIT 1"));
         if (existing != null) {
-            if (!List.of("GENERATING", "PENDING_REVIEW", "LOW_CONFIDENCE", "FAILED").contains(existing.getStatus())) {
+            existing = draftMapper.selectById(existing.getId());
+            if (existing == null || !List.of("GENERATING", "PENDING_REVIEW", "LOW_CONFIDENCE", "FAILED").contains(existing.getStatus())) {
                 throw new SkipGenerationException("本次通话已经生成过工单草稿");
             }
             preserveManualEdits(existing, draft, template);
@@ -409,6 +418,7 @@ public class AiTicketDraftGenerator {
 
     private void complete(AiTicketPolicy policy, AiTicketDraftTask task, AiTicketDraft draft, AiTicketTemplateContext template, boolean sampleReview) {
         if (!sampleReview && "CALL_ENDED".equals(task.getTriggerType())
+            && !agentHandled(task.getBusinessCallId())
             && incompatibleSelections(template, readMap(draft.getFormDataJson())).isEmpty()) {
             autoCreationService.attempt(policy, draft);
         }
@@ -599,10 +609,27 @@ public class AiTicketDraftGenerator {
     }
 
     private List<AiCallTranscriptSegment> finalSegments(AiCallTranscript transcript) {
+        if (StringUtils.isNotBlank(transcript.getBusinessCallId())) {
+            // 智能体阶段和转人工后的坐席阶段可能不在同一条转写记录里，按整通电话取对话。
+            return segmentMapper.selectList(new LambdaQueryWrapper<AiCallTranscriptSegment>()
+                .eq(AiCallTranscriptSegment::getBusinessCallId, transcript.getBusinessCallId())
+                .eq(AiCallTranscriptSegment::getFinalResult, true)
+                .last("ORDER BY IFNULL(message_time, create_time) ASC, id ASC"));
+        }
         return segmentMapper.selectList(new LambdaQueryWrapper<AiCallTranscriptSegment>()
             .eq(AiCallTranscriptSegment::getTranscriptId, transcript.getId())
             .eq(AiCallTranscriptSegment::getFinalResult, true)
             .orderByAsc(AiCallTranscriptSegment::getSentenceIndex).orderByAsc(AiCallTranscriptSegment::getMessageTime));
+    }
+
+    private boolean fillTrigger(String triggerType) {
+        return "MANUAL_TICKET".equals(triggerType) || "REALTIME_UPDATE".equals(triggerType);
+    }
+
+    private boolean agentHandled(String businessCallId) {
+        return StringUtils.isNotBlank(businessCallId) && segmentMapper.selectCount(new LambdaQueryWrapper<AiCallTranscriptSegment>()
+            .eq(AiCallTranscriptSegment::getBusinessCallId, businessCallId)
+            .eq(AiCallTranscriptSegment::getSpeaker, "AGENT")) > 0;
     }
 
     private String conversation(AiCallTranscript transcript, List<AiCallTranscriptSegment> segments) {

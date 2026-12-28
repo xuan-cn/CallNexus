@@ -31,6 +31,11 @@ public class WaterHotlineStatsController {
         return R.ok(waterHotlineStatsService.dashboard(day));
     }
 
+    @GetMapping("/call-status")
+    public R<Map<String, Object>> callStatus() {
+        return R.ok(waterHotlineStatsService.callStatus());
+    }
+
     @GetMapping("/reports/{reportId}")
     public R<Map<String, Object>> report(
         @PathVariable String reportId,

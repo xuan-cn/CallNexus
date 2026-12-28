@@ -60,6 +60,10 @@ final class GuidedClosing {
             || text.matches(".*(?:还需要办理什么|还需要什么帮助|还有(?:什么|其他)(?:需要(?:我)?(?:帮忙|帮助|办理)的|问题|需求|业务)(?:吗|呢)?)");
     }
 
+    static boolean claimsRegistration(String reply) {
+        return normalized(reply).matches(".*(?:已(?:经)?(?:为您|帮您|给您)?(?:登记|受理|提交|派单|建单|记录好)|(?:登记|报修|工单)(?:成功|完成|已提交|已生成)).*");
+    }
+
     static boolean farewell(String speech) {
         return speech != null && !speech.matches("(?s).*[?？].*")
             && normalized(speech).matches("(?:嗯|好的?|那|谢谢您?){0,3}(?:再见|拜拜|挂了|就这样吧)(?:了|啊|吧|再见|拜拜)?");

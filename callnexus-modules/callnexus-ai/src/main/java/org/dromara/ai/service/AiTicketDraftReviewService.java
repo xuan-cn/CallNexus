@@ -15,4 +15,6 @@ public interface AiTicketDraftReviewService {
     AiTicketDraftBatchReviewResponse batchApprove(AiTicketDraftBatchReviewRequest request);
     AiTicketDraftBatchReviewResponse batchReject(AiTicketDraftBatchReviewRequest request);
     void regenerate(Long id, AiTicketDraftReviewRequest request);
+    /** 坐席工作台已按这通电话建单后，关闭仍待确认的草稿，避免重复建单。 */
+    void markCreatedByCall(String sourceCallId, Long ticketId);
 }

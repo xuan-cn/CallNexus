@@ -28,6 +28,7 @@ public class AiTicketDraftTriggerServiceImpl implements AiTicketDraftTriggerServ
     private final AiTicketDraftTaskMapper taskMapper;
     private final AiCallTranscriptMapper transcriptMapper;
     private final AiCallRecordingSourceMapper callSourceMapper;
+    private final AiCallTranscriptSegmentMapper segmentMapper;
     private final AiTicketDraftTaskDispatcher dispatcher;
 
     @Override
@@ -54,7 +55,12 @@ public class AiTicketDraftTriggerServiceImpl implements AiTicketDraftTriggerServ
     protected void markCallCompleted(AiTicketCallCompletedContext context) {
         AiRealtimeCallSession session = findAiSession(context.businessCallId());
         AiTicketPolicy policy = enabledPolicy(session);
-        if (policy == null || !supportsTrigger(policy, "CALL_ENDED")) return;
+        if (policy == null) return;
+        if (agentHandled(context.businessCallId()) || !supportsTrigger(policy, "CALL_ENDED")) {
+            // 坐席已经开口，或策略未勾选“通话结束后”时，挂断后按完整对话再补充一次，不走自动建单。
+            finalizeAgentFill(policy, session, context);
+            return;
+        }
         AiCallTranscript transcript = successfulTranscript(context.businessCallId());
         Map<String, Object> callContext = new LinkedHashMap<>();
         callContext.put("startedAt", context.startedAt());
@@ -87,6 +93,59 @@ public class AiTicketDraftTriggerServiceImpl implements AiTicketDraftTriggerServ
         task.setTranscriptId(transcriptId);
         if (source != null && "ENDED".equals(source.getCallStatus())) task.setCallCompleted(true);
         saveAndDispatch(task);
+    }
+
+    @Override
+    public void onAgentTranscriptSegment(String tenantId, String businessCallId, Long transcriptId) {
+        TenantHelper.dynamic(tenantId, () -> markAgentRealtimeDirty(businessCallId, transcriptId));
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    protected void markAgentRealtimeDirty(String businessCallId, Long transcriptId) {
+        AiRealtimeCallSession session = findAiSession(businessCallId);
+        AiTicketPolicy policy = enabledPolicy(session);
+        if (policy == null || transcriptId == null) return;
+        scheduleRealtimeFill(policy, session, businessCallId, transcriptId, false);
+    }
+
+    private void finalizeAgentFill(AiTicketPolicy policy, AiRealtimeCallSession session, AiTicketCallCompletedContext context) {
+        if (!agentHandled(context.businessCallId())) return;
+        AiCallTranscript transcript = successfulTranscript(context.businessCallId());
+        if (transcript == null) return;
+        Map<String, Object> callContext = new LinkedHashMap<>();
+        callContext.put("startedAt", context.startedAt());
+        callContext.put("answeredAt", context.answeredAt());
+        callContext.put("endedAt", context.endedAt());
+        callContext.put("durationSeconds", context.durationSeconds());
+        callContext.put("billableSeconds", context.billableSeconds());
+        callContext.put("hangupCause", context.hangupCause());
+        AiTicketDraftTask task = upsert(policy, session, context.callSessionId(), context.businessCallId());
+        task.setContextJson(JsonUtils.toJsonString(callContext));
+        taskMapper.updateById(task);
+        scheduleRealtimeFill(policy, session, context.businessCallId(), transcript.getId(), true);
+    }
+
+    private void scheduleRealtimeFill(AiTicketPolicy policy, AiRealtimeCallSession session, String businessCallId,
+                                      Long transcriptId, boolean callCompleted) {
+        AiCallRecordingSource source = callSourceMapper.selectOne(new LambdaQueryWrapper<AiCallRecordingSource>()
+            .eq(AiCallRecordingSource::getBusinessCallId, businessCallId).last("LIMIT 1"));
+        AiTicketDraftTask task = upsert(policy, session, source == null ? null : source.getId(), businessCallId);
+        task.setTriggerType("REALTIME_UPDATE");
+        task.setTranscriptReady(true);
+        task.setTranscriptId(transcriptId);
+        if (callCompleted) task.setCallCompleted(true);
+        task.setNextRetryAt(callCompleted ? LocalDateTime.now() : LocalDateTime.now().plusSeconds(REALTIME_DEBOUNCE_SECONDS));
+        task.setFailureReason(null);
+        task.setCompletedAt(null);
+        if (!"PROCESSING".equals(task.getStatus())) task.setStatus("WAITING");
+        taskMapper.updateById(task);
+        dispatcher.dispatchAt(task.getId(), TenantHelper.getTenantId(), task.getNextRetryAt());
+    }
+
+    private boolean agentHandled(String businessCallId) {
+        return segmentMapper.selectCount(new LambdaQueryWrapper<AiCallTranscriptSegment>()
+            .eq(AiCallTranscriptSegment::getBusinessCallId, businessCallId)
+            .eq(AiCallTranscriptSegment::getSpeaker, "AGENT")) > 0;
     }
 
     @Transactional(rollbackFor = Exception.class)

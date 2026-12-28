@@ -17,6 +17,7 @@ public final class WaterDispatchStatuses {
     public static final String ASSIGNED = "派工";
     public static final String ARRIVED = "进场";
     public static final String PROCESSING = "处理中";
+    public static final String COMPLETED = "处理完毕";
     public static final String REPORTED = "上报";
     public static final String CLOSED = "办结";
     /** 兼容历史办结文案 */
@@ -34,7 +35,7 @@ public final class WaterDispatchStatuses {
 
     /** 流程顺序（回访触发「到达或之后」按此比较） */
     public static final List<String> FLOW_ORDER = List.of(
-        PENDING_SIGN, SIGNED, ASSIGNED, ARRIVED, PROCESSING, REPORTED, CLOSED);
+        PENDING_SIGN, SIGNED, ASSIGNED, ARRIVED, PROCESSING, COMPLETED, REPORTED, CLOSED);
 
     /** 业务配置可选的分流触发节点 */
     public static final List<String> VISIT_TRIGGER_OPTIONS = List.of(
@@ -45,7 +46,7 @@ public final class WaterDispatchStatuses {
 
     /** 列表「当前节点」精确筛选允许值 */
     public static final Set<String> LIST_NODE_FILTERS = Set.of(
-        PENDING_SIGN, SIGNED, ASSIGNED, ARRIVED, PROCESSING, REPORTED, CLOSED, CLOSED_ALT, TERMINATED);
+        PENDING_SIGN, SIGNED, ASSIGNED, ARRIVED, PROCESSING, COMPLETED, REPORTED, CLOSED, CLOSED_ALT, TERMINATED);
 
     public static boolean isReadyForCloseOrVisit(String status) {
         return isAtOrAfter(status, REPORTED);

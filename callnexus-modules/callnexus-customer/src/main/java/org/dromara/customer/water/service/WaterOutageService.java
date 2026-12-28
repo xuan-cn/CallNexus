@@ -15,6 +15,7 @@ import org.dromara.common.excel.utils.ExcelUtil;
 import org.dromara.common.json.utils.JsonUtils;
 import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
+import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.water.client.WaterGisAffectedUsersClient;
 import org.dromara.customer.water.domain.WaterIntegrationConfig;
 import org.dromara.customer.water.domain.WaterOutageAccount;
@@ -30,6 +31,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -67,19 +69,34 @@ public class WaterOutageService {
                 // 欠费已迁独立台账；「全部」只展示计划/临时通知
                 qw.in(WaterOutageNotice::getTemplateCode, List.of("PLANNED", "TEMPORARY"));
             }
-            if (Boolean.TRUE.equals(query.getExpired()) || "EXPIRED".equalsIgnoreCase(StringUtils.trim(query.getStatus()))) {
+            Date now = new Date();
+            String status = StringUtils.trim(query.getStatus());
+            if (Boolean.TRUE.equals(query.getExpired()) || "EXPIRED".equalsIgnoreCase(status)) {
                 qw.eq(WaterOutageNotice::getStatus, "ACTIVE")
+                    .and(w -> w.isNull(WaterOutageNotice::getStartTime)
+                        .or().le(WaterOutageNotice::getStartTime, now))
                     .isNotNull(WaterOutageNotice::getEndTime)
-                    .lt(WaterOutageNotice::getEndTime, new Date());
-            } else if (StringUtils.isNotBlank(query.getStatus())) {
-                qw.eq(WaterOutageNotice::getStatus, query.getStatus().trim());
+                    .lt(WaterOutageNotice::getEndTime, now);
+            } else if ("PENDING".equalsIgnoreCase(status)) {
+                qw.eq(WaterOutageNotice::getStatus, "ACTIVE")
+                    .isNotNull(WaterOutageNotice::getStartTime)
+                    .gt(WaterOutageNotice::getStartTime, now);
+            } else if ("ACTIVE".equalsIgnoreCase(status)) {
+                qw.eq(WaterOutageNotice::getStatus, "ACTIVE")
+                    .and(w -> w.isNull(WaterOutageNotice::getStartTime)
+                        .or().le(WaterOutageNotice::getStartTime, now))
+                    .and(w -> w.isNull(WaterOutageNotice::getEndTime)
+                        .or().ge(WaterOutageNotice::getEndTime, now));
+            } else if (StringUtils.isNotBlank(status)) {
+                qw.eq(WaterOutageNotice::getStatus, status);
             }
             if (StringUtils.isNotBlank(query.getPublishStatus())) {
                 qw.eq(WaterOutageNotice::getPublishStatus, query.getPublishStatus().trim());
             }
             if (StringUtils.isNotBlank(query.getKeyword())) {
                 String kw = query.getKeyword().trim();
-                qw.and(w -> w.like(WaterOutageNotice::getTitle, kw)
+                qw.and(w -> w.like(WaterOutageNotice::getNoticeNo, kw)
+                    .or().like(WaterOutageNotice::getTitle, kw)
                     .or().like(WaterOutageNotice::getReason, kw)
                     .or().like(WaterOutageNotice::getImpactScope, kw));
             }
@@ -91,7 +108,12 @@ public class WaterOutageService {
     }
 
     public WaterOutageDtos.NoticeView get(Long id) {
-        return toView(require(id), true);
+        WaterOutageNotice entity = require(id);
+        if ("RESTORED".equals(entity.getStatus()) && !StringUtils.isNotBlank(entity.getRestoreAnnounceBody())) {
+            fillMissingRestoreNotice(entity);
+            entity = require(id);
+        }
+        return toView(entity, true);
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -105,6 +127,7 @@ public class WaterOutageService {
         if (activateNow) {
             entity.setStatus("DRAFT");
         }
+        entity.setNoticeNo(nextNoticeNo());
         noticeMapper.insert(entity);
         replaceAccounts(entity.getId(), request == null ? List.of() : request.getAccounts());
         refreshAccountCount(entity.getId());
@@ -117,6 +140,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView update(Long id, WaterOutageDtos.SaveRequest request) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if ("RESTORED".equals(entity.getStatus()) || "VOID".equals(entity.getStatus())) {
             throw new ServiceException("\u5df2\u901a\u6c34/\u4f5c\u5e9f\u901a\u77e5\u4e0d\u53ef\u7f16\u8f91");
         }
@@ -147,6 +171,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public void remove(Long id) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if ("ACTIVE".equals(entity.getStatus())) {
             throw new ServiceException("\u751f\u6548\u4e2d\u7684\u901a\u77e5\u8bf7\u5148\u4f5c\u5e9f\u6216\u6807\u8bb0\u5df2\u901a\u6c34");
         }
@@ -157,6 +182,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView activate(Long id) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if (!"DRAFT".equals(entity.getStatus()) && !"ACTIVE".equals(entity.getStatus())) {
             throw new ServiceException("\u4ec5\u8349\u7a3f\u53ef\u751f\u6548");
         }
@@ -168,21 +194,155 @@ public class WaterOutageService {
 
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView restore(Long id) {
+        return restore(id, "MANUAL");
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterOutageDtos.NoticeView restore(Long id, String mode) {
+        return restore(id, mode, null);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterOutageDtos.NoticeView restore(Long id, String mode, WaterOutageDtos.RestoreRequest request) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if (!"ACTIVE".equals(entity.getStatus())) {
-            throw new ServiceException("\u4ec5\u751f\u6548\u4e2d\u901a\u77e5\u53ef\u6807\u8bb0\u5df2\u901a\u6c34");
+            throw new ServiceException("仅已开始且尚未复水的通知可复水");
+        }
+        if (!started(entity)) {
+            throw new ServiceException("停水尚未开始，不能复水");
+        }
+        boolean manual = !"AUTO".equals(mode);
+        Date now = new Date();
+        Date restoredAt = now;
+        if (manual && request != null && StringUtils.isNotBlank(request.getRestoredAt())) {
+            restoredAt = parseDate(request.getRestoredAt());
+        }
+        if (manual && request != null && request.getImpactScope() != null) {
+            entity.setImpactScope(trimToNull(request.getImpactScope()));
         }
         entity.setStatus("RESTORED");
+        entity.setRestoredAt(restoredAt);
+        entity.setRestoreMode(manual ? "MANUAL" : "AUTO");
         if (entity.getEndTime() == null) {
-            entity.setEndTime(new Date());
+            entity.setEndTime(restoredAt);
+        }
+        String body = manual && request != null ? trimToNull(request.getRestoreAnnounceBody()) : null;
+        entity.setRestoreAnnounceBody(body == null ? buildRestoreAnnounceBody(entity) : body);
+        Date publishAt = restoredAt == null ? now : restoredAt;
+        if ("PUBLISHED".equals(entity.getPublishStatus())) {
+            entity.setRestorePublishStatus("PUBLISHED");
+            entity.setRestorePublishedAt(publishAt);
+        } else if ("PLANNED".equals(entity.getTemplateCode())) {
+            entity.setRestorePublishStatus("UNPUBLISHED");
+            entity.setRestorePublishedAt(null);
+        } else {
+            entity.setRestorePublishStatus("NONE");
+            entity.setRestorePublishedAt(null);
         }
         noticeMapper.updateById(entity);
         return toView(require(id), true);
     }
 
     @Transactional(rollbackFor = Exception.class)
+    public WaterOutageDtos.NoticeView postpone(Long id, WaterOutageDtos.PostponeRequest request) {
+        WaterOutageNotice entity = require(id);
+        assertMutable(entity);
+        if (!"ACTIVE".equals(entity.getStatus())) {
+            throw new ServiceException("仅生效中通知可延后");
+        }
+        if (request == null || !StringUtils.isNotBlank(request.getEndTime())) {
+            throw new ServiceException("请选择延后后的预计恢复时间");
+        }
+        Date nextEnd = parseDate(request.getEndTime());
+        Date now = new Date();
+        if (nextEnd == null || !nextEnd.after(now)) {
+            throw new ServiceException("延后时间需晚于当前时间");
+        }
+        if (entity.getEndTime() != null && !nextEnd.after(entity.getEndTime())) {
+            throw new ServiceException("延后时间需晚于原预计恢复时间");
+        }
+        entity.setEndTime(nextEnd);
+        String delayReason = trimToNull(request.getReason());
+        if (delayReason != null) {
+            String current = trimToNull(entity.getReason());
+            entity.setReason(current == null ? "延后说明：" + delayReason : current + "\n延后说明：" + delayReason);
+        }
+        if ("PLANNED".equals(entity.getTemplateCode())) {
+            entity.setAnnounceBody(buildAnnounceBody(entity));
+        }
+        noticeMapper.updateById(entity);
+        return toView(require(id), true);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterOutageDtos.NoticeView reOutage(Long id, WaterOutageDtos.ReoutageRequest request) {
+        WaterOutageNotice entity = require(id);
+        assertMutable(entity);
+        if (!"RESTORED".equals(entity.getStatus())) {
+            throw new ServiceException("仅已复水通知可再次停水");
+        }
+        if (request == null || !StringUtils.isNotBlank(request.getReason())) {
+            throw new ServiceException("请填写再次停水事由");
+        }
+        if (!StringUtils.isNotBlank(request.getStartTime()) || !StringUtils.isNotBlank(request.getEndTime())) {
+            throw new ServiceException("请填写再次停水起止时间");
+        }
+        Date start = parseDate(request.getStartTime());
+        Date end = parseDate(request.getEndTime());
+        if (start == null || end == null || !end.after(start)) {
+            throw new ServiceException("再次停水结束时间需晚于开始时间");
+        }
+        if (StringUtils.isNotBlank(request.getTitle())) {
+            entity.setTitle(request.getTitle().trim());
+        }
+        entity.setReason(request.getReason().trim());
+        entity.setStartTime(start);
+        entity.setEndTime(end);
+        entity.setStatus("ACTIVE");
+        if ("PLANNED".equals(entity.getTemplateCode())) {
+            entity.setAnnounceBody(buildAnnounceBody(entity));
+        }
+        noticeMapper.updateById(entity);
+        return toView(require(id), true);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WaterOutageDtos.NoticeView archive(Long id) {
+        WaterOutageNotice entity = require(id);
+        if (!"RESTORED".equals(entity.getStatus())) {
+            throw new ServiceException("已复水后才可归档");
+        }
+        entity.setStatus("ARCHIVED");
+        noticeMapper.updateById(entity);
+        return toView(require(id), true);
+    }
+
+    private void fillMissingRestoreNotice(WaterOutageNotice entity) {
+        if (entity.getRestoredAt() == null) {
+            entity.setRestoredAt(entity.getEndTime() != null ? entity.getEndTime() : new Date());
+        }
+        if (!StringUtils.isNotBlank(entity.getRestoreMode())) {
+            entity.setRestoreMode("MANUAL");
+        }
+        entity.setRestoreAnnounceBody(buildRestoreAnnounceBody(entity));
+        if (!StringUtils.isNotBlank(entity.getRestorePublishStatus()) || "NONE".equals(entity.getRestorePublishStatus())) {
+            if ("PUBLISHED".equals(entity.getPublishStatus())) {
+                entity.setRestorePublishStatus("PUBLISHED");
+                entity.setRestorePublishedAt(entity.getRestoredAt());
+            } else if ("PLANNED".equals(entity.getTemplateCode())) {
+                entity.setRestorePublishStatus("UNPUBLISHED");
+            } else {
+                entity.setRestorePublishStatus("NONE");
+            }
+        }
+        noticeMapper.updateById(entity);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView voidNotice(Long id) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if ("RESTORED".equals(entity.getStatus()) || "VOID".equals(entity.getStatus())) {
             throw new ServiceException("\u5f53\u524d\u72b6\u6001\u4e0d\u53ef\u4f5c\u5e9f");
         }
@@ -198,6 +358,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView publish(Long id) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if (!"PLANNED".equals(entity.getTemplateCode())) {
             throw new ServiceException("\u4ec5\u8ba1\u5212\u505c\u6c34\u53ef\u53d1\u5e03\u516c\u544a");
         }
@@ -223,6 +384,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView unpublish(Long id) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if (!"PLANNED".equals(entity.getTemplateCode())) {
             throw new ServiceException("\u4ec5\u8ba1\u5212\u505c\u6c34\u6709\u53d1\u5e03\u72b6\u6001");
         }
@@ -236,6 +398,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView applyMapCallback(Long id, WaterOutageDtos.MapCallbackRequest request) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if (!EDITABLE.contains(entity.getStatus())) {
             throw new ServiceException("\u5f53\u524d\u72b6\u6001\u4e0d\u53ef\u63a5\u6536\u5730\u56fe\u56de\u4f20");
         }
@@ -386,6 +549,7 @@ public class WaterOutageService {
     @Transactional(rollbackFor = Exception.class)
     public WaterOutageDtos.NoticeView importAccounts(Long id, MultipartFile file) {
         WaterOutageNotice entity = require(id);
+        assertMutable(entity);
         if (!EDITABLE.contains(entity.getStatus())) {
             throw new ServiceException("\u5f53\u524d\u72b6\u6001\u4e0d\u53ef\u5bfc\u5165\u6237\u53f7");
         }
@@ -448,18 +612,82 @@ public class WaterOutageService {
                 return toOutageResult(notice, no);
             }
         }
-        List<WaterOutageNotice> scoped = noticeMapper.selectList(Wrappers.<WaterOutageNotice>lambdaQuery()
-            .eq(WaterOutageNotice::getStatus, "ACTIVE")
-            .in(WaterOutageNotice::getTemplateCode, List.of("PLANNED", "TEMPORARY"))
-            .orderByDesc(WaterOutageNotice::getStartTime)
-            .orderByDesc(WaterOutageNotice::getId)
-            .last("LIMIT 10"));
-        for (WaterOutageNotice notice : scoped) {
-            if (started(notice) && StringUtils.isNotBlank(notice.getImpactScope())) {
-                return toOutageResult(notice, no);
+        return null;
+    }
+
+    /** 户号命中已生效但尚未开始的停水通知。 */
+    public WaterDtos.OutageResult findUpcomingForAccount(String accountNo) {
+        if (!StringUtils.isNotBlank(accountNo)) {
+            return null;
+        }
+        String no = accountNo.trim();
+        List<WaterOutageAccount> hits = accountMapper.selectList(Wrappers.<WaterOutageAccount>lambdaQuery()
+            .eq(WaterOutageAccount::getAccountNo, no)
+            .orderByDesc(WaterOutageAccount::getId)
+            .last("LIMIT 20"));
+        WaterOutageNotice latest = null;
+        for (WaterOutageAccount hit : hits) {
+            WaterOutageNotice notice = noticeMapper.selectById(hit.getNoticeId());
+            if (notice == null
+                || "ARREARS".equals(notice.getTemplateCode())
+                || !"ACTIVE".equals(notice.getStatus())
+                || started(notice)) {
+                continue;
+            }
+            if (latest == null || (notice.getStartTime() != null
+                && (latest.getStartTime() == null || notice.getStartTime().before(latest.getStartTime())))) {
+                latest = notice;
             }
         }
-        return null;
+        return latest == null ? null : toUpcomingResult(latest, no);
+    }
+
+    /** 户号命中已复水通知时返回复水说明，不再按当前停水处理。 */
+    public WaterDtos.OutageResult findRestoredForAccount(String accountNo) {
+        if (!StringUtils.isNotBlank(accountNo)) {
+            return null;
+        }
+        String no = accountNo.trim();
+        List<WaterOutageAccount> hits = accountMapper.selectList(Wrappers.<WaterOutageAccount>lambdaQuery()
+            .eq(WaterOutageAccount::getAccountNo, no)
+            .orderByDesc(WaterOutageAccount::getId)
+            .last("LIMIT 20"));
+        WaterOutageNotice latest = null;
+        for (WaterOutageAccount hit : hits) {
+            WaterOutageNotice notice = noticeMapper.selectById(hit.getNoticeId());
+            if (notice == null || "ARREARS".equals(notice.getTemplateCode())
+                || (!"RESTORED".equals(notice.getStatus()) && !"ARCHIVED".equals(notice.getStatus()))) {
+                continue;
+            }
+            if (!recentlyRestored(notice)) {
+                continue;
+            }
+            if (latest == null || restoreMoment(notice).after(restoreMoment(latest))) {
+                latest = notice;
+            }
+        }
+        if (latest == null) {
+            return null;
+        }
+        if (!StringUtils.isNotBlank(latest.getRestoreAnnounceBody())) {
+            latest.setRestoreAnnounceBody(buildRestoreAnnounceBody(latest));
+        }
+        return toRestoredResult(latest, no);
+    }
+
+    private boolean recentlyRestored(WaterOutageNotice notice) {
+        Date moment = restoreMoment(notice);
+        return moment != null && moment.after(new Date(System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000));
+    }
+
+    private Date restoreMoment(WaterOutageNotice notice) {
+        if (notice.getRestoredAt() != null) {
+            return notice.getRestoredAt();
+        }
+        if (notice.getUpdateTime() != null) {
+            return notice.getUpdateTime();
+        }
+        return notice.getEndTime();
     }
 
     private void applyRequest(WaterOutageNotice entity, WaterOutageDtos.SaveRequest request, boolean creating) {
@@ -478,6 +706,7 @@ public class WaterOutageService {
                 entity.setVisibility("INTERNAL");
                 entity.setPublishStatus("NONE");
             }
+            entity.setRestorePublishStatus("NONE");
         }
         if ("TEMPORARY".equals(template)) {
             String sub = request.getSubTemplate() == null ? null : request.getSubTemplate().trim();
@@ -612,9 +841,30 @@ public class WaterOutageService {
         return entity;
     }
 
+    private String nextNoticeNo() {
+        String prefix = LocalDate.now(ZONE).format(DateTimeFormatter.BASIC_ISO_DATE);
+        String latest = noticeMapper.findLatestNoticeNo(TenantHelper.getTenantId(), prefix);
+        int seq = 1;
+        if (StringUtils.isNotBlank(latest) && latest.length() > prefix.length()) {
+            try {
+                seq = Integer.parseInt(latest.substring(prefix.length())) + 1;
+            } catch (NumberFormatException ignored) {
+                seq = 1;
+            }
+        }
+        return prefix + String.format("%02d", seq);
+    }
+
+    private void assertMutable(WaterOutageNotice entity) {
+        if (entity != null && "ARCHIVED".equals(entity.getStatus())) {
+            throw new ServiceException("已归档通知不可再更改");
+        }
+    }
+
     private WaterOutageDtos.NoticeView toView(WaterOutageNotice entity, boolean withAccounts) {
         WaterOutageDtos.NoticeView view = new WaterOutageDtos.NoticeView();
         view.setId(entity.getId());
+        view.setNoticeNo(entity.getNoticeNo());
         view.setTemplateCode(entity.getTemplateCode());
         view.setTemplateLabel(templateLabel(entity.getTemplateCode()));
         view.setSubTemplate(entity.getSubTemplate());
@@ -642,9 +892,17 @@ public class WaterOutageService {
             && "ACTIVE".equals(entity.getStatus())
             && !"PUBLISHED".equals(entity.getPublishStatus()));
         view.setStatus(entity.getStatus());
+        boolean pending = isPending(entity);
         boolean expired = isExpired(entity);
+        view.setPending(pending);
         view.setExpired(expired);
-        view.setStatusLabel(expired ? "\u5df2\u5230\u671f" : statusLabel(entity.getStatus()));
+        view.setStatusLabel(displayStatusLabel(entity, pending, expired));
+        view.setRestoredAt(formatDate(entity.getRestoredAt()));
+        view.setRestoreMode(entity.getRestoreMode());
+        view.setRestoreModeLabel(restoreModeLabel(entity.getRestoreMode()));
+        view.setRestoreAnnounceBody(entity.getRestoreAnnounceBody());
+        view.setRestorePublishStatus(entity.getRestorePublishStatus());
+        view.setRestorePublishedAt(formatDate(entity.getRestorePublishedAt()));
         view.setExtra(readMap(entity.getExtraJson()));
         view.setAccountCount(entity.getAccountCount() == null ? 0 : entity.getAccountCount());
         view.setAccountsIncomplete("TEMPORARY".equals(entity.getTemplateCode())
@@ -694,7 +952,61 @@ public class WaterOutageService {
         List<String> tips = readStringList(notice.getWarmTipsJson());
         result.setWarmTips(tips);
         result.setPublished("PUBLISHED".equals(notice.getPublishStatus()));
+        result.setRestored(false);
+        result.setUpcoming(false);
         return result;
+    }
+
+    private WaterDtos.OutageResult toUpcomingResult(WaterOutageNotice notice, String accountNo) {
+        WaterDtos.OutageResult result = toOutageResult(notice, accountNo);
+        result.setHasOutage(false);
+        result.setUpcoming(true);
+        return result;
+    }
+
+    private WaterDtos.OutageResult toRestoredResult(WaterOutageNotice notice, String accountNo) {
+        WaterDtos.OutageResult result = new WaterDtos.OutageResult();
+        result.setAccountNo(accountNo);
+        result.setHasOutage(false);
+        result.setRestored(true);
+        result.setOutageType(templateLabel(notice.getTemplateCode()));
+        result.setReason(notice.getReason());
+        result.setStartTime(formatDate(notice.getStartTime()));
+        result.setExpectedRestoreTime(formatDate(notice.getEndTime()));
+        result.setRestoredAt(formatDate(notice.getRestoredAt()));
+        result.setImpactScope(notice.getImpactScope());
+        result.setSourceUnit(notice.getSourceUnit());
+        result.setVisibility(notice.getVisibility());
+        result.setAnnounceBody(notice.getRestoreAnnounceBody());
+        result.setRestoreAnnounceBody(notice.getRestoreAnnounceBody());
+        result.setPublished("PUBLISHED".equals(notice.getRestorePublishStatus()));
+        return result;
+    }
+
+    private String buildRestoreAnnounceBody(WaterOutageNotice entity) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("尊敬的自来水用户：\n");
+        sb.append(StringUtils.isNotBlank(entity.getTitle()) ? entity.getTitle().trim() : "停水");
+        sb.append("已恢复供水。\n");
+        if (entity.getRestoredAt() != null) {
+            sb.append("复水时间：").append(formatDate(entity.getRestoredAt())).append('\n');
+        }
+        if (StringUtils.isNotBlank(entity.getImpactScope())) {
+            sb.append("复水区域：").append(entity.getImpactScope().trim()).append('\n');
+        }
+        sb.append("请先打开水龙头排放管内空气和杂质，确认水质正常后再使用。");
+        if (StringUtils.isNotBlank(entity.getSourceUnit())) {
+            sb.append('\n').append(entity.getSourceUnit().trim());
+        }
+        return sb.toString().trim();
+    }
+
+    private static String restoreModeLabel(String mode) {
+        return switch (mode == null ? "" : mode) {
+            case "AUTO" -> "超时自动复水";
+            case "MANUAL" -> "人工复水";
+            default -> mode;
+        };
     }
 
     private static List<String> defaultWarmTips() {
@@ -747,17 +1059,35 @@ public class WaterOutageService {
         };
     }
 
-    /** 已开始且尚未人工通水/作废，即仍按停水处理；预计恢复时间已过也不自动结束。 */
+    /** 已开始且尚未复水/作废，即仍按停水处理；预计恢复时间过后仍待人工复水。 */
     private boolean started(WaterOutageNotice notice) {
         Date now = new Date();
         return notice.getStartTime() == null || !notice.getStartTime().after(now);
     }
 
+    private boolean isPending(WaterOutageNotice notice) {
+        return notice != null
+            && "ACTIVE".equals(notice.getStatus())
+            && notice.getStartTime() != null
+            && notice.getStartTime().after(new Date());
+    }
+
     private boolean isExpired(WaterOutageNotice notice) {
         return notice != null
             && "ACTIVE".equals(notice.getStatus())
+            && started(notice)
             && notice.getEndTime() != null
             && notice.getEndTime().before(new Date());
+    }
+
+    private String displayStatusLabel(WaterOutageNotice entity, boolean pending, boolean expired) {
+        if (pending) {
+            return "待开始";
+        }
+        if (expired) {
+            return "待复水";
+        }
+        return statusLabel(entity.getStatus());
     }
 
     private long countAccounts(Long noticeId) {
@@ -835,7 +1165,8 @@ public class WaterOutageService {
         return switch (status == null ? "" : status) {
             case "DRAFT" -> "\u8349\u7a3f";
             case "ACTIVE" -> "\u751f\u6548\u4e2d";
-            case "RESTORED" -> "\u5df2\u901a\u6c34";
+            case "RESTORED" -> "已复水";
+            case "ARCHIVED" -> "已归档";
             case "VOID" -> "\u5df2\u4f5c\u5e9f";
             default -> status;
         };

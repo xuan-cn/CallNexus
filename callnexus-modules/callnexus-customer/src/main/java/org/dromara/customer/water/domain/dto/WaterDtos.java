@@ -122,6 +122,8 @@ public final class WaterDtos {
     public static class AccountByPhoneResult {
         private String phone;
         private String accountNo;
+        /** 同一手机号命中的全部户号，去重后保留查询顺序 */
+        private List<String> accountNos = new ArrayList<>();
     }
 
     @Data
@@ -206,6 +208,12 @@ public final class WaterDtos {
         private String announceBody;
         private List<String> warmTips = new ArrayList<>();
         private Boolean published;
+        /** 已复水时返回复水通知，hasOutage 为 false */
+        private Boolean restored;
+        private String restoredAt;
+        private String restoreAnnounceBody;
+        /** 已发布或已生效，但停水尚未开始 */
+        private Boolean upcoming;
     }
 
     @Data
@@ -296,6 +304,8 @@ public final class WaterDtos {
         private String content;
         private String operatedAt;
         private String operatorName;
+        /** 终止接口 complete_id */
+        private String operatorId;
     }
 
     @Data

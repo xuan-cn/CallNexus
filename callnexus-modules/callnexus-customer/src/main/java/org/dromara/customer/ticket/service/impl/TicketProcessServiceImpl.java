@@ -23,6 +23,11 @@ import org.dromara.customer.ticket.mapper.TicketProcessEventMapper;
 import org.dromara.customer.ticket.service.TicketApplicationService;
 import org.dromara.customer.ticket.service.TicketClaimService;
 import org.dromara.customer.ticket.service.TicketProcessService;
+import org.dromara.customer.form.domain.FormBusinessType;
+import org.dromara.customer.form.service.DynamicFormSubmissionService;
+import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
+import org.dromara.customer.ticket.support.InternalTicketDeptSupport;
+import org.dromara.customer.ticket.support.InternalTicketStageSupport;
 import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.domain.WaterTicketSecondaryOp;
@@ -62,8 +67,12 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private final WaterVisitPolicyService waterVisitPolicyService;
     private final TicketApplicationService ticketApplicationService;
     private final TicketClaimService ticketClaimService;
+    private final TicketUrgencyLevelService ticketUrgencyLevelService;
+    private final DynamicFormSubmissionService formSubmissionService;
     private final ApplicationEventPublisher eventPublisher;
     private final JdbcTemplate jdbcTemplate;
+    private final InternalTicketStageSupport stageSupport;
+    private final InternalTicketDeptSupport deptSupport;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -72,8 +81,13 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("缺少操作类型");
         }
         Ticket ticket = requireTicket(ticketId);
-        ticketClaimService.assertWritable(ticket);
         String action = request.getAction().trim().toUpperCase(Locale.ROOT);
+        if (isInternalAgentAction(ticket, action)) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可" + internalAgentActionName(action));
+            ticketClaimService.assertInternalAgentWritable(ticket);
+        } else {
+            ticketClaimService.assertWritable(ticket);
+        }
         return switch (action) {
             case "URGE" -> urge(ticket, request);
             case "RESEND" -> resend(ticket, request);
@@ -97,15 +111,22 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("缺少操作类型");
         }
         Ticket ticket = requireTicket(ticketId);
-        // Dept check before claim, so wrong-dept auto-claim does not mask the real error
-        assertInternalTicketOperable(ticket);
-        ticketClaimService.assertWritable(ticket);
         String action = request.getAction().trim().toUpperCase(Locale.ROOT);
         if ("ACCEPT".equals(action)) {
             action = "SIGN";
         }
         if (!TicketHandlePaths.INTERNAL_ACTIONS.contains(action)) {
             throw new ServiceException("不支持的内部节点操作: " + action);
+        }
+        // Dept check before claim, so wrong-dept auto-claim does not mask the real error
+        assertInternalNodeActor(ticket, action);
+        if ("CLOSE".equals(action)) {
+            ticketClaimService.assertInternalAgentWritable(ticket);
+        } else if ("FOLLOW".equals(action) && deptSupport.matchesCreateDepartment(ticket)
+            && !deptSupport.matchesAssignDepartment(ticket) && !LoginHelper.isSuperAdmin()) {
+            ticketClaimService.assertInternalAgentWritable(ticket);
+        } else {
+            ticketClaimService.assertWritable(ticket);
         }
         String current = TicketHandlePaths.normalizeInternalNode(
             blankTo(ticket.getCurrentNodeName(), TicketHandlePaths.NODE_PENDING_SIGN));
@@ -123,6 +144,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 title = "签收";
                 ticket.setTicketStatus(TicketStatus.PROCESSING);
                 ticket.setSignPerson(operatorDisplayName());
+                ticket.setSignPhone(stageSupport.operatorPhone());
                 ticket.setSignTime(new Date());
             }
             case "DISPATCH" -> {
@@ -138,44 +160,53 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     : String.valueOf(request.getHandlerUserId());
                 if (request.getHandlerUserId() != null) {
                     ticket.setInternalHandlerId(request.getHandlerUserId());
+                    if (!StringUtils.hasText(request.getResponsiblePhone())) {
+                        ticket.setResponsiblePhone(stageSupport.phoneOf(request.getHandlerUserId()));
+                    }
                 }
                 ticket.setInternalHandlerName(handlerName);
-                ticket.setAssignTime(new Date());
+                Date assignAt = new Date();
+                ticket.setAssignTime(assignAt);
                 if (StringUtils.hasText(request.getResponsiblePhone())) {
                     ticket.setResponsiblePhone(request.getResponsiblePhone().trim());
                 }
+                if (!StringUtils.hasText(ticket.getResponsiblePhone())) {
+                    throw new ServiceException("请填写责任人联系电话");
+                }
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
-                }
-                Date expectedAt = parseInternalDateTime(request.getExpectedArrivalAt());
-                if (expectedAt == null && !Boolean.TRUE.equals(ticket.getSkipArrival())) {
-                    // 样例规则：预计进场默认发单/派工 +1 小时
-                    expectedAt = Date.from(LocalDateTime.now().plusHours(1).atZone(ZoneId.systemDefault()).toInstant());
-                }
-                if (expectedAt != null) {
+                    ticket.setExpectedArrivalAt(null);
+                    ticket.setExpectedArrivalSystemAt(null);
+                    ticket.setArrivalOnTime("无需进场");
+                } else {
+                    ticket.setSkipArrival(false);
+                    // 派工后 1 小时内进场，超时记未及时
+                    Date expectedAt = Date.from(assignAt.toInstant().plusSeconds(3600));
                     ticket.setExpectedArrivalAt(expectedAt);
-                    ticket.setExpectedArrivalSystemAt(new Date());
+                    ticket.setExpectedArrivalSystemAt(assignAt);
+                    ticket.setArrivalOnTime(null);
                 }
                 next = TicketHandlePaths.NODE_DISPATCHED;
                 title = "派工";
                 extra.put("handlerUserId", request.getHandlerUserId());
                 extra.put("handlerUserName", handlerName);
+                extra.put("responsiblePhone", ticket.getResponsiblePhone());
                 extra.put("skipArrival", Boolean.TRUE.equals(ticket.getSkipArrival()));
             }
             case "ARRIVE" -> {
                 if (!TicketHandlePaths.NODE_DISPATCHED.equals(current)
-                    && !TicketHandlePaths.NODE_ARRIVED.equals(current)
-                    && !TicketHandlePaths.NODE_PROCESSING.equals(current)) {
+                    && !TicketHandlePaths.NODE_ARRIVED.equals(current)) {
                     throw new ServiceException("当前节点「" + current + "」不可登记进场");
                 }
+                ticket.setArrivePerson(operatorDisplayName());
+                ticket.setArrivePhone(stageSupport.operatorPhone());
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
                     ticket.setArrivalNote(StringUtils.hasText(request.getArrivalNote())
                         ? request.getArrivalNote().trim()
                         : (StringUtils.hasText(request.getContent()) ? request.getContent().trim() : "无需进场"));
-                    next = TicketHandlePaths.NODE_PROCESSING.equals(current)
-                        ? TicketHandlePaths.NODE_PROCESSING
-                        : TicketHandlePaths.NODE_ARRIVED;
+                    ticket.setArrivalOnTime("无需进场");
+                    next = TicketHandlePaths.NODE_ARRIVED;
                     title = "无需进场";
                     extra.put("skipArrival", true);
                 } else {
@@ -183,27 +214,28 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     if (arrivalAt == null) {
                         throw new ServiceException("请填写实际进场时间");
                     }
+                    String arrivalAttachments = request.getArrivalAttachments() == null
+                        ? "" : request.getArrivalAttachments().trim();
+                    if (!InternalTicketStageSupport.hasAttachments(arrivalAttachments)) {
+                        throw new ServiceException("请上传抵达目的地照片");
+                    }
                     String arrivalNote = StringUtils.hasText(request.getArrivalNote())
                         ? request.getArrivalNote().trim()
                         : (StringUtils.hasText(request.getContent()) ? request.getContent().trim() : "");
                     ticket.setSkipArrival(false);
                     ticket.setArrivalAt(arrivalAt);
                     ticket.setActualArrivalSystemAt(new Date());
+                    ticket.setArrivalAttachments(arrivalAttachments);
                     if (StringUtils.hasText(arrivalNote)) {
                         ticket.setArrivalNote(arrivalNote);
                     }
-                    if (request.getArrivalAttachments() != null) {
-                        ticket.setArrivalAttachments(request.getArrivalAttachments().trim());
-                    }
-                    next = TicketHandlePaths.NODE_PROCESSING.equals(current)
-                        ? TicketHandlePaths.NODE_PROCESSING
-                        : TicketHandlePaths.NODE_ARRIVED;
+                    ticket.setArrivalOnTime(inferArrivalOnTime(ticket));
+                    next = TicketHandlePaths.NODE_ARRIVED;
                     title = "进场";
                     extra.put("arrivalAt", request.getArrivalAt());
-                    if (StringUtils.hasText(ticket.getArrivalAttachments())) {
-                        extra.put("attachments", ticket.getArrivalAttachments().trim());
-                        extra.put("hasAttachments", true);
-                    }
+                    extra.put("arrivalOnTime", ticket.getArrivalOnTime());
+                    extra.put("attachments", ticket.getArrivalAttachments());
+                    extra.put("hasAttachments", true);
                 }
             }
             case "PROCESS" -> {
@@ -220,12 +252,22 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 if (!StringUtils.hasText(result) && !StringUtils.hasText(ticket.getHandleMeasure())) {
                     throw new ServiceException("请填写处理措施或处理情况");
                 }
+                String processAttachments = request.getHandleAttachments() == null
+                    ? blankTo(ticket.getHandleAttachments(), "")
+                    : request.getHandleAttachments().trim();
+                if (!Boolean.TRUE.equals(ticket.getSkipArrival())
+                    && !InternalTicketStageSupport.hasAttachments(processAttachments)) {
+                    throw new ServiceException("请上传处理中工作照片");
+                }
                 if (StringUtils.hasText(result)) {
                     ticket.setHandleResult(result);
                 }
-                if (request.getHandleAttachments() != null) {
-                    ticket.setHandleAttachments(request.getHandleAttachments().trim());
+                ticket.setHandleAttachments(processAttachments);
+                if (ticket.getProcessAt() == null) {
+                    ticket.setProcessAt(new Date());
                 }
+                ticket.setProcessPerson(operatorDisplayName());
+                ticket.setProcessPhone(stageSupport.operatorPhone());
                 next = TicketHandlePaths.NODE_PROCESSING;
                 title = "处理中";
                 if (StringUtils.hasText(ticket.getHandleAttachments())) {
@@ -233,50 +275,63 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     extra.put("hasAttachments", true);
                 }
             }
-            case "REPORT" -> {
+            case "COMPLETE" -> {
                 if (!TicketHandlePaths.NODE_PROCESSING.equals(current)
-                    && !TicketHandlePaths.NODE_REPORTED.equals(current)
-                    && !TicketHandlePaths.NODE_ARRIVED.equals(current)
-                    && !TicketHandlePaths.NODE_DISPATCHED.equals(current)) {
-                    throw new ServiceException("当前节点「" + current + "」不可上报");
+                    && !TicketHandlePaths.NODE_COMPLETED.equals(current)) {
+                    throw new ServiceException("当前节点「" + current + "」不可登记处理完毕");
                 }
-                if (Boolean.TRUE.equals(request.getSkipArrival())) {
-                    ticket.setSkipArrival(true);
+                String completeAttachments = request.getCompleteAttachments() == null
+                    ? blankTo(ticket.getCompleteAttachments(), "")
+                    : request.getCompleteAttachments().trim();
+                if (!Boolean.TRUE.equals(ticket.getSkipArrival())
+                    && !InternalTicketStageSupport.hasAttachments(completeAttachments)) {
+                    throw new ServiceException("请上传处理完毕照片");
                 }
-                String cause = StringUtils.hasText(request.getEventCause())
-                    ? request.getEventCause().trim() : blankTo(ticket.getEventCause(), "");
-                String measure = StringUtils.hasText(request.getHandleMeasure())
-                    ? request.getHandleMeasure().trim() : blankTo(ticket.getHandleMeasure(), "");
-                String report = StringUtils.hasText(request.getHandleResult())
-                    ? request.getHandleResult().trim()
-                    : blankTo(ticket.getHandleResult(), "");
-                if (!StringUtils.hasText(report) && StringUtils.hasText(request.getContent())) {
-                    report = request.getContent().trim();
+                String completeNote = StringUtils.hasText(request.getCompleteNote())
+                    ? request.getCompleteNote().trim()
+                    : (StringUtils.hasText(request.getContent()) ? request.getContent().trim() : "");
+                ticket.setCompleteAttachments(completeAttachments);
+                if (StringUtils.hasText(completeNote)) {
+                    ticket.setCompleteNote(completeNote);
                 }
-                if (!StringUtils.hasText(cause)) {
-                    throw new ServiceException("请填写事件原因");
+                if (ticket.getCompleteAt() == null) {
+                    ticket.setCompleteAt(new Date());
                 }
-                if (!StringUtils.hasText(measure)) {
-                    throw new ServiceException("请填写处理措施");
-                }
-                if (!StringUtils.hasText(report)) {
-                    throw new ServiceException("请填写处理结果");
-                }
-                ticket.setEventCause(cause);
-                ticket.setHandleMeasure(measure);
-                ticket.setHandleResult(report);
-                ticket.setReportTime(new Date());
-                ticket.setReporterName(operatorDisplayName());
-                if (request.getHandleAttachments() != null) {
-                    ticket.setHandleAttachments(request.getHandleAttachments().trim());
-                }
-                next = TicketHandlePaths.NODE_REPORTED;
-                title = "上报";
-                if (StringUtils.hasText(ticket.getHandleAttachments())) {
-                    extra.put("attachments", ticket.getHandleAttachments().trim());
+                ticket.setCompletePerson(operatorDisplayName());
+                ticket.setCompletePhone(stageSupport.operatorPhone());
+                next = TicketHandlePaths.NODE_COMPLETED;
+                title = "处理完毕";
+                if (StringUtils.hasText(ticket.getCompleteAttachments())) {
+                    extra.put("attachments", ticket.getCompleteAttachments().trim());
                     extra.put("hasAttachments", true);
                 }
-                extra.put("skipArrival", Boolean.TRUE.equals(ticket.getSkipArrival()));
+            }
+            case "REPORT" -> {
+                if (!TicketHandlePaths.NODE_COMPLETED.equals(current)
+                    && !TicketHandlePaths.NODE_REPORTED.equals(current)) {
+                    throw new ServiceException("请先完成「处理完毕」后再上报");
+                }
+                String summary = StringUtils.hasText(request.getReportSummary())
+                    ? request.getReportSummary().trim()
+                    : (StringUtils.hasText(request.getContent()) ? request.getContent().trim()
+                        : blankTo(ticket.getReportSummary(), ""));
+                if (!StringUtils.hasText(summary)) {
+                    throw new ServiceException("请填写本次工单处理总结");
+                }
+                String cause = StringUtils.hasText(request.getEventCause())
+                    ? request.getEventCause().trim() : blankTo(ticket.getEventCause(), summary);
+                String measure = StringUtils.hasText(request.getHandleMeasure())
+                    ? request.getHandleMeasure().trim() : blankTo(ticket.getHandleMeasure(), summary);
+                ticket.setReportSummary(summary);
+                ticket.setEventCause(cause);
+                ticket.setHandleMeasure(measure);
+                ticket.setHandleResult(summary);
+                ticket.setReportTime(new Date());
+                ticket.setReporterName(operatorDisplayName());
+                ticket.setReportPhone(stageSupport.operatorPhone());
+                next = TicketHandlePaths.NODE_REPORTED;
+                title = "上报";
+                extra.put("reportSummary", summary);
             }
             case "FOLLOW" -> {
                 String followContent = StringUtils.hasText(request.getContent())
@@ -306,16 +361,14 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 return ticketApplicationService.get(ticket.getId());
             }
             case "CLOSE" -> {
-                if (!TicketHandlePaths.NODE_REPORTED.equals(current)
-                    && !TicketHandlePaths.NODE_PROCESSING.equals(current)) {
-                    throw new ServiceException("仅「上报」或「处理中」可办结");
+                if (!TicketHandlePaths.NODE_REPORTED.equals(current)) {
+                    throw new ServiceException("请先上报处理总结后再办结");
                 }
-                if (!StringUtils.hasText(ticket.getEventCause())
-                    || !StringUtils.hasText(ticket.getHandleMeasure())
-                    || !StringUtils.hasText(ticket.getHandleResult())) {
-                    throw new ServiceException("请先完成上报（事件原因/处理措施/处理结果）后再办结");
+                if (!StringUtils.hasText(ticket.getReportSummary())
+                    && !StringUtils.hasText(ticket.getHandleResult())) {
+                    throw new ServiceException("请先上报本次工单处理总结后再办结");
                 }
-                assertInternalCloseActor(ticket, request, extra);
+                extra.put("closeBy", "AGENT_DEPT");
                 assertInternalVisitBeforeClose(ticket);
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
@@ -331,6 +384,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 ticket.setResolvedAt(new Date());
                 ticket.setClosedAt(new Date());
                 ticket.setCloserName(operatorDisplayName());
+                ticket.setCloserPhone(stageSupport.operatorPhone());
             }
             default -> throw new ServiceException("不支持的内部节点操作: " + action);
         }
@@ -347,8 +401,14 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         if ("ARRIVE".equals(action) && StringUtils.hasText(ticket.getArrivalNote())) {
             content = ticket.getArrivalNote();
         }
-        if (("PROCESS".equals(action) || "REPORT".equals(action)) && StringUtils.hasText(ticket.getHandleResult())) {
+        if ("PROCESS".equals(action) && StringUtils.hasText(ticket.getHandleResult())) {
             content = ticket.getHandleResult();
+        }
+        if ("COMPLETE".equals(action) && StringUtils.hasText(ticket.getCompleteNote())) {
+            content = ticket.getCompleteNote();
+        }
+        if ("REPORT".equals(action) && StringUtils.hasText(ticket.getReportSummary())) {
+            content = ticket.getReportSummary();
         }
         if ("CLOSE".equals(action)) {
             eventPublisher.publishEvent(new TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
@@ -374,7 +434,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             ));
         }
         // 上报/处理中/办结到达策略触发节点后，按同一套回访条件分流人工/智能体
-        if ("REPORT".equals(action) || "PROCESS".equals(action) || "CLOSE".equals(action)) {
+        if ("REPORT".equals(action) || "PROCESS".equals(action) || "COMPLETE".equals(action) || "CLOSE".equals(action)) {
             maybeApplyInternalVisitPolicy(ticket);
         }
         return ticketApplicationService.get(ticket.getId());
@@ -467,45 +527,35 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             ticket.setMisjudgedFlag("没有误判");
         }
 
-        String arrivalOnTime = StringUtils.hasText(request.getArrivalOnTime())
-            ? request.getArrivalOnTime().trim() : "";
-        if (!StringUtils.hasText(arrivalOnTime)) {
-            if (skipArrival) {
-                arrivalOnTime = "无需进场";
-            } else {
-                arrivalOnTime = inferArrivalOnTime(ticket);
-            }
+        String arrivalOnTime;
+        if (skipArrival) {
+            arrivalOnTime = "无需进场";
+        } else if (StringUtils.hasText(ticket.getArrivalOnTime())
+            && !"无需进场".equals(ticket.getArrivalOnTime())) {
+            arrivalOnTime = ticket.getArrivalOnTime();
+        } else {
+            arrivalOnTime = inferArrivalOnTime(ticket);
         }
         ticket.setArrivalOnTime(arrivalOnTime);
 
-        String overtime = StringUtils.hasText(request.getOvertime())
-            ? request.getOvertime().trim() : "";
-        if (!StringUtils.hasText(overtime)) {
-            overtime = inferOvertime(ticket);
-        }
-        ticket.setOvertimeFlag(overtime);
+        ticket.setOvertimeFlag(inferOvertime(ticket));
     }
 
     private String inferArrivalOnTime(Ticket ticket) {
-        if (ticket.getExpectedArrivalAt() == null || ticket.getArrivalAt() == null) {
-            return "及时";
-        }
-        return ticket.getArrivalAt().after(ticket.getExpectedArrivalAt()) ? "未及时" : "及时";
+        return stageSupport.inferArrivalOnTime(ticket);
     }
 
     private String inferOvertime(Ticket ticket) {
-        Date reportAt = ticket.getReportTime() != null ? ticket.getReportTime() : new Date();
-        Date dueAt = ticket.getDueAt();
-        if (dueAt != null) {
-            return reportAt.after(dueAt) ? "超时" : "未超时";
+        if (Boolean.TRUE.equals(ticket.getSkipArrival())) {
+            return "未超时";
         }
-        Integer limit = ticket.getResolutionLimitMinutes();
-        Date created = ticket.getCreateTime();
-        if (limit != null && limit > 0 && created != null) {
-            Date deadline = Date.from(created.toInstant().plusSeconds(limit * 60L));
-            return reportAt.after(deadline) ? "超时" : "未超时";
+        Date start = ticket.getDispatchAt() != null ? ticket.getDispatchAt() : ticket.getCreateTime();
+        Date arrival = ticket.getArrivalAt();
+        if (start == null || arrival == null) {
+            return "未超时";
         }
-        return "未超时";
+        long minutes = Math.max(0L, (arrival.getTime() - start.getTime()) / 60000L);
+        return minutes > 60 ? "超时" : "未超时";
     }
 
     private String buildInternalCloseContent(Ticket ticket) {
@@ -566,6 +616,16 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private void assertInternalTicketOperable(Ticket ticket) {
+        assertInternalTicketActive(ticket);
+        if (LoginHelper.isSuperAdmin()) {
+            return;
+        }
+        if (!deptSupport.matchesAssignDepartment(ticket)) {
+            throw new ServiceException("仅转办部门人员可办理内部工单中间环节");
+        }
+    }
+
+    private void assertInternalTicketActive(Ticket ticket) {
         if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
             || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
             throw new ServiceException("仅内部工单支持节点推进；管网管理部请走二级推送");
@@ -580,43 +640,60 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         if (TicketHandlePaths.NODE_CLOSED.equals(blankTo(ticket.getCurrentNodeName(), ""))) {
             throw new ServiceException("工单已办结");
         }
+    }
+
+    private void assertInternalNodeActor(Ticket ticket, String action) {
+        assertInternalTicketActive(ticket);
         if (LoginHelper.isSuperAdmin()) {
             return;
         }
-        if (!matchesAssignDepartment(ticket)) {
-            throw new ServiceException("仅转办部门人员可操作内部工单");
+        if ("CLOSE".equals(action)) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可办结");
+            return;
+        }
+        if ("FOLLOW".equals(action)) {
+            if (deptSupport.matchesAssignDepartment(ticket) || deptSupport.matchesCreateDepartment(ticket)) {
+                return;
+            }
+            throw new ServiceException("仅坐席部门或转办部门可跟进内部工单");
+        }
+        if (!deptSupport.matchesAssignDepartment(ticket)) {
+            throw new ServiceException("仅转办部门人员可办理签收、派工、进场、处理和上报");
         }
     }
 
-    /**
-     * Close actor: assigned handler preferred; same-dept may proxy with 代办说明 in remark.
-     * Assign-dept gate already done by {@link #assertInternalTicketOperable}.
-     */
-    private void assertInternalCloseActor(Ticket ticket, TicketInternalNodeRequest request, Map<String, Object> extra) {
+    private void assertInternalCreateDepartment(Ticket ticket, String message) {
+        if (!deptSupport.isInternalOperableTicket(ticket)) {
+            return;
+        }
         if (LoginHelper.isSuperAdmin()) {
-            extra.put("closeBy", "ADMIN");
             return;
         }
-        Long userId = LoginHelper.getUserId();
-        Long handlerId = ticket.getInternalHandlerId();
-        if (handlerId == null) {
-            // Not dispatched yet — assign-dept staff may still close after report path
-            extra.put("closeBy", "DEPT");
-            return;
+        if (!deptSupport.matchesCreateDepartment(ticket)) {
+            throw new ServiceException(message);
         }
-        if (userId != null && userId.equals(handlerId)) {
-            extra.put("closeBy", "HANDLER");
-            return;
+    }
+
+    private boolean isInternalAgentAction(Ticket ticket, String action) {
+        if (!deptSupport.isInternalOperableTicket(ticket)) {
+            return false;
         }
-        String remark = request != null ? blankTo(request.getRemark(), "").trim() : "";
-        if (!StringUtils.hasText(remark)) {
-            String who = blankTo(ticket.getInternalHandlerName(), "派工责任人");
-            throw new ServiceException("办结主责为「" + who + "」；代办请在备注中填写代办说明");
-        }
-        extra.put("closeBy", "PROXY");
-        extra.put("proxyRemark", remark);
-        extra.put("handlerUserId", String.valueOf(handlerId));
-        extra.put("handlerUserName", blankTo(ticket.getInternalHandlerName(), ""));
+        return "URGE".equals(action) || "RESEND".equals(action) || "TERMINATE".equals(action)
+            || "REDISPATCH".equals(action) || "EDIT".equals(action)
+            || "VISIT".equals(action) || "SATISFACTION".equals(action);
+    }
+
+    private static String internalAgentActionName(String action) {
+        return switch (action) {
+            case "URGE" -> "催办";
+            case "RESEND" -> "重发";
+            case "TERMINATE" -> "终止";
+            case "REDISPATCH" -> "重新派发";
+            case "EDIT" -> "修改受理信息";
+            case "VISIT" -> "回访分流";
+            case "SATISFACTION" -> "登记满意度";
+            default -> "操作";
+        };
     }
 
     /**
@@ -800,27 +877,42 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private TicketResponse urge(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
         String content = requireContent(request.getContent(), "请填写催办说明（用户再次来电催进度）");
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("管网二级工单无催办接口，填错请终止后重发");
+        }
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可催办");
             assertInternalSecondaryOp(ticket);
             ticket.setUrgedFlag("是");
             ticketMapper.updateById(ticket);
             Map<String, Object> extra = secondaryExtra(request, null, null);
             extra.put("scope", "INTERNAL");
+            String urgedDept = firstNonBlank(request.getSuggestedDeptName(), ticket.getAssignDeptName());
+            if (StringUtils.hasText(urgedDept)) {
+                extra.put("urgedDeptName", urgedDept.trim());
+            }
+            if (StringUtils.hasText(request.getSuggestedDeptCode())) {
+                extra.put("urgedDeptCode", request.getSuggestedDeptCode().trim());
+            }
+            if (StringUtils.hasText(request.getAttachments())) {
+                extra.put("attachments", request.getAttachments().trim());
+            }
             appendEvent(ticket, "URGE", "催办", content, extra);
             return ticketApplicationService.get(ticket.getId());
         }
-        assertInProgressFormal(ticket);
-        Map<String, Object> extra = secondaryExtra(request, null, null);
-        appendEvent(ticket, "URGE", "催办", content, extra);
-        syncDispatchFlag(ticket, "URGE", content);
-        saveSecondaryOp(ticket, "URGE", request, content, null, null);
-        return ticketApplicationService.get(ticket.getId());
+        throw new ServiceException("管网二级工单无催办接口，填错请终止后重发");
     }
 
     private TicketResponse resend(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
         String content = requireContent(request.getContent(), "请填写重发说明（办理不正确，原流程保留，子表补充）");
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("管网二级工单无重发补充接口，请先终止再重发");
+        }
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可重发");
             assertInternalSecondaryOp(ticket);
             String prevNode = blankTo(ticket.getCurrentNodeName(), "");
             Map<String, Object> extra = secondaryExtra(request, null, null);
@@ -854,26 +946,19 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             }
             return ticketApplicationService.get(ticket.getId());
         }
-        assertInProgressFormal(ticket);
-        Map<String, Object> extra = secondaryExtra(request, null, null);
-        if (StringUtils.hasText(request.getSuggestedDeptName())) {
-            extra.put("suggestedDeptName", request.getSuggestedDeptName().trim());
-        }
-        if (StringUtils.hasText(request.getSuggestedDeptCode())) {
-            extra.put("suggestedDeptCode", request.getSuggestedDeptCode().trim());
-        }
-        appendEvent(ticket, "RESEND", "重发", content, extra);
-        syncDispatchFlag(ticket, "RESEND", content);
-        saveSecondaryOp(ticket, "RESEND", request, content, null, null);
-        return ticketApplicationService.get(ticket.getId());
+        throw new ServiceException("管网二级工单无重发补充接口，请先终止再重发");
     }
 
     private TicketResponse terminate(Ticket ticket, TicketProcessActionRequest request) {
         if (ticket.getTicketStatus() == TicketStatus.CLOSED) {
             throw new ServiceException("已关闭工单不可终止");
         }
-        String content = requireContent(request.getContent(), "请填写终止原因（需用户明确不需要再处理）");
+        String content = requireContent(request.getContent(),
+            TicketHandlePaths.isInternal(ticket.getHandlePath())
+                ? "请填写终止原因（需用户明确不需要再处理）"
+                : "请填写终止原因（填错或不再办理）");
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可终止");
             assertInternalSecondaryOp(ticket);
             Map<String, Object> extra = secondaryExtra(request, null, null);
             extra.put("scope", "INTERNAL");
@@ -896,9 +981,13 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         appendEvent(ticket, "TERMINATE", "终止工单", content, extra);
         syncDispatchFlag(ticket, "TERMINATE", content);
         saveSecondaryOp(ticket, "TERMINATE", request, content, null, null);
+        ticket.setTerminatedFlag("是");
         ticket.setTicketStatus(TicketStatus.CLOSED);
         ticket.setClosedAt(new Date());
+        ticket.setCloserName(operatorDisplayName());
         ticket.setProcessStatus("termination");
+        ticket.setCurrentNodeCode("TERMINATE");
+        ticket.setCurrentNodeName("终止");
         ticketMapper.updateById(ticket);
         return ticketApplicationService.get(ticket.getId());
     }
@@ -930,6 +1019,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         String content = firstNonBlank(request.getContent(), "终止后重新派发");
         Map<String, Object> extra = secondaryExtra(request, null, null);
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可重新派发");
             extra.put("scope", "INTERNAL");
             resetInternalAfterTerminate(ticket);
             appendEvent(ticket, "REDISPATCH", "重新派发", content, extra);
@@ -990,6 +1080,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             .set(Ticket::getCurrentNodeCode, "PENDING_SIGN")
             .set(Ticket::getCurrentNodeName, TicketHandlePaths.NODE_PENDING_SIGN)
             .set(Ticket::getSignPerson, null)
+            .set(Ticket::getSignPhone, null)
             .set(Ticket::getSignTime, null)
             .set(Ticket::getAssignTime, null)
             .set(Ticket::getInternalHandlerId, null)
@@ -1001,13 +1092,30 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             .set(Ticket::getActualArrivalSystemAt, null)
             .set(Ticket::getArrivalNote, null)
             .set(Ticket::getArrivalAttachments, null)
+            .set(Ticket::getArrivePerson, null)
+            .set(Ticket::getArrivePhone, null)
             .set(Ticket::getSkipArrival, false)
+            .set(Ticket::getArrivalOnTime, null)
+            .set(Ticket::getProcessAt, null)
+            .set(Ticket::getProcessPerson, null)
+            .set(Ticket::getProcessPhone, null)
+            .set(Ticket::getCompleteAt, null)
+            .set(Ticket::getCompletePerson, null)
+            .set(Ticket::getCompletePhone, null)
+            .set(Ticket::getCompleteNote, null)
+            .set(Ticket::getCompleteAttachments, null)
             .set(Ticket::getEventCause, null)
             .set(Ticket::getHandleMeasure, null)
             .set(Ticket::getHandleResult, null)
             .set(Ticket::getHandleAttachments, null)
             .set(Ticket::getReportTime, null)
             .set(Ticket::getReporterName, null)
+            .set(Ticket::getReportPhone, null)
+            .set(Ticket::getReportSummary, null)
+            .set(Ticket::getCloserPhone, null)
+            .set(Ticket::getDispatchPerson, stageSupport.operatorName())
+            .set(Ticket::getDispatchPhone, stageSupport.operatorPhone())
+            .set(Ticket::getDispatchAt, new Date())
             .set(Ticket::getVisitMode, "NONE")
             .set(Ticket::getVisitStatus, "NONE")
             .set(Ticket::getClaimUserId, null)
@@ -1113,30 +1221,11 @@ public class TicketProcessServiceImpl implements TicketProcessService {
 
     private TicketResponse follow(Ticket ticket, TicketProcessActionRequest request) {
         assertActive(ticket);
-        String content = requireContent(request.getContent(), "请填写新诉求内容");
-        String category = blankTo(request.getBizCategory(), ticket.getBizCategory());
-        String topic = blankTo(request.getBizTopic(), ticket.getBizTopic());
-        Map<String, Object> extra = secondaryExtra(request, category, topic);
-        appendEvent(ticket, "FOLLOW", "跟进·新诉求", content, extra);
-        // 跟进可补充主单诉求描述，不改办理环节
-        if (StringUtils.hasText(request.getBizCategory())) {
-            ticket.setBizCategory(request.getBizCategory().trim());
+        if (TicketHandlePaths.isInternal(ticket.getHandlePath())
+            && !TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            return followInternal(ticket, request);
         }
-        if (StringUtils.hasText(request.getBizTopic())) {
-            ticket.setBizTopic(request.getBizTopic().trim());
-        }
-        if (StringUtils.hasText(request.getDistrict())) {
-            ticket.setDistrict(request.getDistrict().trim());
-        }
-        if (StringUtils.hasText(request.getCallReason())) {
-            ticket.setCallReason(request.getCallReason().trim());
-        } else if (StringUtils.hasText(content)) {
-            String prev = blankTo(ticket.getCallReason(), "");
-            ticket.setCallReason(prev.isEmpty() ? content : prev + "\n【再来电诉求】" + content);
-        }
-        ticketMapper.updateById(ticket);
-        saveSecondaryOp(ticket, "FOLLOW", request, content, category, topic);
-        return ticketApplicationService.get(ticket.getId());
+        throw new ServiceException("管网二级工单无跟进接口，填错请终止后重发");
     }
 
     private void assertInProgressFormal(Ticket ticket) {
@@ -1216,6 +1305,10 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             payload.setContent(content);
             payload.setOperatedAt(LocalDateTime.now().format(TS));
             payload.setOperatorName(operatorDisplayName());
+            Long operatorId = safeOperatorId();
+            if (operatorId != null) {
+                payload.setOperatorId(String.valueOf(operatorId));
+            }
             WaterDtos.TicketSecondaryOpResult result = waterIntegrationService.pushSecondaryOp(payload);
             if (!Boolean.TRUE.equals(result.getAccepted())) {
                 throw new ServiceException(firstNonBlank(result.getMessage(), "二级系统未受理" + secondaryOpLabel(opType)));
@@ -1311,6 +1404,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private TicketResponse visitMode(Ticket ticket, TicketProcessActionRequest request) {
+        assertInternalCreateDepartment(ticket, "仅坐席部门可回访分流");
         assertFormalReportedForVisit(ticket);
         String mode = blankTo(request.getVisitMode(), "").toUpperCase(Locale.ROOT);
         if (!List.of("NONE", "MANUAL", "AI").contains(mode)) {
@@ -1370,6 +1464,15 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             case "bizCategory" -> "业务类别";
             case "bizTopic" -> "二级主题";
             case "callReason" -> "问题描述";
+            case "callerNumber" -> "来电号码";
+            case "accountNo" -> "户号";
+            case "district" -> "所属区域";
+            case "contactName" -> "联系人";
+            case "contactPhone" -> "联系电话";
+            case "address" -> "联系地址";
+            case "communityName" -> "小区名称";
+            case "callSource" -> "工单来源";
+            case "urgencyLevelId", "urgencyName" -> "紧急程度";
             default -> field;
         };
     }
@@ -1391,6 +1494,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private TicketResponse satisfaction(Ticket ticket, TicketProcessActionRequest request) {
+        assertInternalCreateDepartment(ticket, "仅坐席部门可登记满意度");
         assertFormalReportedForVisit(ticket);
         if (!StringUtils.hasText(request.getSatisfaction()) && !StringUtils.hasText(request.getCustomerOpinion())) {
             throw new ServiceException("请填写满意度或客户意见");
@@ -1419,29 +1523,320 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         return ticketApplicationService.get(ticket.getId());
     }
 
+    private TicketResponse followInternal(Ticket ticket, TicketProcessActionRequest request) {
+        assertInternalNodeActor(ticket, "FOLLOW");
+        String content = requireContent(request.getContent(), "请填写跟进内容");
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("action", "FOLLOW");
+        extra.put("fromNode", TicketHandlePaths.normalizeInternalNode(blankTo(ticket.getCurrentNodeName(), "")));
+        String deptName = blankTo(ticket.getAssignDeptName(), "");
+        try {
+            var user = LoginHelper.getLoginUser();
+            if (user != null && StringUtils.hasText(user.getDeptName())) {
+                deptName = user.getDeptName().trim();
+            }
+        } catch (Exception ignored) {
+            // keep assign dept
+        }
+        extra.put("deptName", deptName);
+        if (StringUtils.hasText(request.getAttachments())) {
+            extra.put("attachments", request.getAttachments().trim());
+        }
+        appendEvent(ticket, "INTERNAL_FOLLOW", "跟进", content, extra);
+        return ticketApplicationService.get(ticket.getId());
+    }
+
     private TicketResponse editContent(Ticket ticket, TicketProcessActionRequest request) {
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
+            || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
+            throw new ServiceException("当前仅内部工单支持修改受理信息");
+        }
+        assertInternalCreateDepartment(ticket, "仅坐席部门可修改受理信息");
+        assertInternalSecondaryOp(ticket);
+
         Map<String, Object> changes = new LinkedHashMap<>();
-        if (StringUtils.hasText(request.getBizCategory())) {
-            changes.put("bizCategory", request.getBizCategory().trim());
-            ticket.setBizCategory(request.getBizCategory().trim());
+        applyEditText(changes, "callerNumber", ticket.getCallerNumber(), request.getCallerNumber(), ticket::setCallerNumber);
+        applyEditText(changes, "accountNo", ticket.getAccountNo(), request.getAccountNo(), ticket::setAccountNo);
+        applyEditOption(changes, "district", ticket, ticket.getDistrict(), request.getDistrict(), "district", ticket::setDistrict);
+        applyEditOption(changes, "bizCategory", ticket, ticket.getBizCategory(), request.getBizCategory(), "bizCategory", ticket::setBizCategory);
+        applyEditOption(changes, "bizTopic", ticket, ticket.getBizTopic(), request.getBizTopic(), "bizTopic", ticket::setBizTopic);
+        applyEditText(changes, "callReason", ticket.getCallReason(), request.getCallReason(), ticket::setCallReason);
+        applyEditCallSource(changes, ticket, request.getCallSource());
+        if (StringUtils.hasText(request.getContactPhone())
+            && !StringUtils.hasText(request.getCallerNumber())) {
+            applyEditText(changes, "callerNumber", ticket.getCallerNumber(), request.getContactPhone(), ticket::setCallerNumber);
         }
-        if (StringUtils.hasText(request.getBizTopic())) {
-            changes.put("bizTopic", request.getBizTopic().trim());
-            ticket.setBizTopic(request.getBizTopic().trim());
+        if (request.getUrgencyLevelId() != null
+            && !request.getUrgencyLevelId().equals(ticket.getUrgencyLevelId())) {
+            ticketUrgencyLevelService.applyToTicket(ticket, request.getUrgencyLevelId());
+            changes.put("urgencyLevelId", request.getUrgencyLevelId());
+            changes.put("urgencyName", ticket.getUrgencyName());
         }
-        if (StringUtils.hasText(request.getCallReason())) {
-            changes.put("callReason", request.getCallReason().trim());
-            ticket.setCallReason(request.getCallReason().trim());
-        }
-        if (changes.isEmpty() && !StringUtils.hasText(request.getContent())) {
+
+        Map<String, Object> formData = new LinkedHashMap<>(
+            formSubmissionService.getFormData(FormBusinessType.TICKET, ticket.getId()));
+        boolean formChanged = syncEditFormFields(ticket, request, formData, changes);
+        formChanged |= normalizeExistingFormOptions(ticket, formData);
+        if (changes.isEmpty() && !formChanged && !StringUtils.hasText(request.getContent())) {
             throw new ServiceException("没有可修改的内容");
         }
         ticketMapper.updateById(ticket);
+        if (formChanged && ticket.getTemplateId() != null) {
+            formSubmissionService.validateAndSave(ticket.getTemplateId(), FormBusinessType.TICKET, ticket.getId(), formData);
+        }
         String changedLabels = changes.keySet().stream().map(this::editFieldLabel).reduce((a, b) -> a + "、" + b).orElse("");
         appendEvent(ticket, "EDIT", "修改工单内容",
             firstNonBlank(request.getContent(), StringUtils.hasText(changedLabels) ? "修改字段：" + changedLabels : "修改工单内容"),
             changes);
         return ticketApplicationService.get(ticket.getId());
+    }
+
+    private void applyEditText(Map<String, Object> changes, String key, String current, String incoming,
+                               java.util.function.Consumer<String> setter) {
+        if (incoming == null) {
+            return;
+        }
+        String next = incoming.trim();
+        String prev = current == null ? "" : current.trim();
+        if (next.equals(prev)) {
+            return;
+        }
+        setter.accept(next.isEmpty() ? null : next);
+        changes.put(key, next);
+    }
+
+    private void applyEditOption(Map<String, Object> changes, String key, Ticket ticket, String current, String incoming,
+                                 String kind, java.util.function.Consumer<String> setter) {
+        if (incoming == null) {
+            return;
+        }
+        String next = normalizeTicketOption(ticket, incoming.trim(), kind);
+        String prev = current == null ? "" : current.trim();
+        String prevNorm = normalizeTicketOption(ticket, prev, kind);
+        if (blankTo(next, "").equals(blankTo(prevNorm, "")) || blankTo(next, "").equals(prev)) {
+            return;
+        }
+        setter.accept(StringUtils.hasText(next) ? next : null);
+        changes.put(key, next);
+    }
+
+    private void applyEditCallSource(Map<String, Object> changes, Ticket ticket, String incoming) {
+        if (incoming == null) {
+            return;
+        }
+        String next = incoming.trim();
+        String prev = blankTo(ticket.getCallSource(), "");
+        if (next.equalsIgnoreCase(prev)) {
+            return;
+        }
+        ticket.setCallSource(next.isEmpty() ? null : next);
+        changes.put("callSource", next);
+    }
+
+    private boolean normalizeExistingFormOptions(Ticket ticket, Map<String, Object> formData) {
+        if (ticket.getTemplateId() == null || formData == null || formData.isEmpty()) {
+            return false;
+        }
+        String tenant = TenantHelper.getTenantId();
+        List<Map<String, Object>> fields = loadTemplateFields(ticket.getTemplateId(), tenant);
+        boolean changed = false;
+        for (Map<String, Object> field : fields) {
+            String fieldCode = String.valueOf(field.getOrDefault("field_code", "")).trim();
+            if (!StringUtils.hasText(fieldCode) || !formData.containsKey(fieldCode)) {
+                continue;
+            }
+            Object current = formData.get(fieldCode);
+            if (current == null) {
+                continue;
+            }
+            String prev = String.valueOf(current).trim();
+            if (!StringUtils.hasText(prev)) {
+                continue;
+            }
+            String next = normalizeFormOption(ticket.getTemplateId(), fieldCode, prev, fields);
+            if (!prev.equals(next)) {
+                formData.put(fieldCode, next);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private boolean syncEditFormFields(Ticket ticket, TicketProcessActionRequest request,
+                                       Map<String, Object> formData, Map<String, Object> changes) {
+        if (ticket.getTemplateId() == null) {
+            return false;
+        }
+        String tenant = TenantHelper.getTenantId();
+        TicketMapper.TicketBusinessFields mapping = StringUtils.hasText(tenant)
+            ? ticketMapper.selectTicketBusinessFields(tenant, ticket.getTemplateId())
+            : null;
+        List<Map<String, Object>> fields = loadTemplateFields(ticket.getTemplateId(), tenant);
+        boolean changed = false;
+        Long templateId = ticket.getTemplateId();
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.categoryField(),
+            new String[] {"bizCategory", "level1"}, new String[] {"工单类别", "工单类型", "业务类型"},
+            request.getBizCategory(), changes, "bizCategory");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.topicField(),
+            new String[] {"bizTopic", "level2"}, new String[] {"工单主题", "业务主题"},
+            request.getBizTopic(), changes, "bizTopic");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.regionField(),
+            new String[] {"district", "region"}, new String[] {"所属区域", "区域"},
+            request.getDistrict(), changes, "district");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.reasonField(),
+            new String[] {"callReason", "issueDescription"}, new String[] {"问题描述", "来电原因"},
+            request.getCallReason(), changes, "callReason");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.accountField(),
+            new String[] {"accountNo"}, new String[] {"户号"},
+            request.getAccountNo(), changes, "accountNo");
+        changed |= putMappedFormValue(templateId, formData, fields, mapping == null ? null : mapping.phoneField(),
+            new String[] {"contactPhone", "phone", "callerNumber"}, new String[] {"联系电话"},
+            firstNonBlank(request.getContactPhone(), request.getCallerNumber()), changes, "contactPhone");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"contactName", "customerName"}, new String[] {"联系人", "客户姓名"},
+            request.getContactName(), changes, "contactName");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"address", "contactAddress"}, new String[] {"联系地址", "地址"},
+            request.getAddress(), changes, "address");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"communityName", "community", "estateName"}, new String[] {"小区名称", "小区"},
+            request.getCommunityName(), changes, "communityName");
+        changed |= putMappedFormValue(templateId, formData, fields, null,
+            new String[] {"callSource", "sourceChannel", "ticketSource"}, new String[] {"工单来源", "来源"},
+            request.getCallSource(), changes, "callSource");
+        return changed;
+    }
+
+    private boolean putMappedFormValue(Long templateId, Map<String, Object> formData, List<Map<String, Object>> fields,
+                                       String mappedCode, String[] codes, String[] labels, String incoming,
+                                       Map<String, Object> changes, String changeKey) {
+        if (incoming == null) {
+            return false;
+        }
+        String fieldCode = resolveFormFieldCode(fields, mappedCode, codes, labels);
+        if (!StringUtils.hasText(fieldCode)) {
+            return false;
+        }
+        String next = normalizeFormOption(templateId, fieldCode, incoming.trim(), fields);
+        Object current = formData.get(fieldCode);
+        String prev = current == null ? "" : String.valueOf(current).trim();
+        if (next.equals(prev)) {
+            return false;
+        }
+        formData.put(fieldCode, next);
+        changes.putIfAbsent(changeKey, next);
+        return true;
+    }
+
+    private String resolveFormFieldCode(List<Map<String, Object>> fields, String mappedCode,
+                                        String[] codes, String[] labels) {
+        if (StringUtils.hasText(mappedCode)) {
+            return mappedCode.trim();
+        }
+        for (Map<String, Object> field : fields) {
+            String code = String.valueOf(field.getOrDefault("field_code", "")).trim();
+            String name = String.valueOf(field.getOrDefault("field_name", "")).trim();
+            for (String item : codes) {
+                if (item.equals(code)) {
+                    return code;
+                }
+            }
+            for (String label : labels) {
+                if (label.equals(name)) {
+                    return code;
+                }
+            }
+        }
+        return null;
+    }
+
+    private String normalizeTicketOption(Ticket ticket, String incoming, String kind) {
+        if (!StringUtils.hasText(incoming) || ticket.getTemplateId() == null) {
+            return incoming;
+        }
+        String tenant = TenantHelper.getTenantId();
+        TicketMapper.TicketBusinessFields mapping = StringUtils.hasText(tenant)
+            ? ticketMapper.selectTicketBusinessFields(tenant, ticket.getTemplateId())
+            : null;
+        List<Map<String, Object>> fields = loadTemplateFields(ticket.getTemplateId(), tenant);
+        String fieldCode = switch (kind) {
+            case "bizCategory" -> resolveFormFieldCode(fields, mapping == null ? null : mapping.categoryField(),
+                new String[] {"bizCategory", "level1"}, new String[] {"工单类别", "工单类型", "业务类型"});
+            case "bizTopic" -> resolveFormFieldCode(fields, mapping == null ? null : mapping.topicField(),
+                new String[] {"bizTopic", "level2"}, new String[] {"工单主题", "业务主题"});
+            case "district" -> resolveFormFieldCode(fields, mapping == null ? null : mapping.regionField(),
+                new String[] {"district", "region"}, new String[] {"所属区域", "区域"});
+            default -> null;
+        };
+        return normalizeFormOption(ticket.getTemplateId(), fieldCode, incoming.trim(), fields);
+    }
+
+    private String normalizeFormOption(Long templateId, String fieldCode, String incoming, List<Map<String, Object>> fields) {
+        if (templateId == null || !StringUtils.hasText(fieldCode) || !StringUtils.hasText(incoming)) {
+            return incoming;
+        }
+        boolean knownField = fields.stream().anyMatch(field ->
+            fieldCode.equals(String.valueOf(field.getOrDefault("field_code", "")).trim()));
+        if (!knownField) {
+            return incoming;
+        }
+        List<Map<String, Object>> options = jdbcTemplate.queryForList("""
+            SELECT o.option_value, o.option_label
+            FROM cc_form_field f
+            JOIN cc_form_field_option o ON o.field_id = f.id AND o.deleted = 0
+            WHERE f.template_id = ? AND f.field_code = ? AND f.deleted = 0
+            """, templateId, fieldCode);
+        for (Map<String, Object> option : options) {
+            String value = String.valueOf(option.getOrDefault("option_value", "")).trim();
+            String label = String.valueOf(option.getOrDefault("option_label", "")).trim();
+            if (incoming.equals(value) || incoming.equals(label) || districtAliasMatch(incoming, label)) {
+                return value;
+            }
+        }
+        return incoming;
+    }
+
+    private boolean districtAliasMatch(String incoming, String label) {
+        String left = districtAlias(incoming);
+        String right = districtAlias(label);
+        return StringUtils.hasText(left) && left.equals(right);
+    }
+
+    private String districtAlias(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
+        }
+        return switch (raw.trim()) {
+            case "eastDistrict", "east", "东区", "城东区" -> "城东区";
+            case "westDistrict", "west", "西区", "城西区" -> "城西区";
+            case "northDistrict", "north", "北区", "城北区" -> "城北区";
+            case "southDistrict", "southNewDistrict", "南区", "城南新区" -> "城南新区";
+            case "haihuNewDistrict", "海湖新区" -> "海湖新区";
+            case "economicDevelopmentZone", "经开区" -> "经开区";
+            case "biotechPark", "生物园区" -> "生物园区";
+            case "equipmentPark", "装备园区" -> "装备园区";
+            case "duoba", "多巴" -> "多巴";
+            case "other", "其他" -> "其他";
+            default -> raw.trim();
+        };
+    }
+
+    private List<Map<String, Object>> loadTemplateFields(Long templateId, String tenant) {
+        if (templateId == null) {
+            return List.of();
+        }
+        if (StringUtils.hasText(tenant)) {
+            return jdbcTemplate.queryForList("""
+                SELECT field_code, field_name
+                FROM cc_form_field
+                WHERE tenant_id = ? AND template_id = ? AND deleted = 0
+                """, tenant, templateId);
+        }
+        return jdbcTemplate.queryForList("""
+            SELECT field_code, field_name
+            FROM cc_form_field
+            WHERE template_id = ? AND deleted = 0
+            """, templateId);
     }
 
     private void syncDispatchFlag(Ticket ticket, String action, String content) {

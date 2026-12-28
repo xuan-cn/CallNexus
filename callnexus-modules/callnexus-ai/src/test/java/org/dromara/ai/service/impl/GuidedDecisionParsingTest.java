@@ -56,8 +56,10 @@ class GuidedDecisionParsingTest {
     void stopsAfterOneCorrectionAndNeverRetriesTransportFailures() {
         var client = mock(ChatProvider.class);
         when(client.chat(any())).thenReturn(new ChatResult("{}", 1, 1));
-        assertThatThrownBy(() -> AiAgentApplicationServiceImpl.requestDecision(mapper, client, request, 1L))
-            .isInstanceOf(ServiceException.class);
+        var fallback = AiAgentApplicationServiceImpl.requestDecision(mapper, client, request, 1L);
+        assertThat(fallback.action().name()).isEqualTo("CHAT");
+        assertThat(fallback.capabilityId()).isNull();
+        assertThat(fallback.updates()).isEmpty();
         verify(client, times(2)).chat(any());
         var failed = mock(ChatProvider.class);
         when(failed.chat(any())).thenThrow(new ServiceException("offline"));

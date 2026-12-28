@@ -17,6 +17,8 @@ import java.util.Date;
 public class WaterOutageNotice extends TenantEntity {
     @TableId
     private Long id;
+    /** 按日编号，如 2026122401 */
+    private String noticeNo;
     /** PLANNED | TEMPORARY | ARREARS */
     private String templateCode;
     /** REPAIR_VALVE | BOOSTER_CLEAN */
@@ -39,8 +41,15 @@ public class WaterOutageNotice extends TenantEntity {
     private Date publishedAt;
     /** INTERNAL | EXTERNAL */
     private String visibility;
-    /** DRAFT | ACTIVE | RESTORED | VOID */
+    /** DRAFT | ACTIVE | RESTORED | ARCHIVED | VOID */
     private String status;
+    private Date restoredAt;
+    /** MANUAL | AUTO */
+    private String restoreMode;
+    private String restoreAnnounceBody;
+    /** NONE | UNPUBLISHED | PUBLISHED */
+    private String restorePublishStatus;
+    private Date restorePublishedAt;
     private String extraJson;
     private Integer accountCount;
     @Version

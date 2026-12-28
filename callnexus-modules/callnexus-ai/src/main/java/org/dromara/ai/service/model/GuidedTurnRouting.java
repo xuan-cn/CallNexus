@@ -15,6 +15,12 @@ public final class GuidedTurnRouting {
     private static final Pattern LIVE_QUERY = Pattern.compile(
         "(?:查(?:一下|一查|下)?|查询|看看|核查|核实).{0,12}(?:欠费|余额|账单|水费|停水|来水)"
             + "|(?:什么时候|几点|何时)(?:来水|恢复供水|恢复)|(?:欠了|还欠|欠费|水费)(?:多少|多少钱)");
+    private static final Pattern LEAK = Pattern.compile("漏水|渗水|爆管|跑水|水管.{0,5}(?:漏了|破了|爆了)");
+    private static final Pattern OTHER_REQUEST = Pattern.compile(
+        "余额|预存|用水量|用水记录|用水信息|多少吨|缴费记录|交费记录|欠费|账单|停水公告|用水明细|抄表记录|工单进度|投诉|转人工|人工服务");
+    private static final Pattern NO_WATER = Pattern.compile("没水|无水|停水|不出水");
+    private static final Pattern REQUIRES_PAYEE = Pattern.compile(
+        "(?:已确认|已经确认|需先确认|必须确认).{0,18}(?:缴|交).{0,8}供水公司|尚未确认.{0,8}缴费对象");
     private static final Pattern CORRECTION = Pattern.compile(
         "(?:说错|记错|改成|更正|不是|不对).{0,30}(?:号楼|栋|单元|小区|门牌|室|地址|电话|手机号)");
     private static final Pattern FIELD_ANSWER = Pattern.compile(
@@ -38,6 +44,30 @@ public final class GuidedTurnRouting {
     private GuidedTurnRouting() {
     }
 
+    // Only suppress retrieval for an answer to an actual question. Never choose the business action here.
+    public static boolean answersIntakeQuestion(String speech, String previous) {
+        if (speech == null || previous == null || speech.length() > 64) return false;
+        String answer = speech.strip().replaceFirst("[。！!\\s]+$", "");
+        if (answer.isBlank() || KNOWLEDGE_REQUEST.matcher(answer).find() || BUSINESS_SHIFT.matcher(answer).find()
+            || OTHER_REQUEST.matcher(answer).find()
+            || answer.matches(".*(?:咨询|想问|费用|收费|政策|办理|查询|是否|能否|材料|规定|价格|水价|发票|过户|哪里|为啥|怎样|需要|核查).*")) return false;
+        String prompt = previous.strip().replaceFirst("。+$", "");
+        String question = prompt.substring(prompt.lastIndexOf('。') + 1);
+        if (!question.matches(".*(?:请问|请说|请报|请提供|请补充|方便|[？?]).*")) return false;
+        if (answer.matches("(?:不清楚|不知道|不太清楚|不确定|没注意|记不清了?)")) return true;
+        if (answersLocationQuestion(answer, question)) return true;
+        if (question.matches(".*(?:回拨|电话|号码|联系方式).*")
+            && answer.matches("(?:[0-9零〇一二三四五六七八九幺 -]{3,22}|(?:就)?用(?:这个|当前|来电|本机)(?:号码|电话)?(?:就行)?)")) return true;
+        if (question.matches(".*(?:称呼|姓名|联系人|贵姓).*")
+            && answer.matches("(?:我叫|我姓|叫我)?[\\p{IsHan}]{1,4}(?:先生|女士)?")) return true;
+        if (question.matches(".*(?:楼栋|楼号|栋楼|几栋|号楼|几楼|单元|室号|门牌|房号|房间号|几室|地址).*")
+            && answer.matches("(?:在|是)?[0-9零〇一二三四五六七八九十百幺栋号楼单元层室、，, -]{1,32}")) return true;
+        if (question.matches(".*(?:物业|水费.*交给|缴费对象).*")
+            && answer.matches("(?:我家|我们)?(?:是|直接)?(?:交给|交到|给|在)?(?:小区物业|物业公司|物业|供水公司|自来水公司|水务公司)(?:交的|的|交|缴费)?")) return true;
+        return question.matches(".*(?:室内|室外|表前|表后|影响范围|哪里|位置).*")
+            && answer.matches("(?:就在|是在|是|在)?(?:厨房|卫生间|室内|室外|表前|表后|家里|楼道|只有我家|整个小区)(?:里面|里|的)?");
+    }
+
     public static boolean isFaqAnswer(String text, GuidedTurnDecision decision) {
         if (decision == null || text == null || decision.reply() == null || decision.reply().isBlank()
             || decision.action() != GuidedTurnDecision.Action.CHAT && decision.action() != GuidedTurnDecision.Action.CHECK_MORE
@@ -50,6 +80,32 @@ public final class GuidedTurnRouting {
     }
 
     public enum Path { MODEL_NO_KNOWLEDGE, KNOWLEDGE_RETRIEVAL, PROCEDURE, LIVE_QUERY }
+
+    /** Exclude unrelated tools, not the model: the administrator still controls the next question. */
+    public static boolean leakReport(String speech) {
+        return speech != null && LEAK.matcher(speech).find() && !OTHER_REQUEST.matcher(speech).find()
+            && !speech.matches("(?s).*(?:没有|不是|并未|没|不)(?:发现|发生)?(?:漏水|渗水|爆管|跑水).*");
+    }
+
+    public static boolean needsPayeeCheck(String speech, boolean firstTurn, String guidance) {
+        if (!firstTurn || speech == null || guidance == null || !NO_WATER.matcher(speech).find()
+            || OTHER_REQUEST.matcher(speech).find()
+            || !REQUIRES_PAYEE.matcher(guidance).find()) return false;
+        return !speech.matches("(?s).*(?:缴|交|付).{0,8}供水公司.*")
+            || speech.matches("(?s).*(?:不确定|不知道|不是|没有|物业).*");
+    }
+
+    public static boolean handlesLeak(GuidedTurnDecision.Capability capability) {
+        String name = capability.name() == null ? "" : capability.name();
+        if (name.contains("报修") || name.contains("维修") || LEAK.matcher(name).find()) return true;
+        String guidance = capability.triggerGuidance();
+        if (guidance == null) return false;
+        String positive = guidance.split("不调用|不适用|不触发|排除条件|不得调用|禁止调用", 2)[0];
+        for (String clause : positive.split("[。！？\\n]")) {
+            if (LEAK.matcher(clause).find() && !clause.matches(".*(?:不用于|不要|不能|排除|不包括|不含).*")) return true;
+        }
+        return false;
+    }
 
     public static Path select(String speech, boolean collecting) {
         if (speech == null) return Path.KNOWLEDGE_RETRIEVAL;

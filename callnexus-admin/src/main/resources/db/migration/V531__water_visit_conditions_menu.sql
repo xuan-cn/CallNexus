@@ -1,4 +1,4 @@
--- Independent menu: 分流条件 (shared pool + master AI switch)
+-- Independent menu: 鍒嗘祦鏉′欢 (shared pool + master AI switch)
 -- ASCII-only SQL; Chinese via UNHEX.
 
 SET @biz := (

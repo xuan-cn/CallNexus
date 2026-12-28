@@ -9,6 +9,7 @@ import org.dromara.ai.service.model.WaterPaymentItem;
 import org.dromara.ai.service.model.WaterUsageItem;
 import org.dromara.ai.service.model.WaterUsageResult;
 import org.dromara.ai.service.model.WaterUserInfoResult;
+import org.dromara.common.core.exception.ServiceException;
 import org.dromara.customer.water.domain.dto.WaterArrearsOutageDtos;
 import org.dromara.customer.water.domain.dto.WaterDtos;
 import org.springframework.stereotype.Service;
@@ -68,16 +69,14 @@ public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
                 "请提供户号后再查询余额。", "缺少户号");
         }
         try {
-            // 营收 GET /bill：只取用户余额 PREPAY_AMT
+            // 营收 GET /bill：只取用户余额 PREPAY_AMT。超时和接口异常直接抛出，由通话故障转人工。
             WaterDtos.BillingResult billing = waterIntegrationService.billing(no, "AI", null);
             String balance = trim(billing.getBalance());
             boolean noBill = "暂无账单数据".equals(billing.getResponseCode());
             boolean empty = noBill && !StringUtils.hasText(balance);
             boolean ok = "成功".equals(billing.getResponseCode()) || noBill;
             if (!ok || (!empty && !StringUtils.hasText(balance))) {
-                return new WaterBalanceResult(false, no, null, null, null, null, null,
-                    "暂时查不到余额信息，请稍后再试或转人工。",
-                    ok ? "营收未返回余额" : billing.getResponseCode());
+                throw new ServiceException(ok ? "营收未返回余额" : String.valueOf(billing.getResponseCode()));
             }
             String summary;
             if (empty) {
@@ -102,9 +101,10 @@ public class WaterRevenueQueryServiceImpl implements WaterRevenueQueryService {
                 summary,
                 empty ? billing.getResponseCode() : "成功"
             );
+        } catch (RuntimeException e) {
+            throw e;
         } catch (Exception e) {
-            return new WaterBalanceResult(false, no, null, null, null, null, null,
-                "暂时查不到余额信息，请稍后再试或转人工。", e.getMessage());
+            throw new ServiceException("营收余额查询失败：" + e.getMessage());
         }
     }
 

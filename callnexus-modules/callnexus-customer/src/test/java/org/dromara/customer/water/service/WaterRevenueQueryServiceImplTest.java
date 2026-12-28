@@ -4,7 +4,10 @@ import org.dromara.customer.water.domain.dto.WaterDtos;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import org.dromara.common.core.exception.ServiceException;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -18,13 +21,19 @@ class WaterRevenueQueryServiceImplTest {
     void distinguishesMissingBalanceFromReportedZero() {
         when(integration.billing("0012", "AI", null)).thenReturn(billing("成功", null), billing("成功", " 0.00 "));
 
-        var missing = service.queryBalance("0012");
-        assertThat(missing.ok()).isFalse();
-        assertThat(missing.balance()).isNull();
+        assertThatThrownBy(() -> service.queryBalance("0012")).isInstanceOf(ServiceException.class);
 
         var zero = service.queryBalance("0012");
         assertThat(zero.ok()).isTrue();
         assertThat(zero.balance()).isEqualTo("0.00");
+    }
+
+    @Test
+    void billingTimeoutPropagatesInsteadOfReturningAFailedResult() {
+        when(integration.billing("0012", "AI", null)).thenThrow(new ServiceException("customer api failed: timeout"));
+        assertThatThrownBy(() -> service.queryBalance("0012"))
+            .isInstanceOf(ServiceException.class)
+            .hasMessageContaining("timeout");
     }
 
     @Test

@@ -100,7 +100,7 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
             && (draft.getTicketKind() == null || !Set.of("formal", "simple", "feedback").contains(draft.getTicketKind()))) {
             throw new ServiceException("请先核对并保存办单类型");
         }
-        if (retainedDraft(draft)) {
+        if (draft.getSourceCallId() != null && !draft.getSourceCallId().isBlank()) {
             AiTicketBusinessContextProvider provider = contextProviders.getIfAvailable();
             if (provider == null) throw new ServiceException("工单业务上下文提供器未加载");
             if (provider.hasFormalTicket(draft.getSourceCallId())) {
@@ -122,6 +122,26 @@ public class AiTicketDraftReviewServiceImpl implements AiTicketDraftReviewServic
         if (updated != 1) throw conflict();
         audit(id, "APPROVE", draft, draftMapper.selectById(id), request.getReason());
         return ticketId;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void markCreatedByCall(String sourceCallId, Long ticketId) {
+        if (sourceCallId == null || sourceCallId.isBlank() || ticketId == null) return;
+        List<AiTicketDraft> drafts = draftMapper.selectList(new LambdaQueryWrapper<AiTicketDraft>()
+            .eq(AiTicketDraft::getSourceCallId, sourceCallId)
+            .in(AiTicketDraft::getStatus, REVIEWABLE));
+        for (AiTicketDraft draft : drafts) {
+            AiTicketDraft before = draftMapper.selectById(draft.getId());
+            int updated = draftMapper.update(null, new LambdaUpdateWrapper<AiTicketDraft>()
+                .eq(AiTicketDraft::getId, draft.getId())
+                .in(AiTicketDraft::getStatus, REVIEWABLE)
+                .set(AiTicketDraft::getStatus, "CREATED")
+                .set(AiTicketDraft::getFormalTicketId, ticketId)
+                .set(AiTicketDraft::getReviewedAt, new Date())
+                .setSql("version = version + 1"));
+            if (updated == 1) audit(draft.getId(), "APPROVE", before, draftMapper.selectById(draft.getId()), "坐席工作台已建单");
+        }
     }
 
     @Override

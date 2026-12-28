@@ -50,6 +50,30 @@ public final class GuidedIntake {
     private boolean active;
     private boolean awaitingConfirmation;
     private boolean saved;
+    // Acknowledgement applies only to this snapshot. Final persistence is a separate transition.
+    private ConfirmedFacts confirmed;
+    private record ConfirmedFacts(Map<String, Object> values, String landmark, String title, String summary, String kind) {}
+
+    private ConfirmedFacts facts() {
+        return new ConfirmedFacts(Map.copyOf(values), landmarkHint, title, summary, ticketKind);
+    }
+
+    public synchronized boolean confirmForEnd() {
+        if (saved || !active || !hasDraftContent() || !missing().isEmpty()) return false;
+        confirmed = facts();
+        awaitingConfirmation = false;
+        return true;
+    }
+
+    public synchronized boolean confirmedForEnd() {
+        return confirmed != null && !saved && confirmed.equals(facts());
+    }
+
+    public synchronized boolean previouslyConfirmed() { return confirmed != null; }
+
+    public synchronized boolean needsReconfirmation() {
+        return confirmed != null && !saved && !confirmed.equals(facts());
+    }
     private boolean defaultCallbackApplied;
     private boolean callbackDefaultRejected;
     private int callbackQuestions;
@@ -100,7 +124,7 @@ public final class GuidedIntake {
     }
 
     public synchronized boolean canEvaluateSemanticConfirmation(String speech, String previousReply) {
-        return awaitingConfirmation && !saved && previousReply != null && previousReply.equals(confirmationSpeech())
+        return awaitingConfirmation && !saved && previousReply != null && previousReply.endsWith(confirmationSpeech())
             && semanticConfirmationEvidence(speech, speech);
     }
 
@@ -137,7 +161,7 @@ public final class GuidedIntake {
 
     // A null result requests manual review. Never invent an answer for a missing mandatory field.
     public synchronized String guardQuestion(String reply, String askingField, int limit) {
-        if (!active || saved || awaitingConfirmation || reply == null || reply.isBlank()) return reply;
+        if (!active || saved || confirmedForEnd() || awaitingConfirmation || reply == null || reply.isBlank()) return reply;
         String normalized = SPEECH_SEPARATORS.matcher(reply).replaceAll("");
         boolean repeated = normalized.equals(previousQuestion);
         String field = askingField == null ? "" : askingField.strip();
@@ -171,8 +195,22 @@ public final class GuidedIntake {
     }
 
     public synchronized void interruptConfirmation() { awaitingConfirmation = false; }
+
+    /** A model's closing suggestion is not evidence that the caller confirmed the fields. */
+    public synchronized String nextConfirmationQuestion() {
+        if (!active || saved || confirmedForEnd()) return null;
+        var required = missing();
+        awaitingConfirmation = required.isEmpty() && hasDraftContent();
+        if (awaitingConfirmation) return confirmationSpeech();
+        if (required.isEmpty()) return "请您说明一下需要登记的具体情况。";
+        String code = required.get(0);
+        if (code.equals(callbackField)) return "请您报一个方便回拨的号码。";
+        return "还需要补充" + template.fieldMap().get(code).name() + "，方便说一下吗？";
+    }
+
     public synchronized void cancel() {
         if (!saved) {
+            confirmed = null;
             values.clear();
             withdrawn.clear();
             shortReprompts.clear();

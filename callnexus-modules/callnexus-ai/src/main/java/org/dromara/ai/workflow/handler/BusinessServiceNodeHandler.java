@@ -95,8 +95,15 @@ public class BusinessServiceNodeHandler implements AiWorkflowNodeHandler {
                     outputs.forEach((key, target) -> updates.put(target, result.outputs().getOrDefault(key, "")));
                 }
             } catch (RuntimeException exception) {
-                log.warn("Workflow business service failed: code={}, callId={}, errorType={}",
-                    service.descriptor().code(), context.businessCallId(), exception.getClass().getSimpleName());
+                if (Thread.currentThread().isInterrupted() || exception instanceof java.util.concurrent.CancellationException) {
+                    throw exception;
+                }
+                branch = "TEMP_FAILURE";
+                outputs.values().forEach(target -> updates.put(target, ""));
+                var stack = exception.getStackTrace();
+                log.warn("Workflow business service failed: code={}, callId={}, branch={}, errorType={}, source={}",
+                    descriptor.code(), context.businessCallId(), branch, exception.getClass().getSimpleName(),
+                    stack.length == 0 ? "unknown" : stack[0]);
             }
         }
         return new AiWorkflowNodeResult("CONTINUE", branch, null, null, updates);

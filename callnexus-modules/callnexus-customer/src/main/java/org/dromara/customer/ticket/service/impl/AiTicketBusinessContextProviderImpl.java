@@ -7,6 +7,7 @@ import org.dromara.ai.service.model.AiTicketTemplateContext;
 import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.core.utils.StringUtils;
 import org.dromara.common.json.utils.JsonUtils;
+import org.dromara.common.tenant.helper.TenantHelper;
 import org.dromara.customer.customer.domain.Customer;
 import org.dromara.customer.customer.mapper.CustomerMapper;
 import org.dromara.customer.form.domain.FormField;
@@ -72,8 +73,11 @@ public class AiTicketBusinessContextProviderImpl implements AiTicketBusinessCont
             new LambdaQueryWrapper<Customer>().eq(Customer::getPrimaryPhone, callerNumber).last("LIMIT 1"));
         String profile = customer == null ? "未识别客户" : "客户姓名：" +
             StringUtils.blankToDefault(customer.getCustomerName(), "未命名") + "；联系电话：" + customer.getPrimaryPhone();
+        var mapping = ticketMapper.selectTicketBusinessFields(TenantHelper.getTenantId(), ticketTemplateId);
         return new AiTicketTemplateContext(customer == null ? null : customer.getId(), profile,
-            template.getTemplateName(), definitions);
+            template.getTemplateName(), definitions,
+            mapping == null ? null : mapping.phoneField(),
+            mapping == null ? null : mapping.regionField());
     }
 
     private AiTicketTemplateContext.Field toDefinition(FormField field, List<FormFieldOption> options) {

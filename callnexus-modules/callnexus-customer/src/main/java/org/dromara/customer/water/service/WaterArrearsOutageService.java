@@ -119,6 +119,33 @@ public class WaterArrearsOutageService {
     }
 
     @Transactional(rollbackFor = Exception.class)
+    public int restoreBatch(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            throw new ServiceException("请选择要通水的户");
+        }
+        int restored = 0;
+        for (Long id : ids) {
+            if (id == null) {
+                continue;
+            }
+            WaterArrearsOutage entity = mapper.selectById(id);
+            if (entity == null || !"ACTIVE".equals(entity.getStatus())) {
+                continue;
+            }
+            entity.setStatus("RESTORED");
+            if (entity.getEndTime() == null) {
+                entity.setEndTime(new Date());
+            }
+            mapper.updateById(entity);
+            restored++;
+        }
+        if (restored == 0) {
+            throw new ServiceException("所选记录中没有可通水的生效户");
+        }
+        return restored;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
     public WaterArrearsOutageDtos.View voidRow(Long id) {
         WaterArrearsOutage entity = require(id);
         entity.setStatus("VOID");

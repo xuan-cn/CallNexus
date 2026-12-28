@@ -15,6 +15,38 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @Tag("dev")
 class GuidedPromptLiteTest {
+    @Test
+    void fieldReportsDoNotActivateAnUnrelatedLookup() {
+        assertThat(GuidedTurnRouting.leakReport("家里厨房水管也得漏水。")).isTrue();
+        assertThat(GuidedTurnRouting.leakReport("家里厨房有点漏水了。")).isTrue();
+        assertThat(GuidedTurnRouting.leakReport("厨房漏水，想查一下用水量")).isFalse();
+        assertThat(GuidedTurnRouting.leakReport("我家没有漏水")).isFalse();
+        assertThat(GuidedTurnRouting.handlesLeak(new GuidedTurnDecision.Capability("7", "余额查询",
+            "查询余额。以下情况不得调用：漏水。", "", Map.of()))).isFalse();
+        assertThat(GuidedTurnRouting.handlesLeak(new GuidedTurnDecision.Capability("8", "现场报修",
+            "现场漏水时受理", "", Map.of()))).isTrue();
+    }
+
+    @Test
+    void onlyConfiguredNoWaterInvestigationRequiresFirstTurnPayeeCheck() {
+        String guidance = "启动条件：已经确认客户水费直接缴纳给供水公司。";
+        assertThat(GuidedTurnRouting.needsPayeeCheck("我家没水了", true, guidance)).isTrue();
+        assertThat(GuidedTurnRouting.needsPayeeCheck("我家没水了，水费交给供水公司", true, guidance)).isFalse();
+        assertThat(GuidedTurnRouting.needsPayeeCheck("我家没水了", true, "查询停水公告")).isFalse();
+        assertThat(GuidedTurnRouting.needsPayeeCheck("今天有停水公告吗", true, guidance)).isFalse();
+    }
+
+    @Test
+    void incompleteNarrativeDoesNotBlockAScopeQuestion() {
+        var ask = new GuidedTurnDecision(GuidedTurnDecision.Action.COLLECT, "水费是交给物业吗？",
+            Map.of(), null, null, null, "formal");
+        assertThat(GuidedOptimizations.validate(ask, caps, "厨房漏水", intake)).isNull();
+        var result = optimized.resolve(ask, intake, false, "厨房漏水", last, "");
+        assertThat(result.reply()).isEqualTo(ask.reply());
+        assertThat(result.ticketSummary()).isNull();
+        assertThat(result.updates()).isEmpty();
+    }
+
     private final ObjectMapper mapper = new ObjectMapper();
     private final HistoryTurn last = new HistoryTurn("您好", "请问有什么需要帮助的？");
     private final List<GuidedTurnDecision.Capability> caps = List.of("余额", "欠费", "用量", "付款记录", "账户资料")
@@ -175,8 +207,8 @@ class GuidedPromptLiteTest {
         var next = new GuidedTurnDecision(d.action(), "继续", null, null, "不应恢复", null, "formal");
         assertThat(optimized.resolve(next, intake, false, "", last, "").updates()).isNull();
         var change = new GuidedTurnDecision(d.action(), "继续", Map.of("place", "乙路"), null, null, null, "formal");
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-            () -> GuidedOptimizations.validate(change, caps, "改地址", intake));
+        assertThat(GuidedOptimizations.validate(change, caps, "改地址", intake)).isNull();
+        assertThat(optimized.resolve(change, intake, false, "改地址", last, "").ticketSummary()).isNull();
     }
 
     @Test

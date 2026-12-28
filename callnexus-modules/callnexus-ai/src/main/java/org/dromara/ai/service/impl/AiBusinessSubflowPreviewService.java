@@ -432,8 +432,18 @@ public class AiBusinessSubflowPreviewService {
             "waiting", waiting, "fields", fields));
         var model = routeModel(agent);
         var utterance = new ChatMessage("user", request.message());
-        Decision decision = parseDecision(model.reply(instructions + "\n能力配置：" + config
-            + "\n最近一轮问答：" + previousTurnContext(request), utterance), request.message(), fields, waiting);
+        String output = model.reply(instructions + "\n能力配置：" + config
+            + "\n最近一轮问答：" + previousTurnContext(request), utterance);
+        Decision decision;
+        try {
+            decision = parseDecision(output, request.message(), fields, waiting);
+        } catch (ServiceException invalid) {
+            if (!waiting || StringUtils.isBlank(output) || Thread.currentThread().isInterrupted()) throw invalid;
+            // Reuse the workflow's bounded clarification path, never submit guessed parameters.
+            log.warn("业务子流程补参决策无效，agentId={}，executionId={}，length={}",
+                agent.getId(), request.executionId(), output.length());
+            return new Decision("NONE", Map.of());
+        }
         if (!waiting && "CALL".equals(decision.action()) && decision.fields().isEmpty() && !fields.isEmpty()) {
             return new Decision(decision.action(), retryFields(agent, model, utterance, fields, inputGuidance));
         }
@@ -540,7 +550,9 @@ public class AiBusinessSubflowPreviewService {
         if (SubflowReturnNodeHandler.WAIT_STATUS.equals(execution.getStatus())) {
             return new Turn("NEEDS_INPUT", question(missingFields(execution, fields)), execution);
         }
-        JsonNode result = subflowResult(execution);
+        // A failed execution may have no output or a stale result from a previous node.
+        JsonNode result = "FAILED".equals(execution.getStatus()) || execution.getVariables() == null
+            ? JSON.createObjectNode() : subflowResult(execution);
         String action = result.path("status").asText("FAILED");
         if (capability != null && Set.of("TEMP_FAILURE", "FAILED").contains(action)) {
             return "HANDOFF_REQUIRED".equals(capability.fallbackAction())

@@ -40,6 +40,44 @@ public final class PhoneTurnMetrics {
     Map<String, Object> snapshot() { return Map.copyOf(fields); }
 
     private volatile boolean early;
+    // Use the same turn/generation lifetime as the SSE connection; never serialize preview data.
+    private final AtomicReference<GuidedSpeechPreview> preview = new AtomicReference<>();
+
+    void prepareSpeechPreview(GuidedSpeechPreview value) {
+        preview.set(value);
+        if (!active()) discardSpeechPreview();
+    }
+
+    public boolean hasSpeechPreview() { return active() && preview.get() != null; }
+
+    public void previewSpeech(String text) {
+        var value = preview.get();
+        if (value != null && active()) value.start(text);
+    }
+
+    void approveSpeechPreview(String reply) {
+        var value = preview.get();
+        if (value != null && !value.approve(reply)) discardSpeechPreview();
+    }
+
+    public void discardSpeechPreview() {
+        var value = preview.getAndSet(null);
+        if (value != null) value.discard();
+    }
+
+    public AiRealtimeTtsInternalService.StreamingExecution claimSpeechPreview(
+        org.dromara.ai.domain.request.AiRealtimeTtsRequest request, org.dromara.ai.provider.StreamingTtsListener listener) {
+        var value = preview.getAndSet(null);
+        if (value == null) return null;
+        boolean claimed = false;
+        try {
+            var execution = value.claim(request, listener);
+            claimed = execution != null;
+            return execution;
+        } finally {
+            if (!claimed) value.discard();
+        }
+    }
 
     public PhoneTurnMetrics(String tenant, String leg, String call, Long session, String turn,
                             long generation, long origin, long started) {
@@ -133,6 +171,7 @@ public final class PhoneTurnMetrics {
     public void finish(String outcome) {
         if (!ended.compareAndSet(false, true)) return;
         ACTIVE.remove(key, this);
+        discardSpeechPreview();
         var pending = inFlight.getAndSet(null);
         if (pending != null) pending.cancel(true);
         var body = lines.getAndSet(null);

@@ -330,6 +330,23 @@ public class Ticket extends TenantEntity {
      */
     private String handleAttachments;
 
+    /** 内部处理中开始时间 */
+    private Date processAt;
+    /** 内部处理中负责人 */
+    private String processPerson;
+    /** 内部处理中负责人电话 */
+    private String processPhone;
+    /** 内部处理完毕时间 */
+    private Date completeAt;
+    /** 内部处理完毕负责人 */
+    private String completePerson;
+    /** 内部处理完毕负责人电话 */
+    private String completePhone;
+    /** 内部处理完毕说明 */
+    private String completeNote;
+    /** 内部处理完毕附件 OSS ID（逗号分隔） */
+    private String completeAttachments;
+
     /**
      * 内部进场时间
      */
@@ -344,9 +361,15 @@ public class Ticket extends TenantEntity {
      * 内部进场附件 OSS ID（逗号分隔）
      */
     private String arrivalAttachments;
+    /** 内部进场负责人 */
+    private String arrivePerson;
+    /** 内部进场负责人电话 */
+    private String arrivePhone;
 
     /** 内部签收人 */
     private String signPerson;
+    /** 内部签收人电话 */
+    private String signPhone;
     /** 内部签收时间 */
     private Date signTime;
     /** 内部派工时间 */
@@ -367,6 +390,10 @@ public class Ticket extends TenantEntity {
     private Date reportTime;
     /** 内部上报人 */
     private String reporterName;
+    /** 内部上报人电话 */
+    private String reportPhone;
+    /** 内部上报处理总结 */
+    private String reportSummary;
     /** 内部：无需进场 */
     private Boolean skipArrival;
     /** 办结：进场及时/未及时/无需进场 */
@@ -395,6 +422,14 @@ public class Ticket extends TenantEntity {
     private String closeRemark;
     /** 办结人 */
     private String closerName;
+    /** 办结人电话 */
+    private String closerPhone;
+    /** 派单人 */
+    private String dispatchPerson;
+    /** 派单人电话 */
+    private String dispatchPhone;
+    /** 派单时间 */
+    private Date dispatchAt;
 
     /**
      * 乐观锁版本
