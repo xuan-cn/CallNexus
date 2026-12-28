@@ -147,10 +147,6 @@ public class WaterIntegrationController {
         return R.ok(waterIntegrationService.getDispatch(ticketNo, externalTicketNo));
     }
 
-    @PostMapping("/tickets/mock-advance")
-    public R<WaterDtos.DispatchStatusView> mockAdvance(@RequestParam String ticketNo) {
-        return R.ok(waterIntegrationService.mockAdvance(ticketNo));
-    }
 
     /** 主动拉取未办结二级单进度（补偿回调缺失） */
     @PostMapping("/tickets/dispatch/sync")

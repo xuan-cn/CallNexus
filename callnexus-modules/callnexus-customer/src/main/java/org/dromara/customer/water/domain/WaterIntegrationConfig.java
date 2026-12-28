@@ -16,7 +16,7 @@ import org.dromara.common.tenant.core.TenantEntity;
 public class WaterIntegrationConfig extends TenantEntity {
     @TableId
     private Long id;
-    /** MOCK | REAL */
+    /** 固定为 REAL */
     private String mode;
     private String baseUrl;
     private Integer timeoutMs;
