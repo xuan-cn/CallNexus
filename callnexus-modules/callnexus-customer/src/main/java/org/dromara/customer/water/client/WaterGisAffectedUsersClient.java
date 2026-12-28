@@ -151,11 +151,7 @@ public class WaterGisAffectedUsersClient {
                     .POST(HttpRequest.BodyPublishers.ofString("{}", StandardCharsets.UTF_8))
                     .build();
                 String raw = send(request, cfg.timeoutMs());
-                Map<String, Object> map = parseMap(raw);
-                Map<String, Object> data = asMap(map.get("data"));
-                if (data == null) {
-                    data = map;
-                }
+                Map<String, Object> data = unwrapPayload(parseMap(raw));
                 String rsaKey = text(data, "rsaKey", "rsa_key", "keyId", "key");
                 String publicKey = text(data, "publicKey", "public_key", "pubKey");
                 if (StringUtils.isBlank(publicKey)) {
@@ -405,14 +401,9 @@ public class WaterGisAffectedUsersClient {
         if (token != null) {
             return String.valueOf(token);
         }
-        Map<String, Object> data = asMap(map.get("data"));
-        if (data != null) {
-            token = firstText(data, "access_token", "accessToken", "token");
-            if (token != null) {
-                return String.valueOf(token);
-            }
-        }
-        return null;
+        Map<String, Object> data = unwrapPayload(map);
+        token = firstText(data, "access_token", "accessToken", "token");
+        return token == null ? null : String.valueOf(token);
     }
 
     private static long resolveTtlMs(String raw) {
@@ -421,8 +412,8 @@ public class WaterGisAffectedUsersClient {
         if (seconds == null) {
             seconds = asLong(map.get("expiresIn"));
         }
-        Map<String, Object> data = asMap(map.get("data"));
-        if (seconds == null && data != null) {
+        if (seconds == null) {
+            Map<String, Object> data = unwrapPayload(map);
             seconds = asLong(data.get("expires_in"));
             if (seconds == null) {
                 seconds = asLong(data.get("expiresIn"));
@@ -432,6 +423,22 @@ public class WaterGisAffectedUsersClient {
             return 30 * 60_000L;
         }
         return seconds * 1000L;
+    }
+
+    /** 威派格接口把业务字段放在 resultData，兼容 data 和顶层字段。 */
+    private static Map<String, Object> unwrapPayload(Map<String, Object> map) {
+        if (map == null || map.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> data = asMap(map.get("data"));
+        if (data != null && !data.isEmpty()) {
+            return data;
+        }
+        Map<String, Object> resultData = asMap(map.get("resultData"));
+        if (resultData != null && !resultData.isEmpty()) {
+            return resultData;
+        }
+        return map;
     }
 
     private static Long asLong(Object value) {

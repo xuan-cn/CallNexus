@@ -506,16 +506,8 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         } else if (!StringUtils.hasText(ticket.getQualifiedFlag())) {
             ticket.setQualifiedFlag("合格");
         }
-        if (StringUtils.hasText(request.getResent())) {
-            ticket.setResentFlag(request.getResent().trim());
-        } else if (!StringUtils.hasText(ticket.getResentFlag())) {
-            ticket.setResentFlag("否");
-        }
-        if (StringUtils.hasText(request.getTerminated())) {
-            ticket.setTerminatedFlag(request.getTerminated().trim());
-        } else if (!StringUtils.hasText(ticket.getTerminatedFlag())) {
-            ticket.setTerminatedFlag("否");
-        }
+        ticket.setResentFlag("是".equals(blankTo(ticket.getResentFlag(), "")) ? "是" : "否");
+        ticket.setTerminatedFlag("是".equals(blankTo(ticket.getTerminatedFlag(), "")) ? "是" : "否");
         if (StringUtils.hasText(request.getUrged())) {
             ticket.setUrgedFlag(request.getUrged().trim());
         } else if (!StringUtils.hasText(ticket.getUrgedFlag())) {
@@ -546,16 +538,15 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private String inferOvertime(Ticket ticket) {
-        if (Boolean.TRUE.equals(ticket.getSkipArrival())) {
+        Date signTime = ticket.getSignTime();
+        Date reportTime = ticket.getReportTime();
+        java.math.BigDecimal workHours = ticket.getWorkHours();
+        if (signTime == null || reportTime == null || workHours == null || reportTime.before(signTime)) {
             return "未超时";
         }
-        Date start = ticket.getDispatchAt() != null ? ticket.getDispatchAt() : ticket.getCreateTime();
-        Date arrival = ticket.getArrivalAt();
-        if (start == null || arrival == null) {
-            return "未超时";
-        }
-        long minutes = Math.max(0L, (arrival.getTime() - start.getTime()) / 60000L);
-        return minutes > 60 ? "超时" : "未超时";
+        long elapsed = reportTime.getTime() - signTime.getTime();
+        long limit = workHours.multiply(java.math.BigDecimal.valueOf(3_600_000L)).longValue();
+        return elapsed > limit ? "超时" : "未超时";
     }
 
     private String buildInternalCloseContent(Ticket ticket) {

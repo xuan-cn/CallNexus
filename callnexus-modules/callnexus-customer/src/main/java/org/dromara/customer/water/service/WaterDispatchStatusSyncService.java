@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 二级工单进度补偿：对未办结/未终止的推送记录主动 queryStatus，
- * 降低仅依赖客户回调时进度卡住的概率。MOCK 下保留本地态（不自动推进）。
+ * 降低仅依赖客户回调时进度卡住的概率。
  */
 @Slf4j
 @Service

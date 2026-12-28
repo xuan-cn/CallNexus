@@ -319,7 +319,7 @@ public class TicketPdfExportService {
         writeWrappedInBox(ctx,
             encodeSafe(ctx.font, "虚线框内容可根据实际发生情况进行录入；每次节点都需要有系统自动生成时间；"
                 + "进场：由发单时间与系统时间自动生成实际进场时间1小时为节点自动判定；"
-                + "超时：按进场时间减派单时间计算，超过1小时记为超时；是否与工时关联待定"),
+                + "超时：按上报时间减签收时间计算，超过工时记为超时"),
             MARGIN, ctx.y - 40, ctx.page.getMediaBox().getWidth() - MARGIN * 2, 28);
         ctx.y -= 44;
     }
