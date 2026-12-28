@@ -362,6 +362,9 @@ public class AiBusinessSubflowPreviewService {
             ? runtime.startSubflowPreview(request.workflowId(), KnowledgeTextUtils.sha256(version.getDefinitionJson()), start)
             : businessCallId == null ? runtime.startBoundSubflowPreview(request.workflowId(), version.getId(), start, capability)
             : runtime.startVoiceSubflow(request.workflowId(), version.getId(), start, capability, businessCallId);
+        if (businessCallId != null && execution != null && "FAILED".equals(execution.getStatus())) {
+            throw new ServiceException(execution.getFailureMessage() == null ? "业务查询失败" : execution.getFailureMessage());
+        }
         return present(execution, fields, capability, businessCallId != null).withPassedFields(fields, values).withCapability(capability);
     }
 

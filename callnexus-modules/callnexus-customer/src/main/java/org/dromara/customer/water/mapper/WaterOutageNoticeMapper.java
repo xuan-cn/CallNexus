@@ -14,7 +14,6 @@ public interface WaterOutageNoticeMapper extends BaseMapperPlus<WaterOutageNotic
         WHERE l.tenant_id = #{tenantId} AND l.lookup_name = #{location}
           AND n.deleted = 0 AND n.visibility = 'EXTERNAL'
           AND n.template_code IN ('PLANNED', 'TEMPORARY')
-          AND n.start_time <= CURRENT_TIMESTAMP
           AND (
             (n.status = 'ACTIVE' AND n.publish_status = 'PUBLISHED' AND NULLIF(TRIM(n.announce_body), '') IS NOT NULL)
             OR (n.status IN ('RESTORED', 'ARCHIVED') AND n.restore_publish_status = 'PUBLISHED' AND NULLIF(TRIM(n.restore_announce_body), '') IS NOT NULL)
@@ -28,7 +27,7 @@ public interface WaterOutageNoticeMapper extends BaseMapperPlus<WaterOutageNotic
     List<String> findPublicLocationKeys(@Param("tenantId") String tenantId, @Param("location") String location);
 
     @Select("SELECT CASE WHEN n.status IN ('RESTORED', 'ARCHIVED') THEN n.restore_announce_body ELSE n.announce_body END " + PUBLIC_LOCATION_MATCH
-        + " AND l.location_key = #{locationKey} ORDER BY CASE WHEN n.status = 'ACTIVE' THEN 0 ELSE 1 END, n.start_time DESC, n.id DESC LIMIT 1")
+        + " AND l.location_key = #{locationKey} ORDER BY CASE WHEN n.status = 'ACTIVE' AND n.start_time <= CURRENT_TIMESTAMP THEN 0 WHEN n.status = 'ACTIVE' THEN 1 ELSE 2 END, n.start_time DESC, n.id DESC LIMIT 1")
     String findPublicAnnouncementForLocation(@Param("tenantId") String tenantId, @Param("location") String location,
                                              @Param("locationKey") String locationKey);
 
@@ -37,7 +36,6 @@ public interface WaterOutageNoticeMapper extends BaseMapperPlus<WaterOutageNotic
         FROM cc_water_outage_notice n
         WHERE n.tenant_id = #{tenantId} AND n.deleted = 0
           AND n.visibility = 'EXTERNAL'
-          AND n.start_time <= CURRENT_TIMESTAMP
           AND (
             (n.status = 'ACTIVE' AND n.publish_status = 'PUBLISHED')
             OR (n.status IN ('RESTORED', 'ARCHIVED') AND n.restore_publish_status = 'PUBLISHED')
@@ -46,7 +44,7 @@ public interface WaterOutageNoticeMapper extends BaseMapperPlus<WaterOutageNotic
               SELECT 1 FROM cc_water_outage_account a
               WHERE a.tenant_id = #{tenantId} AND a.deleted = 0 AND a.notice_id = n.id AND a.account_no = #{accountNo}
           )
-        ORDER BY CASE WHEN n.status = 'ACTIVE' THEN 0 ELSE 1 END, n.start_time DESC, n.id DESC
+        ORDER BY CASE WHEN n.status = 'ACTIVE' AND n.start_time <= CURRENT_TIMESTAMP THEN 0 WHEN n.status = 'ACTIVE' THEN 1 ELSE 2 END, n.start_time DESC, n.id DESC
         LIMIT 1
         """)
     String findPublicAnnouncementForAccount(@Param("tenantId") String tenantId, @Param("accountNo") String accountNo);

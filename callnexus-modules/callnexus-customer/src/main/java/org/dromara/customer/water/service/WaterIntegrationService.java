@@ -311,10 +311,22 @@ public class WaterIntegrationService {
         long start = System.currentTimeMillis();
         WaterIntegrationConfig config = requireConfig();
         ensureEnabled(config, "billing");
-        WaterDtos.BillingResult result = softQuery(
-            config, "billing",
-            () -> mockClient.billing(accountNo),
-            () -> httpClient.billing(config, accountNo, channel));
+        WaterDtos.BillingResult result;
+        try {
+            if (isMock(config)) {
+                result = mockClient.billing(accountNo);
+            } else {
+                if (!httpClient.isRemoteReady(config, "billing")) {
+                    throw new ServiceException("营收余额接口未接通");
+                }
+                result = httpClient.billing(config, accountNo, channel);
+            }
+        } catch (RuntimeException ex) {
+            writeQueryLog("billing", ctx == null ? null : ctx.getPhone(), accountNo,
+                ctx, "FAIL", false, (int) (System.currentTimeMillis() - start),
+                Map.of("error", Objects.toString(ex.getMessage(), ex.getClass().getSimpleName())));
+            throw ex;
+        }
         writeQueryLog("billing", ctx == null ? null : ctx.getPhone(), accountNo,
             ctx, result.getResponseCode(), "成功".equals(result.getResponseCode()),
             (int) (System.currentTimeMillis() - start), Map.of(
@@ -364,6 +376,13 @@ public class WaterIntegrationService {
                 ctx, "HAS_OUTAGE_LOCAL", true, (int) (System.currentTimeMillis() - start),
                 Map.of("hasOutage", true, "source", "local"));
             return local;
+        }
+        WaterDtos.OutageResult upcoming = waterOutageService.findUpcomingForAccount(accountNo);
+        if (upcoming != null && Boolean.TRUE.equals(upcoming.getUpcoming())) {
+            writeQueryLog("outage", ctx == null ? null : ctx.getPhone(), accountNo,
+                ctx, "UPCOMING_LOCAL", true, (int) (System.currentTimeMillis() - start),
+                Map.of("hasOutage", false, "upcoming", true, "source", "local"));
+            return upcoming;
         }
         WaterDtos.OutageResult restored = waterOutageService.findRestoredForAccount(accountNo);
         if (restored != null && Boolean.TRUE.equals(restored.getRestored())) {

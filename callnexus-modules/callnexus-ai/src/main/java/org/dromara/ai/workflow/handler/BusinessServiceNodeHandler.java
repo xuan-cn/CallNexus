@@ -97,6 +97,7 @@ public class BusinessServiceNodeHandler implements AiWorkflowNodeHandler {
             } catch (RuntimeException exception) {
                 log.warn("Workflow business service failed: code={}, callId={}, errorType={}",
                     service.descriptor().code(), context.businessCallId(), exception.getClass().getSimpleName());
+                throw exception;
             }
         }
         return new AiWorkflowNodeResult("CONTINUE", branch, null, null, updates);

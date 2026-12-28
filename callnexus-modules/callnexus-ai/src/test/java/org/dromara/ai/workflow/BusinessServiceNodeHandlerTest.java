@@ -50,5 +50,7 @@ class BusinessServiceNodeHandlerTest {
         assertThat(handler.execute(context).variableUpdates()).containsEntry("workflow.custom_amount", "0");
         when(service.query(Map.of("accountNo", "0012"))).thenReturn(new AiWorkflowBusinessService.Result(AiWorkflowBusinessService.Status.TEMP_FAILURE));
         assertThat(handler.execute(context).variableUpdates()).containsEntry("workflow.custom_amount", "");
+        when(service.query(Map.of("accountNo", "0012"))).thenThrow(new IllegalStateException("timeout"));
+        assertThatThrownBy(() -> handler.execute(context)).isInstanceOf(IllegalStateException.class).hasMessage("timeout");
     }
 }

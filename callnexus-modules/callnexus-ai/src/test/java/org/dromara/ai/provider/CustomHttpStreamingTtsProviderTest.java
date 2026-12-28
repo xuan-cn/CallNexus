@@ -78,6 +78,31 @@ class CustomHttpStreamingTtsProviderTest {
     }
 
     @Test
+    void playsWaveChunksBeforeTheSentenceDownloadFinishes() {
+        byte[] wav = audio.toWave(audio.normalize(new byte[640], "pcm", 16000, 16000));
+        var first = new CountDownLatch(1);
+        doAnswer(invocation -> { first.countDown(); return null; }).when(listener).onAudio(any());
+        server.createContext("/tts", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                exchange.getResponseHeaders().set("Content-Type", "audio/wav");
+                exchange.sendResponseHeaders(200, 0);
+                var out = exchange.getResponseBody();
+                out.write(wav, 0, wav.length - 320);
+                out.flush();
+                if (first.await(3, TimeUnit.SECONDS)) out.write(wav, wav.length - 320, 320);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        speak();
+        verify(listener).onStarted();
+        var chunks = ArgumentCaptor.forClass(byte[].class);
+        verify(listener, atLeast(2)).onAudio(chunks.capture());
+        assertEquals(320, chunks.getAllValues().stream().mapToInt(chunk -> chunk.length).sum());
+    }
+
+    @Test
     void streamsFromOverrideAndResamples() throws Exception {
         provider.setStreamingTtsEndpointUrl(base + "/pcm");
         provider.setStreamingTtsOptionsJson("{\"pcmStream\":true,\"sourceSampleRate\":16000}");
@@ -148,6 +173,52 @@ class CustomHttpStreamingTtsProviderTest {
         queued.get().run();
         assertNull(body.get());
         verifyNoInteractions(listener);
+    }
+
+    @Test
+    void keepsCustomHttpTextPayloadForLocalSynthesize() throws Exception {
+        respond("/tts", "audio/wav", audio.toWave(audio.normalize(new byte[320], "pcm", 16000, 16000)));
+        http.generate(provider, new TtsGenerateRequest("测试", "local", "wav", 8000, "AI_REALTIME_MRCP", Map.of()));
+        var json = mapper.readTree(body.get());
+        assertEquals("测试", json.path("text").asText());
+        assertEquals("wav", json.path("format").asText());
+        assertTrue(json.path("input").isMissingNode());
+        assertTrue(json.path("model").isMissingNode());
+    }
+
+    @Test
+    void sendsQwen3SpeechFieldsAndStreamsPcm() throws Exception {
+        provider.setEndpointUrl(base + "/v1/audio/speech");
+        provider.setStreamingTtsEndpointUrl(base + "/v1/audio/speech");
+        provider.setStreamingTtsVoice("Uncle_Fu");
+        provider.setStreamingTtsOptionsJson("{\"pcmStream\":true,\"sourceSampleRate\":24000}");
+        respond("/v1/audio/speech", "audio/pcm", new byte[9600]);
+        speak();
+        var json = mapper.readTree(body.get());
+        assertEquals("qwen3-tts", json.path("model").asText());
+        assertEquals("测试", json.path("input").asText());
+        assertEquals("uncle_fu", json.path("voice").asText());
+        assertEquals("Chinese", json.path("language").asText());
+        assertEquals("CustomVoice", json.path("task_type").asText());
+        assertEquals("pcm", json.path("response_format").asText());
+        assertTrue(json.path("stream").asBoolean());
+        assertEquals("audio", json.path("stream_format").asText());
+        assertEquals(CustomHttpTtsProvider.QWEN3_INSTRUCTIONS, json.path("instructions").asText());
+        assertTrue(json.path("text").isMissingNode());
+        assertTrue(json.path("sampleRate").isMissingNode());
+        verify(listener).onCompleted();
+    }
+
+    @Test
+    void keepsConfiguredQwen3Instructions() throws Exception {
+        provider.setEndpointUrl(base + "/v1/audio/speech");
+        provider.setStreamingTtsOptionsJson("{\"instructions\":\"请用平静的语气说\"}");
+        respond("/v1/audio/speech", "audio/wav", audio.toWave(audio.normalize(new byte[320], "pcm", 16000, 16000)));
+        http.generate(provider, new TtsGenerateRequest("测试", "serena", "wav", 8000, "AI_REALTIME_MRCP", Map.of()));
+        var json = mapper.readTree(body.get());
+        assertEquals("请用平静的语气说", json.path("instructions").asText());
+        assertEquals("serena", json.path("voice").asText());
+        assertEquals("wav", json.path("response_format").asText());
     }
 
     @Test

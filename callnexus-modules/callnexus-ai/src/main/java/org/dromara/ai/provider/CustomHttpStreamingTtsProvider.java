@@ -132,16 +132,23 @@ public class CustomHttpStreamingTtsProvider implements StreamingTtsProvider {
                     var request = new TtsGenerateRequest(part, voice, pcm ? "pcm" : "wav",
                         pcm ? source : rate, "AI_REALTIME_MRCP", Map.of("format", "pcm"));
                     log.info("AI MRCP TTS 路由，providerCode={}，type=CUSTOM_HTTP，mode={}，sampleRate={}",
-                        provider.getProviderCode(), pcm ? "PCM_STREAM" : "WAV_SENTENCE", rate);
+                        provider.getProviderCode(), pcm ? "PCM_STREAM" : "WAV_STREAM", rate);
                     if (pcm) {
                         streamPcm(request);
                     } else {
-                        var result = http.generate(provider, request);
-                        byte[] bytes = normalizer.normalize(result.audioBytes(), "wav", null, rate).bytes();
-                        if (bytes.length == 0) throw new ServiceException("本地合成返回空音频");
-                        if (cancelled()) return;
-                        startAudio();
-                        if (!cancelled()) listener.onAudio(bytes);
+                        try {
+                            streamPcm(request);
+                        } catch (Exception streamError) {
+                            if (audioStarted || cancelled()) throw streamError;
+                            log.info("AI MRCP TTS 流式整句失败，回退整段 WAV，providerCode={}，errorType={}",
+                                provider.getProviderCode(), streamError.getClass().getSimpleName());
+                            var result = http.generate(provider, request);
+                            byte[] bytes = normalizer.normalize(result.audioBytes(), "wav", null, rate).bytes();
+                            if (bytes.length == 0) throw new ServiceException("本地合成返回空音频");
+                            if (cancelled()) return;
+                            startAudio();
+                            if (!cancelled()) listener.onAudio(bytes);
+                        }
                     }
                 }
                 if (cancelled()) return;

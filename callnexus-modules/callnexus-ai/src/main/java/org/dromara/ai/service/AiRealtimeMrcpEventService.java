@@ -1004,6 +1004,7 @@ public class AiRealtimeMrcpEventService {
                     runtime.pendingSpeakSegments.clear();
                 }
                 runtime.speakSegmentSeq.set(0);
+                runtime.guidedEarlyReply.set(null);
                 runtime.currentTurn.set(turn);
                 runtime.audioTiming.set(new TurnAudioTiming(resolveTurnId(runtime, turn), generation,
                     recognitionAcceptedNanos, processStartedNanos));
@@ -1359,8 +1360,8 @@ public class AiRealtimeMrcpEventService {
             boolean allowSemanticConfirmation = intake != null
                 && intake.canEvaluateSemanticConfirmation(text, runtime.lastAssistantText);
             if (intake != null) {
-                String quickReply;
-                String quickPath;
+                String quickReply = null;
+                String quickPath = "FIELD";
                 synchronized (runtime.playbackTransitionLock) {
                     if (!isInputTaskCurrent(runtime, generation)) return;
                     intake.noteCallbackPreference(text);
@@ -1375,7 +1376,6 @@ public class AiRealtimeMrcpEventService {
                         quickPath = "LANDMARK";
                         quickReply = intake.locationFollowUp();
                     } else {
-                        quickPath = "CALLBACK";
                         intake.captureLandmark(text, runtime.lastAssistantText);
                         quickReply = switch (intake.captureCallback(text, runtime.guidedDraft.callerNumber(), runtime.lastAssistantText)) {
                             case NONE -> null;
@@ -1383,6 +1383,20 @@ public class AiRealtimeMrcpEventService {
                             case INVALID -> "这个号码位数不对，请您重新报一个方便回拨的号码。";
                             case CALLER_UNAVAILABLE -> "系统没有获取到可用的来电号码，请您报一个方便联系的号码。";
                         };
+                        if (quickReply != null) {
+                            quickPath = "CALLBACK";
+                        } else {
+                            quickPath = "SLOT";
+                            quickReply = intake.captureCurrentAnswer(text, runtime.lastAssistantText);
+                            if (quickReply == null) {
+                                quickPath = "LOCATION";
+                                quickReply = intake.captureSpokenLocation(text, runtime.lastAssistantText);
+                            }
+                            if (quickReply == null) {
+                                quickPath = "FIELD";
+                                quickReply = intake.captureAskedAnswer(text, runtime.lastAssistantText);
+                            }
+                        }
                     }
                 }
                 if (quickReply != null) {
@@ -1398,12 +1412,36 @@ public class AiRealtimeMrcpEventService {
                     return;
                 }
             }
+            if (pending == null && intake != null && !intake.active() && !intake.saved()) {
+                String started;
+                synchronized (runtime.playbackTransitionLock) {
+                    if (!isInputTaskCurrent(runtime, generation)) return;
+                    started = intake.startConfiguredRequest(text);
+                }
+                if (started != null) {
+                    turn.trace().setRoute("CONFIGURED_INTAKE");
+                    if (isInputTaskCurrent(runtime, generation)) {
+                        started = guardIntake(runtime, intake, started, null);
+                        if (started == null) return;
+                        log.info("AI 对话办事快捷处理，sessionId={}，turnId={}，path=CONFIGURED_INTAKE",
+                            runtime.entity.getId(), resolveTurnId(runtime, turn));
+                        agentService.recordGuidedExchange(runtime.agentId, runtime.entity.getConversationId(), text, started);
+                        completeIntentTurn(runtime, turn, started, "GUIDED", null);
+                    }
+                    return;
+                }
+            }
             var previous = runtime.lastCompletedGuidedTurn;
-            var capabilities = pending == null && previous != null && GuidedTurnRouting.answersLocationQuestion(text, previous.reply())
-                ? List.<GuidedTurnDecision.Capability>of() : businessSubflow.voiceCapabilities(runtime.agentId);
+            boolean answeringField = intake != null && intake.active() && !intake.saved() && previous != null
+                && !GuidedTurnRouting.isLiveQuery(text)
+                && (intake.asksCollectedField(previous.reply())
+                    || GuidedTurnRouting.select(text, true) == GuidedTurnRouting.Path.MODEL_NO_KNOWLEDGE);
+            var capabilities = pending == null && previous != null && answeringField
+                ? List.<GuidedTurnDecision.Capability>of() : guidedCapabilities(runtime);
             var guidedTurn = agentService.decideGuidedTurn(runtime.agentId, runtime.entity.getConversationId(),
                 text, intake, runtime.guidedHandoffGuidance, allowSemanticConfirmation, capabilities, previous,
-                pending == null ? null : pending.question().capabilityId());
+                pending == null ? null : pending.question().capabilityId(),
+                reply -> speakGuidedEarlyReply(runtime, turn, generation, reply));
             GuidedTurnDecision decision = guidedTurn.decision();
             if (!isInputTaskCurrent(runtime, generation)) return;
             if (decision == null || decision.action() == null) throw new ServiceException("无有效的对话办事动作");
@@ -1939,8 +1977,33 @@ public class AiRealtimeMrcpEventService {
         };
     }
 
+    private List<GuidedTurnDecision.Capability> guidedCapabilities(RuntimeSession runtime) {
+        if (runtime.voiceCapabilities == null) {
+            runtime.voiceCapabilities = List.copyOf(businessSubflow.voiceCapabilities(runtime.agentId));
+        }
+        return runtime.voiceCapabilities;
+    }
+
+    private void speakGuidedEarlyReply(RuntimeSession runtime, AiRealtimeCallTurn turn, long generation, String reply) {
+        if (StringUtils.isBlank(reply) || !isInputTaskCurrent(runtime, generation)) return;
+        runtime.llmStreaming.set(true);
+        if (!runtime.guidedEarlyReply.compareAndSet(null, reply)) return;
+        var metrics = PhoneTurnMetrics.current();
+        if (metrics != null && properties.isTtsEarlySegmentEnabled()) metrics.allowEarly();
+        LocalDateTime answeredAt = LocalDateTime.now();
+        turn.setAssistantText(reply);
+        turn.setTurnState("SPEAKING");
+        runtime.lastAssistantText = reply;
+        appendRealtimeTranscriptSegment(runtime, SPEAKER_AI, SOURCE_AI_GENERATED, reply, answeredAt, runtime.agentId);
+        log.info("AI 对话办事先播出口语，sessionId={}，turn={}，length={}",
+            runtime.entity.getId(), turn.getSequenceNo(), reply.length());
+        PhoneTurnMetrics.point("safeSentence");
+        enqueueSpeak(runtime, reply, generation);
+    }
+
     private void completeIntentTurn(RuntimeSession runtime, AiRealtimeCallTurn turn, String reply,
                                     String answerSource, PendingIntentAction action) {
+        String early = runtime.guidedEarlyReply.getAndSet(null);
         runtime.llmStreaming.set(false);
         LocalDateTime answeredAt = LocalDateTime.now();
         String answer = StringUtils.blankToDefault(reply, "");
@@ -1951,7 +2014,15 @@ public class AiRealtimeMrcpEventService {
         turnMapper.updateById(turn);
         if (StringUtils.isNotBlank(answer)) {
             runtime.lastAssistantText = answer;
-            appendRealtimeTranscriptSegment(runtime, SPEAKER_AI, SOURCE_AI_GENERATED, answer, answeredAt, runtime.agentId);
+            if (early == null) {
+                appendRealtimeTranscriptSegment(runtime, SPEAKER_AI, SOURCE_AI_GENERATED, answer, answeredAt, runtime.agentId);
+            } else if (answer.startsWith(early) && answer.length() > early.length()) {
+                appendRealtimeTranscriptSegment(runtime, SPEAKER_AI, SOURCE_AI_GENERATED,
+                    answer.substring(early.length()).strip(), answeredAt, runtime.agentId);
+            } else if (!answer.equals(early)) {
+                log.warn("对话办事先播报与最终答复不一致，sessionId={}，turn={}，earlyLength={}，finalLength={}",
+                    runtime.entity.getId(), turn.getSequenceNo(), early.length(), answer.length());
+            }
         }
         if (action != null) {
             runtime.postPlaybackAction.set(action);
@@ -1960,12 +2031,35 @@ public class AiRealtimeMrcpEventService {
             runtime.entity.getId(), runtime.businessCallId, turn.getSequenceNo(), answerSource,
             action == null ? null : action.actionType());
         if (StringUtils.isNotBlank(answer)) {
+            if (early != null && answer.equals(early)) {
+                finishGuidedPlaybackIfIdle(runtime, turn);
+                return;
+            }
+            if (early != null && answer.startsWith(early)) {
+                String rest = answer.substring(early.length()).strip();
+                if (StringUtils.isNotBlank(rest)) {
+                    PhoneTurnMetrics.point("safeSentence");
+                    enqueueSpeak(runtime, rest);
+                } else finishGuidedPlaybackIfIdle(runtime, turn);
+                return;
+            }
             PhoneTurnMetrics.point("safeSentence");
             enqueueSpeak(runtime, answer);
             return;
         }
         runtime.currentTurn.compareAndSet(turn, null);
         finishTurn(runtime, turn);
+    }
+
+    private void finishGuidedPlaybackIfIdle(RuntimeSession runtime, AiRealtimeCallTurn turn) {
+        boolean empty;
+        synchronized (runtime.pendingSpeakSegments) {
+            empty = runtime.pendingSpeakSegments.isEmpty();
+        }
+        if (empty && !runtime.waitingSpeakComplete.get()) {
+            runtime.currentTurn.compareAndSet(turn, null);
+            finishTurn(runtime, turn);
+        }
     }
 
     private String confirmationPrompt(AiIntentRecognitionResponse recognition) {
@@ -3137,8 +3231,8 @@ public class AiRealtimeMrcpEventService {
     }
 
     static boolean isConsultationReply(GuidedTurnDecision decision) {
-        return (decision.action() == GuidedTurnDecision.Action.CHAT || decision.action() == GuidedTurnDecision.Action.CHECK_MORE) && "simple".equals(decision.ticketKind())
-            && StringUtils.isNoneBlank(decision.reply(), decision.ticketTitle(), decision.ticketSummary());
+        return (decision.action() == GuidedTurnDecision.Action.CHAT || decision.action() == GuidedTurnDecision.Action.CHECK_MORE)
+            && "simple".equals(decision.ticketKind()) && StringUtils.isNotBlank(decision.reply());
     }
 
     static GuidedTurnDecision retainConsultationCandidate(GuidedTurnDecision completed, GuidedTurnDecision next) {
@@ -4668,6 +4762,8 @@ public class AiRealtimeMrcpEventService {
         /** 当前轮内的 TTS 段序号，随 speak 递增；每轮开始由 processTurn 重置。 */
         final AtomicInteger speakSegmentSeq = new AtomicInteger();
         volatile SentenceSegmenter segmenter;
+        private volatile List<GuidedTurnDecision.Capability> voiceCapabilities;
+        final AtomicReference<String> guidedEarlyReply = new AtomicReference<>();
         private final Set<String> recentRecognitionEventIds = new LinkedHashSet<>();
         private volatile String lastAssistantText;
         private volatile String workflowExecutionId;

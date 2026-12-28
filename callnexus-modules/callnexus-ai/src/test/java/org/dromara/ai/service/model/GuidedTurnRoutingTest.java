@@ -59,7 +59,11 @@ class GuidedTurnRoutingTest {
         assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("169栋2单元", true));
         assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("不是一号楼，是二号楼", true));
         assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("好的，好的。", true));
+        assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("在室内。", true));
+        assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("前面。", true));
+        assertEquals(MODEL_NO_KNOWLEDGE, GuidedTurnRouting.select("交给供水公司的。", true));
         assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("张三丰便民超市附近", false));
+        assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("在室内。", false));
     }
 
     @Test
@@ -71,5 +75,19 @@ class GuidedTurnRoutingTest {
         assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("是阳光花园吗？", true));
         assertEquals(LIVE_QUERY, GuidedTurnRouting.select("查一下我家水费，还要转人工", true));
         assertEquals(LIVE_QUERY, GuidedTurnRouting.select("几点来水", false));
+        assertTrue(GuidedTurnRouting.isLiveQuery("帮我查一下水费"));
+        assertFalse(GuidedTurnRouting.isLiveQuery("水费怎么交"));
+    }
+
+    @Test
+    void allowsStrictFallbackOnlyForClearKnowledgeQuestions() {
+        assertTrue(GuidedTurnRouting.allowsStrictKnowledgeFallback("什么是自来水"));
+        assertTrue(GuidedTurnRouting.allowsStrictKnowledgeFallback("请问过户要带什么材料？"));
+        assertTrue(GuidedTurnRouting.allowsStrictKnowledgeFallback("水费怎么交"));
+        assertFalse(GuidedTurnRouting.allowsStrictKnowledgeFallback("家里漏水了"));
+        assertFalse(GuidedTurnRouting.allowsStrictKnowledgeFallback("漏水了怎么办"));
+        assertFalse(GuidedTurnRouting.allowsStrictKnowledgeFallback("帮我查一下水费"));
+        assertFalse(GuidedTurnRouting.allowsStrictKnowledgeFallback("我要投诉"));
+        assertFalse(GuidedTurnRouting.allowsStrictKnowledgeFallback("转人工"));
     }
 }

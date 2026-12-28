@@ -41,9 +41,16 @@ public interface AiAgentApplicationService {
             this(decision, faqQuestion, faqScore, documentScore, null);
         }
     }
+    default GuidedTurn decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
+                                       boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
+                                       HistoryTurn previousTurn, String pendingCapabilityId) {
+        return decideGuidedTurn(agentId, conversationId, text, intake, handoffGuidance, allowSemanticConfirmation,
+            capabilities, previousTurn, pendingCapabilityId, null);
+    }
     GuidedTurn decideGuidedTurn(Long agentId, Long conversationId, String text, GuidedIntake intake, String handoffGuidance,
                                        boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
-                                       HistoryTurn previousTurn, String pendingCapabilityId);
+                                       HistoryTurn previousTurn, String pendingCapabilityId,
+                                       java.util.function.Consumer<String> earlyReply);
     void recordGuidedReply(Long agentId, Long conversationId, String reply);
     void recordGuidedReply(Long agentId, Long conversationId, String reply, GuidedTurn turn);
     void recordGuidedExchange(Long agentId, Long conversationId, String userText, String reply);

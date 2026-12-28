@@ -132,6 +132,8 @@ class AiRealtimeMrcpEventServiceTest {
         var chat = GuidedTurnDecision.Action.CHAT;
         assertTrue(AiRealtimeMrcpEventService.isConsultationReply(
             new GuidedTurnDecision(chat, "暂不能核实", Map.of(), "停水公告查询", "查询停水公告，暂无可核实结果", null, "simple")));
+        assertTrue(AiRealtimeMrcpEventService.isConsultationReply(
+            new GuidedTurnDecision(chat, "暂不能核实", Map.of(), null, null, null, "simple")));
         assertFalse(AiRealtimeMrcpEventService.isConsultationReply(
             new GuidedTurnDecision(chat, "您是查停水还是需要报修", Map.of(), null, null, null, null)));
         assertFalse(AiRealtimeMrcpEventService.isConsultationReply(

@@ -26,6 +26,8 @@ import org.dromara.customer.ticket.service.TicketProcessService;
 import org.dromara.customer.form.domain.FormBusinessType;
 import org.dromara.customer.form.service.DynamicFormSubmissionService;
 import org.dromara.customer.ticket.service.TicketUrgencyLevelService;
+import org.dromara.customer.ticket.support.InternalTicketDeptSupport;
+import org.dromara.customer.ticket.support.InternalTicketStageSupport;
 import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.dromara.customer.water.domain.WaterTicketDispatch;
 import org.dromara.customer.water.domain.WaterTicketSecondaryOp;
@@ -69,6 +71,8 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     private final DynamicFormSubmissionService formSubmissionService;
     private final ApplicationEventPublisher eventPublisher;
     private final JdbcTemplate jdbcTemplate;
+    private final InternalTicketStageSupport stageSupport;
+    private final InternalTicketDeptSupport deptSupport;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -77,8 +81,13 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("缺少操作类型");
         }
         Ticket ticket = requireTicket(ticketId);
-        ticketClaimService.assertWritable(ticket);
         String action = request.getAction().trim().toUpperCase(Locale.ROOT);
+        if (isInternalAgentAction(ticket, action)) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可" + internalAgentActionName(action));
+            ticketClaimService.assertInternalAgentWritable(ticket);
+        } else {
+            ticketClaimService.assertWritable(ticket);
+        }
         return switch (action) {
             case "URGE" -> urge(ticket, request);
             case "RESEND" -> resend(ticket, request);
@@ -102,15 +111,22 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("缺少操作类型");
         }
         Ticket ticket = requireTicket(ticketId);
-        // Dept check before claim, so wrong-dept auto-claim does not mask the real error
-        assertInternalTicketOperable(ticket);
-        ticketClaimService.assertWritable(ticket);
         String action = request.getAction().trim().toUpperCase(Locale.ROOT);
         if ("ACCEPT".equals(action)) {
             action = "SIGN";
         }
         if (!TicketHandlePaths.INTERNAL_ACTIONS.contains(action)) {
             throw new ServiceException("不支持的内部节点操作: " + action);
+        }
+        // Dept check before claim, so wrong-dept auto-claim does not mask the real error
+        assertInternalNodeActor(ticket, action);
+        if ("CLOSE".equals(action)) {
+            ticketClaimService.assertInternalAgentWritable(ticket);
+        } else if ("FOLLOW".equals(action) && deptSupport.matchesCreateDepartment(ticket)
+            && !deptSupport.matchesAssignDepartment(ticket) && !LoginHelper.isSuperAdmin()) {
+            ticketClaimService.assertInternalAgentWritable(ticket);
+        } else {
+            ticketClaimService.assertWritable(ticket);
         }
         String current = TicketHandlePaths.normalizeInternalNode(
             blankTo(ticket.getCurrentNodeName(), TicketHandlePaths.NODE_PENDING_SIGN));
@@ -128,6 +144,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 title = "签收";
                 ticket.setTicketStatus(TicketStatus.PROCESSING);
                 ticket.setSignPerson(operatorDisplayName());
+                ticket.setSignPhone(stageSupport.operatorPhone());
                 ticket.setSignTime(new Date());
             }
             case "DISPATCH" -> {
@@ -143,44 +160,53 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     : String.valueOf(request.getHandlerUserId());
                 if (request.getHandlerUserId() != null) {
                     ticket.setInternalHandlerId(request.getHandlerUserId());
+                    if (!StringUtils.hasText(request.getResponsiblePhone())) {
+                        ticket.setResponsiblePhone(stageSupport.phoneOf(request.getHandlerUserId()));
+                    }
                 }
                 ticket.setInternalHandlerName(handlerName);
-                ticket.setAssignTime(new Date());
+                Date assignAt = new Date();
+                ticket.setAssignTime(assignAt);
                 if (StringUtils.hasText(request.getResponsiblePhone())) {
                     ticket.setResponsiblePhone(request.getResponsiblePhone().trim());
                 }
+                if (!StringUtils.hasText(ticket.getResponsiblePhone())) {
+                    throw new ServiceException("请填写责任人联系电话");
+                }
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
-                }
-                Date expectedAt = parseInternalDateTime(request.getExpectedArrivalAt());
-                if (expectedAt == null && !Boolean.TRUE.equals(ticket.getSkipArrival())) {
-                    // 样例规则：预计进场默认发单/派工 +1 小时
-                    expectedAt = Date.from(LocalDateTime.now().plusHours(1).atZone(ZoneId.systemDefault()).toInstant());
-                }
-                if (expectedAt != null) {
+                    ticket.setExpectedArrivalAt(null);
+                    ticket.setExpectedArrivalSystemAt(null);
+                    ticket.setArrivalOnTime("无需进场");
+                } else {
+                    ticket.setSkipArrival(false);
+                    // 派工后 1 小时内进场，超时记未及时
+                    Date expectedAt = Date.from(assignAt.toInstant().plusSeconds(3600));
                     ticket.setExpectedArrivalAt(expectedAt);
-                    ticket.setExpectedArrivalSystemAt(new Date());
+                    ticket.setExpectedArrivalSystemAt(assignAt);
+                    ticket.setArrivalOnTime(null);
                 }
                 next = TicketHandlePaths.NODE_DISPATCHED;
                 title = "派工";
                 extra.put("handlerUserId", request.getHandlerUserId());
                 extra.put("handlerUserName", handlerName);
+                extra.put("responsiblePhone", ticket.getResponsiblePhone());
                 extra.put("skipArrival", Boolean.TRUE.equals(ticket.getSkipArrival()));
             }
             case "ARRIVE" -> {
                 if (!TicketHandlePaths.NODE_DISPATCHED.equals(current)
-                    && !TicketHandlePaths.NODE_ARRIVED.equals(current)
-                    && !TicketHandlePaths.NODE_PROCESSING.equals(current)) {
+                    && !TicketHandlePaths.NODE_ARRIVED.equals(current)) {
                     throw new ServiceException("当前节点「" + current + "」不可登记进场");
                 }
+                ticket.setArrivePerson(operatorDisplayName());
+                ticket.setArrivePhone(stageSupport.operatorPhone());
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
                     ticket.setArrivalNote(StringUtils.hasText(request.getArrivalNote())
                         ? request.getArrivalNote().trim()
                         : (StringUtils.hasText(request.getContent()) ? request.getContent().trim() : "无需进场"));
-                    next = TicketHandlePaths.NODE_PROCESSING.equals(current)
-                        ? TicketHandlePaths.NODE_PROCESSING
-                        : TicketHandlePaths.NODE_ARRIVED;
+                    ticket.setArrivalOnTime("无需进场");
+                    next = TicketHandlePaths.NODE_ARRIVED;
                     title = "无需进场";
                     extra.put("skipArrival", true);
                 } else {
@@ -188,27 +214,28 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     if (arrivalAt == null) {
                         throw new ServiceException("请填写实际进场时间");
                     }
+                    String arrivalAttachments = request.getArrivalAttachments() == null
+                        ? "" : request.getArrivalAttachments().trim();
+                    if (!InternalTicketStageSupport.hasAttachments(arrivalAttachments)) {
+                        throw new ServiceException("请上传抵达目的地照片");
+                    }
                     String arrivalNote = StringUtils.hasText(request.getArrivalNote())
                         ? request.getArrivalNote().trim()
                         : (StringUtils.hasText(request.getContent()) ? request.getContent().trim() : "");
                     ticket.setSkipArrival(false);
                     ticket.setArrivalAt(arrivalAt);
                     ticket.setActualArrivalSystemAt(new Date());
+                    ticket.setArrivalAttachments(arrivalAttachments);
                     if (StringUtils.hasText(arrivalNote)) {
                         ticket.setArrivalNote(arrivalNote);
                     }
-                    if (request.getArrivalAttachments() != null) {
-                        ticket.setArrivalAttachments(request.getArrivalAttachments().trim());
-                    }
-                    next = TicketHandlePaths.NODE_PROCESSING.equals(current)
-                        ? TicketHandlePaths.NODE_PROCESSING
-                        : TicketHandlePaths.NODE_ARRIVED;
+                    ticket.setArrivalOnTime(inferArrivalOnTime(ticket));
+                    next = TicketHandlePaths.NODE_ARRIVED;
                     title = "进场";
                     extra.put("arrivalAt", request.getArrivalAt());
-                    if (StringUtils.hasText(ticket.getArrivalAttachments())) {
-                        extra.put("attachments", ticket.getArrivalAttachments().trim());
-                        extra.put("hasAttachments", true);
-                    }
+                    extra.put("arrivalOnTime", ticket.getArrivalOnTime());
+                    extra.put("attachments", ticket.getArrivalAttachments());
+                    extra.put("hasAttachments", true);
                 }
             }
             case "PROCESS" -> {
@@ -225,12 +252,22 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 if (!StringUtils.hasText(result) && !StringUtils.hasText(ticket.getHandleMeasure())) {
                     throw new ServiceException("请填写处理措施或处理情况");
                 }
+                String processAttachments = request.getHandleAttachments() == null
+                    ? blankTo(ticket.getHandleAttachments(), "")
+                    : request.getHandleAttachments().trim();
+                if (!Boolean.TRUE.equals(ticket.getSkipArrival())
+                    && !InternalTicketStageSupport.hasAttachments(processAttachments)) {
+                    throw new ServiceException("请上传处理中工作照片");
+                }
                 if (StringUtils.hasText(result)) {
                     ticket.setHandleResult(result);
                 }
-                if (request.getHandleAttachments() != null) {
-                    ticket.setHandleAttachments(request.getHandleAttachments().trim());
+                ticket.setHandleAttachments(processAttachments);
+                if (ticket.getProcessAt() == null) {
+                    ticket.setProcessAt(new Date());
                 }
+                ticket.setProcessPerson(operatorDisplayName());
+                ticket.setProcessPhone(stageSupport.operatorPhone());
                 next = TicketHandlePaths.NODE_PROCESSING;
                 title = "处理中";
                 if (StringUtils.hasText(ticket.getHandleAttachments())) {
@@ -238,50 +275,63 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                     extra.put("hasAttachments", true);
                 }
             }
-            case "REPORT" -> {
+            case "COMPLETE" -> {
                 if (!TicketHandlePaths.NODE_PROCESSING.equals(current)
-                    && !TicketHandlePaths.NODE_REPORTED.equals(current)
-                    && !TicketHandlePaths.NODE_ARRIVED.equals(current)
-                    && !TicketHandlePaths.NODE_DISPATCHED.equals(current)) {
-                    throw new ServiceException("当前节点「" + current + "」不可上报");
+                    && !TicketHandlePaths.NODE_COMPLETED.equals(current)) {
+                    throw new ServiceException("当前节点「" + current + "」不可登记处理完毕");
                 }
-                if (Boolean.TRUE.equals(request.getSkipArrival())) {
-                    ticket.setSkipArrival(true);
+                String completeAttachments = request.getCompleteAttachments() == null
+                    ? blankTo(ticket.getCompleteAttachments(), "")
+                    : request.getCompleteAttachments().trim();
+                if (!Boolean.TRUE.equals(ticket.getSkipArrival())
+                    && !InternalTicketStageSupport.hasAttachments(completeAttachments)) {
+                    throw new ServiceException("请上传处理完毕照片");
                 }
-                String cause = StringUtils.hasText(request.getEventCause())
-                    ? request.getEventCause().trim() : blankTo(ticket.getEventCause(), "");
-                String measure = StringUtils.hasText(request.getHandleMeasure())
-                    ? request.getHandleMeasure().trim() : blankTo(ticket.getHandleMeasure(), "");
-                String report = StringUtils.hasText(request.getHandleResult())
-                    ? request.getHandleResult().trim()
-                    : blankTo(ticket.getHandleResult(), "");
-                if (!StringUtils.hasText(report) && StringUtils.hasText(request.getContent())) {
-                    report = request.getContent().trim();
+                String completeNote = StringUtils.hasText(request.getCompleteNote())
+                    ? request.getCompleteNote().trim()
+                    : (StringUtils.hasText(request.getContent()) ? request.getContent().trim() : "");
+                ticket.setCompleteAttachments(completeAttachments);
+                if (StringUtils.hasText(completeNote)) {
+                    ticket.setCompleteNote(completeNote);
                 }
-                if (!StringUtils.hasText(cause)) {
-                    throw new ServiceException("请填写事件原因");
+                if (ticket.getCompleteAt() == null) {
+                    ticket.setCompleteAt(new Date());
                 }
-                if (!StringUtils.hasText(measure)) {
-                    throw new ServiceException("请填写处理措施");
-                }
-                if (!StringUtils.hasText(report)) {
-                    throw new ServiceException("请填写处理结果");
-                }
-                ticket.setEventCause(cause);
-                ticket.setHandleMeasure(measure);
-                ticket.setHandleResult(report);
-                ticket.setReportTime(new Date());
-                ticket.setReporterName(operatorDisplayName());
-                if (request.getHandleAttachments() != null) {
-                    ticket.setHandleAttachments(request.getHandleAttachments().trim());
-                }
-                next = TicketHandlePaths.NODE_REPORTED;
-                title = "上报";
-                if (StringUtils.hasText(ticket.getHandleAttachments())) {
-                    extra.put("attachments", ticket.getHandleAttachments().trim());
+                ticket.setCompletePerson(operatorDisplayName());
+                ticket.setCompletePhone(stageSupport.operatorPhone());
+                next = TicketHandlePaths.NODE_COMPLETED;
+                title = "处理完毕";
+                if (StringUtils.hasText(ticket.getCompleteAttachments())) {
+                    extra.put("attachments", ticket.getCompleteAttachments().trim());
                     extra.put("hasAttachments", true);
                 }
-                extra.put("skipArrival", Boolean.TRUE.equals(ticket.getSkipArrival()));
+            }
+            case "REPORT" -> {
+                if (!TicketHandlePaths.NODE_COMPLETED.equals(current)
+                    && !TicketHandlePaths.NODE_REPORTED.equals(current)) {
+                    throw new ServiceException("请先完成「处理完毕」后再上报");
+                }
+                String summary = StringUtils.hasText(request.getReportSummary())
+                    ? request.getReportSummary().trim()
+                    : (StringUtils.hasText(request.getContent()) ? request.getContent().trim()
+                        : blankTo(ticket.getReportSummary(), ""));
+                if (!StringUtils.hasText(summary)) {
+                    throw new ServiceException("请填写本次工单处理总结");
+                }
+                String cause = StringUtils.hasText(request.getEventCause())
+                    ? request.getEventCause().trim() : blankTo(ticket.getEventCause(), summary);
+                String measure = StringUtils.hasText(request.getHandleMeasure())
+                    ? request.getHandleMeasure().trim() : blankTo(ticket.getHandleMeasure(), summary);
+                ticket.setReportSummary(summary);
+                ticket.setEventCause(cause);
+                ticket.setHandleMeasure(measure);
+                ticket.setHandleResult(summary);
+                ticket.setReportTime(new Date());
+                ticket.setReporterName(operatorDisplayName());
+                ticket.setReportPhone(stageSupport.operatorPhone());
+                next = TicketHandlePaths.NODE_REPORTED;
+                title = "上报";
+                extra.put("reportSummary", summary);
             }
             case "FOLLOW" -> {
                 String followContent = StringUtils.hasText(request.getContent())
@@ -311,16 +361,14 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 return ticketApplicationService.get(ticket.getId());
             }
             case "CLOSE" -> {
-                if (!TicketHandlePaths.NODE_REPORTED.equals(current)
-                    && !TicketHandlePaths.NODE_PROCESSING.equals(current)) {
-                    throw new ServiceException("仅「上报」或「处理中」可办结");
+                if (!TicketHandlePaths.NODE_REPORTED.equals(current)) {
+                    throw new ServiceException("请先上报处理总结后再办结");
                 }
-                if (!StringUtils.hasText(ticket.getEventCause())
-                    || !StringUtils.hasText(ticket.getHandleMeasure())
-                    || !StringUtils.hasText(ticket.getHandleResult())) {
-                    throw new ServiceException("请先完成上报（事件原因/处理措施/处理结果）后再办结");
+                if (!StringUtils.hasText(ticket.getReportSummary())
+                    && !StringUtils.hasText(ticket.getHandleResult())) {
+                    throw new ServiceException("请先上报本次工单处理总结后再办结");
                 }
-                assertInternalCloseActor(ticket, request, extra);
+                extra.put("closeBy", "AGENT_DEPT");
                 assertInternalVisitBeforeClose(ticket);
                 if (Boolean.TRUE.equals(request.getSkipArrival())) {
                     ticket.setSkipArrival(true);
@@ -336,6 +384,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 ticket.setResolvedAt(new Date());
                 ticket.setClosedAt(new Date());
                 ticket.setCloserName(operatorDisplayName());
+                ticket.setCloserPhone(stageSupport.operatorPhone());
             }
             default -> throw new ServiceException("不支持的内部节点操作: " + action);
         }
@@ -352,8 +401,14 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         if ("ARRIVE".equals(action) && StringUtils.hasText(ticket.getArrivalNote())) {
             content = ticket.getArrivalNote();
         }
-        if (("PROCESS".equals(action) || "REPORT".equals(action)) && StringUtils.hasText(ticket.getHandleResult())) {
+        if ("PROCESS".equals(action) && StringUtils.hasText(ticket.getHandleResult())) {
             content = ticket.getHandleResult();
+        }
+        if ("COMPLETE".equals(action) && StringUtils.hasText(ticket.getCompleteNote())) {
+            content = ticket.getCompleteNote();
+        }
+        if ("REPORT".equals(action) && StringUtils.hasText(ticket.getReportSummary())) {
+            content = ticket.getReportSummary();
         }
         if ("CLOSE".equals(action)) {
             eventPublisher.publishEvent(new TicketSampleRequested(ticket.getTenantId(), ticket.getId()));
@@ -379,7 +434,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             ));
         }
         // 上报/处理中/办结到达策略触发节点后，按同一套回访条件分流人工/智能体
-        if ("REPORT".equals(action) || "PROCESS".equals(action) || "CLOSE".equals(action)) {
+        if ("REPORT".equals(action) || "PROCESS".equals(action) || "COMPLETE".equals(action) || "CLOSE".equals(action)) {
             maybeApplyInternalVisitPolicy(ticket);
         }
         return ticketApplicationService.get(ticket.getId());
@@ -472,45 +527,35 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             ticket.setMisjudgedFlag("没有误判");
         }
 
-        String arrivalOnTime = StringUtils.hasText(request.getArrivalOnTime())
-            ? request.getArrivalOnTime().trim() : "";
-        if (!StringUtils.hasText(arrivalOnTime)) {
-            if (skipArrival) {
-                arrivalOnTime = "无需进场";
-            } else {
-                arrivalOnTime = inferArrivalOnTime(ticket);
-            }
+        String arrivalOnTime;
+        if (skipArrival) {
+            arrivalOnTime = "无需进场";
+        } else if (StringUtils.hasText(ticket.getArrivalOnTime())
+            && !"无需进场".equals(ticket.getArrivalOnTime())) {
+            arrivalOnTime = ticket.getArrivalOnTime();
+        } else {
+            arrivalOnTime = inferArrivalOnTime(ticket);
         }
         ticket.setArrivalOnTime(arrivalOnTime);
 
-        String overtime = StringUtils.hasText(request.getOvertime())
-            ? request.getOvertime().trim() : "";
-        if (!StringUtils.hasText(overtime)) {
-            overtime = inferOvertime(ticket);
-        }
-        ticket.setOvertimeFlag(overtime);
+        ticket.setOvertimeFlag(inferOvertime(ticket));
     }
 
     private String inferArrivalOnTime(Ticket ticket) {
-        if (ticket.getExpectedArrivalAt() == null || ticket.getArrivalAt() == null) {
-            return "及时";
-        }
-        return ticket.getArrivalAt().after(ticket.getExpectedArrivalAt()) ? "未及时" : "及时";
+        return stageSupport.inferArrivalOnTime(ticket);
     }
 
     private String inferOvertime(Ticket ticket) {
-        Date reportAt = ticket.getReportTime() != null ? ticket.getReportTime() : new Date();
-        Date dueAt = ticket.getDueAt();
-        if (dueAt != null) {
-            return reportAt.after(dueAt) ? "超时" : "未超时";
+        if (Boolean.TRUE.equals(ticket.getSkipArrival())) {
+            return "未超时";
         }
-        Integer limit = ticket.getResolutionLimitMinutes();
-        Date created = ticket.getCreateTime();
-        if (limit != null && limit > 0 && created != null) {
-            Date deadline = Date.from(created.toInstant().plusSeconds(limit * 60L));
-            return reportAt.after(deadline) ? "超时" : "未超时";
+        Date start = ticket.getDispatchAt() != null ? ticket.getDispatchAt() : ticket.getCreateTime();
+        Date arrival = ticket.getArrivalAt();
+        if (start == null || arrival == null) {
+            return "未超时";
         }
-        return "未超时";
+        long minutes = Math.max(0L, (arrival.getTime() - start.getTime()) / 60000L);
+        return minutes > 60 ? "超时" : "未超时";
     }
 
     private String buildInternalCloseContent(Ticket ticket) {
@@ -571,6 +616,16 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private void assertInternalTicketOperable(Ticket ticket) {
+        assertInternalTicketActive(ticket);
+        if (LoginHelper.isSuperAdmin()) {
+            return;
+        }
+        if (!deptSupport.matchesAssignDepartment(ticket)) {
+            throw new ServiceException("仅转办部门人员可办理内部工单中间环节");
+        }
+    }
+
+    private void assertInternalTicketActive(Ticket ticket) {
         if (!TicketHandlePaths.isInternal(ticket.getHandlePath())
             || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
             throw new ServiceException("仅内部工单支持节点推进；管网管理部请走二级推送");
@@ -585,43 +640,60 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         if (TicketHandlePaths.NODE_CLOSED.equals(blankTo(ticket.getCurrentNodeName(), ""))) {
             throw new ServiceException("工单已办结");
         }
+    }
+
+    private void assertInternalNodeActor(Ticket ticket, String action) {
+        assertInternalTicketActive(ticket);
         if (LoginHelper.isSuperAdmin()) {
             return;
         }
-        if (!matchesAssignDepartment(ticket)) {
-            throw new ServiceException("仅转办部门人员可操作内部工单");
+        if ("CLOSE".equals(action)) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可办结");
+            return;
+        }
+        if ("FOLLOW".equals(action)) {
+            if (deptSupport.matchesAssignDepartment(ticket) || deptSupport.matchesCreateDepartment(ticket)) {
+                return;
+            }
+            throw new ServiceException("仅坐席部门或转办部门可跟进内部工单");
+        }
+        if (!deptSupport.matchesAssignDepartment(ticket)) {
+            throw new ServiceException("仅转办部门人员可办理签收、派工、进场、处理和上报");
         }
     }
 
-    /**
-     * Close actor: assigned handler preferred; same-dept may proxy with 代办说明 in remark.
-     * Assign-dept gate already done by {@link #assertInternalTicketOperable}.
-     */
-    private void assertInternalCloseActor(Ticket ticket, TicketInternalNodeRequest request, Map<String, Object> extra) {
+    private void assertInternalCreateDepartment(Ticket ticket, String message) {
+        if (!deptSupport.isInternalOperableTicket(ticket)) {
+            return;
+        }
         if (LoginHelper.isSuperAdmin()) {
-            extra.put("closeBy", "ADMIN");
             return;
         }
-        Long userId = LoginHelper.getUserId();
-        Long handlerId = ticket.getInternalHandlerId();
-        if (handlerId == null) {
-            // Not dispatched yet — assign-dept staff may still close after report path
-            extra.put("closeBy", "DEPT");
-            return;
+        if (!deptSupport.matchesCreateDepartment(ticket)) {
+            throw new ServiceException(message);
         }
-        if (userId != null && userId.equals(handlerId)) {
-            extra.put("closeBy", "HANDLER");
-            return;
+    }
+
+    private boolean isInternalAgentAction(Ticket ticket, String action) {
+        if (!deptSupport.isInternalOperableTicket(ticket)) {
+            return false;
         }
-        String remark = request != null ? blankTo(request.getRemark(), "").trim() : "";
-        if (!StringUtils.hasText(remark)) {
-            String who = blankTo(ticket.getInternalHandlerName(), "派工责任人");
-            throw new ServiceException("办结主责为「" + who + "」；代办请在备注中填写代办说明");
-        }
-        extra.put("closeBy", "PROXY");
-        extra.put("proxyRemark", remark);
-        extra.put("handlerUserId", String.valueOf(handlerId));
-        extra.put("handlerUserName", blankTo(ticket.getInternalHandlerName(), ""));
+        return "URGE".equals(action) || "RESEND".equals(action) || "TERMINATE".equals(action)
+            || "REDISPATCH".equals(action) || "EDIT".equals(action)
+            || "VISIT".equals(action) || "SATISFACTION".equals(action);
+    }
+
+    private static String internalAgentActionName(String action) {
+        return switch (action) {
+            case "URGE" -> "催办";
+            case "RESEND" -> "重发";
+            case "TERMINATE" -> "终止";
+            case "REDISPATCH" -> "重新派发";
+            case "EDIT" -> "修改受理信息";
+            case "VISIT" -> "回访分流";
+            case "SATISFACTION" -> "登记满意度";
+            default -> "操作";
+        };
     }
 
     /**
@@ -810,7 +882,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("管网二级工单无催办接口，填错请终止后重发");
         }
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
-            assertInternalTicketOperable(ticket);
+            assertInternalCreateDepartment(ticket, "仅坐席部门可催办");
             assertInternalSecondaryOp(ticket);
             ticket.setUrgedFlag("是");
             ticketMapper.updateById(ticket);
@@ -840,6 +912,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             throw new ServiceException("管网二级工单无重发补充接口，请先终止再重发");
         }
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可重发");
             assertInternalSecondaryOp(ticket);
             String prevNode = blankTo(ticket.getCurrentNodeName(), "");
             Map<String, Object> extra = secondaryExtra(request, null, null);
@@ -885,6 +958,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
                 ? "请填写终止原因（需用户明确不需要再处理）"
                 : "请填写终止原因（填错或不再办理）");
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可终止");
             assertInternalSecondaryOp(ticket);
             Map<String, Object> extra = secondaryExtra(request, null, null);
             extra.put("scope", "INTERNAL");
@@ -945,6 +1019,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
         String content = firstNonBlank(request.getContent(), "终止后重新派发");
         Map<String, Object> extra = secondaryExtra(request, null, null);
         if (TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertInternalCreateDepartment(ticket, "仅坐席部门可重新派发");
             extra.put("scope", "INTERNAL");
             resetInternalAfterTerminate(ticket);
             appendEvent(ticket, "REDISPATCH", "重新派发", content, extra);
@@ -1005,6 +1080,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             .set(Ticket::getCurrentNodeCode, "PENDING_SIGN")
             .set(Ticket::getCurrentNodeName, TicketHandlePaths.NODE_PENDING_SIGN)
             .set(Ticket::getSignPerson, null)
+            .set(Ticket::getSignPhone, null)
             .set(Ticket::getSignTime, null)
             .set(Ticket::getAssignTime, null)
             .set(Ticket::getInternalHandlerId, null)
@@ -1016,13 +1092,30 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             .set(Ticket::getActualArrivalSystemAt, null)
             .set(Ticket::getArrivalNote, null)
             .set(Ticket::getArrivalAttachments, null)
+            .set(Ticket::getArrivePerson, null)
+            .set(Ticket::getArrivePhone, null)
             .set(Ticket::getSkipArrival, false)
+            .set(Ticket::getArrivalOnTime, null)
+            .set(Ticket::getProcessAt, null)
+            .set(Ticket::getProcessPerson, null)
+            .set(Ticket::getProcessPhone, null)
+            .set(Ticket::getCompleteAt, null)
+            .set(Ticket::getCompletePerson, null)
+            .set(Ticket::getCompletePhone, null)
+            .set(Ticket::getCompleteNote, null)
+            .set(Ticket::getCompleteAttachments, null)
             .set(Ticket::getEventCause, null)
             .set(Ticket::getHandleMeasure, null)
             .set(Ticket::getHandleResult, null)
             .set(Ticket::getHandleAttachments, null)
             .set(Ticket::getReportTime, null)
             .set(Ticket::getReporterName, null)
+            .set(Ticket::getReportPhone, null)
+            .set(Ticket::getReportSummary, null)
+            .set(Ticket::getCloserPhone, null)
+            .set(Ticket::getDispatchPerson, stageSupport.operatorName())
+            .set(Ticket::getDispatchPhone, stageSupport.operatorPhone())
+            .set(Ticket::getDispatchAt, new Date())
             .set(Ticket::getVisitMode, "NONE")
             .set(Ticket::getVisitStatus, "NONE")
             .set(Ticket::getClaimUserId, null)
@@ -1311,6 +1404,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private TicketResponse visitMode(Ticket ticket, TicketProcessActionRequest request) {
+        assertInternalCreateDepartment(ticket, "仅坐席部门可回访分流");
         assertFormalReportedForVisit(ticket);
         String mode = blankTo(request.getVisitMode(), "").toUpperCase(Locale.ROOT);
         if (!List.of("NONE", "MANUAL", "AI").contains(mode)) {
@@ -1400,6 +1494,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private TicketResponse satisfaction(Ticket ticket, TicketProcessActionRequest request) {
+        assertInternalCreateDepartment(ticket, "仅坐席部门可登记满意度");
         assertFormalReportedForVisit(ticket);
         if (!StringUtils.hasText(request.getSatisfaction()) && !StringUtils.hasText(request.getCustomerOpinion())) {
             throw new ServiceException("请填写满意度或客户意见");
@@ -1429,7 +1524,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
     }
 
     private TicketResponse followInternal(Ticket ticket, TicketProcessActionRequest request) {
-        assertInternalTicketOperable(ticket);
+        assertInternalNodeActor(ticket, "FOLLOW");
         String content = requireContent(request.getContent(), "请填写跟进内容");
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("action", "FOLLOW");
@@ -1456,7 +1551,7 @@ public class TicketProcessServiceImpl implements TicketProcessService {
             || TicketHandlePaths.isPipeNetworkDept(ticket.getAssignDeptName())) {
             throw new ServiceException("当前仅内部工单支持修改受理信息");
         }
-        assertInternalTicketOperable(ticket);
+        assertInternalCreateDepartment(ticket, "仅坐席部门可修改受理信息");
         assertInternalSecondaryOp(ticket);
 
         Map<String, Object> changes = new LinkedHashMap<>();

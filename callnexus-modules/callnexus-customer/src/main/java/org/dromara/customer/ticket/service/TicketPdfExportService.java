@@ -143,12 +143,14 @@ public class TicketPdfExportService {
 
         // flow steps
         if (isFormal(ticket)) {
-            String[] steps = {"待签收", "已签收", "派工", "进场", "处理中", "上报", "办结"};
             boolean internal = TicketHandlePaths.isInternal(ticket.getHandlePath());
+            String[] steps = internal
+                ? TicketHandlePaths.INTERNAL_STEPS.toArray(String[]::new)
+                : new String[]{"待签收", "已签收", "派工", "进场", "处理中", "上报", "办结"};
             String dispatchStatus = internal
                 ? first(ticket.getCurrentNodeName(), ticket.getDispatchStatus())
                 : first(dispatch == null ? null : dispatch.getStatus(), ticket.getDispatchStatus());
-            int active = resolveActiveStep(dispatchStatus);
+            int active = internal ? resolveInternalActiveStep(dispatchStatus) : resolveActiveStep(dispatchStatus);
             if (!internal && active < 0 && !StringUtils.hasText(ticket.getExternalTicketNo())
                 && (dispatch == null || !StringUtils.hasText(dispatch.getExternalTicketNo()))) {
                 writeText(ctx, FONT_SIZE, MARGIN + 160, yTop - 34, "环节：未推送二级");
@@ -172,7 +174,7 @@ public class TicketPdfExportService {
                     fillCircle(ctx.cs, cx, cy, current ? 6f : 5f);
                     ctx.cs.setNonStrokingColor(Color.WHITE);
                     fillCircle(ctx.cs, cx, cy, 2.2f);
-                    writeText(ctx, 7.5f, cx - 12, yTop - 40, steps[i]);
+                    writeText(ctx, internal ? 6.5f : 7.5f, cx - (internal ? 14 : 12), yTop - 40, steps[i]);
                 }
             }
         } else {
@@ -317,7 +319,7 @@ public class TicketPdfExportService {
         writeWrappedInBox(ctx,
             encodeSafe(ctx.font, "虚线框内容可根据实际发生情况进行录入；每次节点都需要有系统自动生成时间；"
                 + "进场：由发单时间与系统时间自动生成实际进场时间1小时为节点自动判定；"
-                + "超时：由系统自动生成最终上报时间与发单时间为节点，客服人为录入时限后自动判定"),
+                + "超时：按进场时间减派单时间计算，超过1小时记为超时；是否与工时关联待定"),
             MARGIN, ctx.y - 40, ctx.page.getMediaBox().getWidth() - MARGIN * 2, 28);
         ctx.y -= 44;
     }
@@ -459,13 +461,17 @@ public class TicketPdfExportService {
         }
 
         rows.add(CellRow.triple(
+            "派单时间", formatTime(ticket.getDispatchAt()),
+            "派单人", namePhone(ticket.getDispatchPerson(), ticket.getDispatchPhone()),
+            "转办部门", dept));
+        rows.add(CellRow.triple(
             "签收(部门)", dept,
-            "签收人", safe(ticket.getSignPerson(), "-"),
+            "签收人", namePhone(ticket.getSignPerson(), ticket.getSignPhone()),
             "签收时间", formatTime(ticket.getSignTime())));
         rows.add(CellRow.quad(
             "派工(部门)", dept,
             "*派工时间", formatTime(ticket.getAssignTime()),
-            "责任人", safe(ticket.getInternalHandlerName(), "-"),
+            "责任人", namePhone(ticket.getInternalHandlerName(), ticket.getResponsiblePhone()),
             "*联系电话", safe(ticket.getResponsiblePhone(), "-")));
         rows.add(CellRow.pair("预计进场", formatTime(ticket.getExpectedArrivalAt()),
             "预计系统时间", formatTime(ticket.getExpectedArrivalSystemAt())));
@@ -475,18 +481,30 @@ public class TicketPdfExportService {
         String actualArrivalSys = Boolean.TRUE.equals(ticket.getSkipArrival())
             ? "-"
             : formatTime(ticket.getActualArrivalSystemAt());
-        rows.add(CellRow.pair("实际进场", actualArrival, "实际系统时间", actualArrivalSys));
-        if (StringUtils.hasText(ticket.getArrivalNote())) {
-            rows.add(CellRow.full("进场情况", ticket.getArrivalNote().trim()));
-        }
-        rows.add(CellRow.full("*事件原因", safe(ticket.getEventCause(), "-")));
-        rows.add(CellRow.full("*处理措施", safe(ticket.getHandleMeasure(), "-")));
-        rows.add(CellRow.full("*处理结果", safe(ticket.getHandleResult(), "-")));
+        rows.add(CellRow.triple("实际进场", actualArrival, "进场人",
+            namePhone(ticket.getArrivePerson(), ticket.getArrivePhone()),
+            "进场及时", safe(ticket.getArrivalOnTime(), "-")));
+        rows.add(CellRow.pair("实际系统时间", actualArrivalSys, "进场情况", safe(ticket.getArrivalNote(), "-")));
+        rows.add(CellRow.triple(
+            "处理中时间", formatTime(ticket.getProcessAt()),
+            "处理人", namePhone(ticket.getProcessPerson(), ticket.getProcessPhone()),
+            "处理情况", safe(ticket.getHandleResult(), "-")));
+        rows.add(CellRow.triple(
+            "处理完毕时间", formatTime(ticket.getCompleteAt()),
+            "完毕人", namePhone(ticket.getCompletePerson(), ticket.getCompletePhone()),
+            "完毕说明", safe(ticket.getCompleteNote(), "-")));
+        rows.add(CellRow.full("处理总结", safe(first(ticket.getReportSummary(), ticket.getHandleResult()), "-")));
         rows.add(CellRow.pair("上报时间", formatTime(ticket.getReportTime()),
-            "上报人", safe(ticket.getReporterName(), "-")));
-        String attachText = formatAttachments(mergeRawIds(ticket.getArrivalAttachments(), ticket.getHandleAttachments()));
+            "上报人", namePhone(ticket.getReporterName(), ticket.getReportPhone())));
+        String attachText = formatAttachments(mergeRawIds(
+            mergeRawIds(ticket.getArrivalAttachments(), ticket.getHandleAttachments()),
+            ticket.getCompleteAttachments()));
         rows.add(CellRow.full("附件", attachText));
         return rows;
+    }
+
+    private static String namePhone(String name, String phone) {
+        return org.dromara.customer.ticket.support.InternalTicketStageSupport.namePhone(name, phone);
     }
 
     private List<CellRow> internalCloseCells(TicketResponse ticket) {
@@ -503,7 +521,7 @@ public class TicketPdfExportService {
             "满意", safe(ticket.getCloseSatisfaction(), "-")));
         rows.add(CellRow.triple(
             "办结时间", formatTime(ticket.getClosedAt() != null ? ticket.getClosedAt() : ticket.getResolvedAt()),
-            "办结人", safe(ticket.getCloserName(), "-"),
+            "办结人", namePhone(ticket.getCloserName(), ticket.getCloserPhone()),
             "责任方", safe(ticket.getCloseResponsibility(), "-")));
         rows.add(CellRow.full("反馈意见", safe(ticket.getCloseUserOpinion(), "-")));
         rows.add(CellRow.full("备注", safe(ticket.getCloseRemark(), "-")));
@@ -522,6 +540,23 @@ public class TicketPdfExportService {
         if (status.contains("已签收") || status.contains("签收")) return 1;
         if (status.contains("待签收")) return 0;
         return -1;
+    }
+
+    private static int resolveInternalActiveStep(String status) {
+        if (!StringUtils.hasText(status)) {
+            return 0;
+        }
+        String node = TicketHandlePaths.normalizeInternalNode(status);
+        if (node.contains("办结")) return 8;
+        if (node.contains("上报")) return 7;
+        if (node.contains("处理完毕") || node.contains("完毕")) return 6;
+        if (node.contains("处理")) return 5;
+        if (node.contains("进场")) return 4;
+        if (node.contains("派工")) return 3;
+        if (node.contains("已签收")) return 2;
+        if (node.contains("待签收")) return 1;
+        if (node.contains("派单")) return 0;
+        return 1;
     }
 
     // ---- drawing helpers ----
@@ -857,7 +892,8 @@ public class TicketPdfExportService {
 
     /** 办理附件图片：缩略嵌入 PDF，并保留可核对路径 */
     private float drawAttachmentImages(PageCtx ctx, TicketResponse ticket) throws IOException {
-        String raw = mergeRawIds(ticket.getArrivalAttachments(), ticket.getHandleAttachments());
+        String raw = mergeRawIds(mergeRawIds(ticket.getArrivalAttachments(), ticket.getHandleAttachments()),
+            ticket.getCompleteAttachments());
         if (ticket.getInternalFollowUps() != null) {
             for (TicketResponse.InternalFollowUpItem item : ticket.getInternalFollowUps()) {
                 raw = mergeRawIds(raw, item.getAttachments());

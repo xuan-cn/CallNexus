@@ -19,7 +19,7 @@ public final class WaterOutageDtos {
         private String status;
         private String keyword;
         private String publishStatus;
-        /** true=仅已到期且尚未通水 */
+        /** true=预计恢复已过且尚未人工复水 */
         private Boolean expired;
     }
 
@@ -106,7 +106,9 @@ public final class WaterOutageDtos {
         private Boolean canPublish;
         private String status;
         private String statusLabel;
-        /** 生效中且预计恢复时间已过，仍待人工通水 */
+        /** 已生效且开始时间未到 */
+        private Boolean pending;
+        /** 已开始、预计恢复已过，仍待人工复水 */
         private Boolean expired;
         private String restoredAt;
         /** MANUAL | AUTO */

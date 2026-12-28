@@ -6,6 +6,7 @@ import org.dromara.common.core.exception.ServiceException;
 import org.dromara.common.satoken.utils.LoginHelper;
 import org.dromara.customer.ticket.domain.Ticket;
 import org.dromara.customer.ticket.mapper.TicketMapper;
+import org.dromara.customer.ticket.support.InternalTicketDeptSupport;
 import org.dromara.customer.ticket.support.TicketHandlePaths;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -22,6 +23,7 @@ public class TicketClaimService {
 
     private final TicketMapper ticketMapper;
     private final JdbcTemplate jdbcTemplate;
+    private final InternalTicketDeptSupport deptSupport;
 
     @Transactional(rollbackFor = Exception.class)
     public Ticket claim(Long ticketId) {
@@ -34,7 +36,7 @@ public class TicketClaimService {
         if (ticket.getClaimUserId() != null && ticket.getClaimUserId().equals(userId)) {
             return ticket;
         }
-        // Internal: if current holder is outside assign dept, same-dept user may take over
+        // Internal: if current holder is outside assign dept, handling-dept user may take over
         if (ticket.getClaimUserId() != null
             && TicketHandlePaths.isInternal(ticket.getHandlePath())
             && matchesAssignDepartment(ticket)
@@ -82,6 +84,24 @@ public class TicketClaimService {
             "\u5de5\u5355\u5df2\u88ab\u300c" + who + "\u300d\u8ba4\u9886\u5904\u7406\uff0c\u60a8\u5f53\u524d\u4e3a\u53ea\u8bfb");
     }
 
+    /** Agent-dept close/urge may proceed even if the handling department still holds the claim. */
+    public void assertInternalAgentWritable(Ticket ticket) {
+        if (ticket == null) {
+            throw new ServiceException("\u5de5\u5355\u4e0d\u5b58\u5728");
+        }
+        if (LoginHelper.getUserId() == null) {
+            throw new ServiceException("\u8bf7\u5148\u767b\u5f55\u540e\u518d\u64cd\u4f5c\u5de5\u5355");
+        }
+        if (!TicketHandlePaths.isInternal(ticket.getHandlePath())) {
+            assertWritable(ticket);
+            return;
+        }
+        if (LoginHelper.isSuperAdmin() || deptSupport.matchesCreateDepartment(ticket)) {
+            return;
+        }
+        throw new ServiceException("\u4ec5\u5750\u5e2d\u90e8\u95e8\u53ef\u529e\u7ed3\u6216\u50ac\u529e\u5185\u90e8\u5de5\u5355");
+    }
+
     public boolean isClaimedByMe(Ticket ticket) {
         if (ticket == null || ticket.getClaimUserId() == null) {
             return false;
@@ -101,7 +121,7 @@ public class TicketClaimService {
         return requireTicket(ticket.getId());
     }
 
-    /** Internal tickets: only assign-dept staff / creator / admin may claim. */
+    /** Internal tickets: assign-dept staff handle nodes; create-dept staff close. */
     private void assertCanClaimInternal(Ticket ticket) {
         if (!TicketHandlePaths.isInternal(ticket.getHandlePath())) {
             return;
@@ -109,13 +129,10 @@ public class TicketClaimService {
         if (LoginHelper.isSuperAdmin()) {
             return;
         }
-        Long userId = LoginHelper.getUserId();
-        if (userId != null && ticket.getCreateBy() != null && userId.equals(ticket.getCreateBy())) {
+        if (deptSupport.matchesCreateDepartment(ticket) || matchesAssignDepartment(ticket)) {
             return;
         }
-        if (!matchesAssignDepartment(ticket)) {
-            throw new ServiceException("\u4ec5\u8f6c\u529e\u90e8\u95e8\u4eba\u5458\u53ef\u8ba4\u9886/\u529e\u7406\u5185\u90e8\u5de5\u5355");
-        }
+        throw new ServiceException("\u4ec5\u5750\u5e2d\u90e8\u95e8\u6216\u8f6c\u529e\u90e8\u95e8\u53ef\u8ba4\u9886/\u529e\u7406\u5185\u90e8\u5de5\u5355");
     }
 
     private boolean claimHolderInAssignDepartment(Ticket ticket) {

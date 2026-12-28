@@ -74,6 +74,35 @@ class GuidedDecisionParsingTest {
     }
 
     @Test
+    void speaksOnlyAfterChatReplyAndActionAreComplete() {
+        assertThat(AiAgentApplicationServiceImpl.earlySpeakableReply("{\"reply\":\"请携带申请表。\"")).isNull();
+        assertThat(AiAgentApplicationServiceImpl.earlySpeakableReply(
+            "{\"reply\":\"请携带申请表。\",\"action\":\"COLLECT\"}")).isNull();
+        assertThat(AiAgentApplicationServiceImpl.earlySpeakableReply(
+            "{\"reply\":\"请携带申请表。\",\"action\":\"CHAT\"}")).isEqualTo("请携带申请表。");
+    }
+
+    @Test
+    void speaksStrictFallbackOnlyForClearKnowledgeMisses() {
+        assertThat(AiAgentApplicationServiceImpl.strictKnowledgeDirect(
+            org.dromara.ai.service.model.GuidedTurnRouting.Path.KNOWLEDGE_RETRIEVAL,
+            "什么是自来水", "STRICT", "抱歉，当前知识库中没有找到可以支持该问题的内容。",
+            false, false, null)).isTrue();
+        assertThat(AiAgentApplicationServiceImpl.strictKnowledgeDirect(
+            org.dromara.ai.service.model.GuidedTurnRouting.Path.KNOWLEDGE_RETRIEVAL,
+            "家里漏水了", "STRICT", "抱歉，当前知识库中没有找到可以支持该问题的内容。",
+            false, false, null)).isFalse();
+        assertThat(AiAgentApplicationServiceImpl.strictKnowledgeDirect(
+            org.dromara.ai.service.model.GuidedTurnRouting.Path.LIVE_QUERY,
+            "帮我查一下水费", "STRICT", "抱歉，当前知识库中没有找到可以支持该问题的内容。",
+            false, false, null)).isFalse();
+        assertThat(AiAgentApplicationServiceImpl.strictKnowledgeDirect(
+            org.dromara.ai.service.model.GuidedTurnRouting.Path.KNOWLEDGE_RETRIEVAL,
+            "什么是自来水", "STRICT", "抱歉，当前知识库中没有找到可以支持该问题的内容。",
+            true, false, null)).isFalse();
+    }
+
+    @Test
     void rejectsMissingActionAndMultipleDecisions() {
         for (String invalid : new String[] {null, "null", "{}", json + json, "explanation " + json}) {
             assertThatThrownBy(() -> AiAgentApplicationServiceImpl.parseGuidedDecision(mapper, invalid))

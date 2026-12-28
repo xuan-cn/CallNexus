@@ -24,6 +24,7 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class CustomHttpTtsProvider implements TtsProvider {
     private static final String TYPE = "CUSTOM_HTTP";
+    static final String QWEN3_INSTRUCTIONS = "吐字清晰，发音标准，语调平稳，像客服热线播报，不要撒娇，不要夸张起伏。";
     private final ObjectMapper mapper;
     private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofSeconds(10)).build();
@@ -55,14 +56,7 @@ public class CustomHttpTtsProvider implements TtsProvider {
     }
 
     HttpRequest buildRequest(AiSpeechProvider provider, TtsGenerateRequest request, boolean stream) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        if (stream) payload.put("stream", true);
-        payload.put("text", request.text());
-        payload.put("voice", request.voice());
-        payload.put("format", request.format());
-        payload.put("sampleRate", request.sampleRate());
-        payload.put("businessType", request.businessType());
-        payload.put("metadata", request.metadata());
+        Map<String, Object> payload = qwen3(provider) ? qwen3Payload(provider, request, stream) : customPayload(request, stream);
         byte[] json;
         try {
             json = mapper.writeValueAsBytes(payload);
@@ -105,6 +99,82 @@ public class CustomHttpTtsProvider implements TtsProvider {
         }
         String contentType = response.headers().firstValue(HttpHeaders.CONTENT_TYPE).orElse("application/octet-stream");
         return new TtsGenerateResult(response.body(), contentType, suffix(contentType, provider.getDefaultFormat()), null);
+    }
+
+    private Map<String, Object> customPayload(TtsGenerateRequest request, boolean stream) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        if (stream) payload.put("stream", true);
+        payload.put("text", request.text());
+        payload.put("voice", request.voice());
+        payload.put("format", request.format());
+        payload.put("sampleRate", request.sampleRate());
+        payload.put("businessType", request.businessType());
+        payload.put("metadata", request.metadata());
+        return payload;
+    }
+
+    private Map<String, Object> qwen3Payload(AiSpeechProvider provider, TtsGenerateRequest request, boolean stream) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("model", qwen3Model(provider));
+        payload.put("input", request.text());
+        payload.put("voice", qwen3Voice(request.voice()));
+        payload.put("language", qwen3Option(provider, "language", "Chinese"));
+        payload.put("task_type", qwen3Option(provider, "taskType", "CustomVoice"));
+        payload.put("response_format", stream || "pcm".equalsIgnoreCase(request.format()) ? "pcm" : "wav");
+        if (stream) {
+            payload.put("stream", true);
+            payload.put("stream_format", "audio");
+        }
+        payload.put("instructions", qwen3Option(provider, "instructions", QWEN3_INSTRUCTIONS));
+        return payload;
+    }
+
+    static boolean qwen3(AiSpeechProvider provider) {
+        if (provider == null) return false;
+        if (isQwen3Model(provider.getTtsModel()) || isQwen3Model(provider.getStreamingTtsModel())) return true;
+        if (qwen3OptionEnabled(provider.getStreamingTtsOptionsJson())) return true;
+        return speechEndpoint(provider.getEndpointUrl()) || speechEndpoint(provider.getStreamingTtsEndpointUrl());
+    }
+
+    private static boolean isQwen3Model(String model) {
+        return "qwen3-tts".equalsIgnoreCase(StringUtils.trimToEmpty(model));
+    }
+
+    private static boolean speechEndpoint(String endpoint) {
+        return StringUtils.trimToEmpty(endpoint).contains("/v1/audio/speech");
+    }
+
+    private static boolean qwen3OptionEnabled(String optionsJson) {
+        if (StringUtils.isBlank(optionsJson)) return false;
+        try {
+            var options = new ObjectMapper().readTree(optionsJson);
+            return options.path("qwen3Tts").asBoolean(false)
+                || "qwen3-tts".equalsIgnoreCase(options.path("protocol").asText(""));
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private String qwen3Model(AiSpeechProvider provider) {
+        if (isQwen3Model(provider.getStreamingTtsModel())) return provider.getStreamingTtsModel().trim();
+        if (isQwen3Model(provider.getTtsModel())) return provider.getTtsModel().trim();
+        return "qwen3-tts";
+    }
+
+    private String qwen3Voice(String voice) {
+        String value = StringUtils.trimToEmpty(voice);
+        return StringUtils.isBlank(value) || "default".equalsIgnoreCase(value) ? "vivian" : value.toLowerCase();
+    }
+
+    private String qwen3Option(AiSpeechProvider provider, String key, String fallback) {
+        String optionsJson = provider.getStreamingTtsOptionsJson();
+        if (StringUtils.isBlank(optionsJson)) return fallback;
+        try {
+            String value = mapper.readTree(optionsJson).path(key).asText("");
+            return StringUtils.isBlank(value) ? fallback : value;
+        } catch (IOException ignored) {
+            return fallback;
+        }
     }
 
     static URI validateEndpoint(String endpoint) {

@@ -13,11 +13,8 @@ public final class GuidedIntake {
         "(?:嗯|啊|哦)*(?:确认登记|可以登记|信息正确|都正确|正确(?:的)?|没问题|没错|好(?:的)?|是(?:的)?|确认|对(?:的)?)+");
     private static final Pattern SPEECH_SEPARATORS = Pattern.compile("[\\p{P}\\s\\p{Zs}]+");
     private static final Pattern FILLER_ONLY = Pattern.compile("[嗯呃啊哦唔，、,.。！!\\s]+");
-    private static final Set<String> CALLBACK_NAMES = Set.of("联系电话", "联系号码", "联系人电话", "联系人手机号", "联系手机",
-        "联系方式", "手机号码", "手机", "手机号", "电话号码", "回电电话", "回电号码", "回访电话", "回访号码", "回拨号码", "报修电话");
     private static final Set<String> CALLBACK_CODES = Set.of("contactphone", "contactnumber", "contacttel", "contactmobile",
         "callbackphone", "callbacktel", "callbacknumber", "mobile", "phone");
-    private static final Set<String> PREFERRED_CALLBACK_CODES = Set.of("callbackphone", "callbacktel", "callbacknumber");
     private static final Pattern USE_CALLER = Pattern.compile(
         "(?:嗯|啊|呃|就|用|是|打|打回|回拨|可以|好的|对)*(?:当前来电号码|来电号码|本机号码|这个(?:拨打的|打进来的)?(?:电话|号码|手机号|号)"
         + "|我(?:打过来|打进来)的(?:电话|号码))(?:就[行好](?:了)?|(?:就)?可以(?:了)?|吧|了|对)?");
@@ -29,10 +26,6 @@ public final class GuidedIntake {
     private static final Pattern PHONE_NUMBER = Pattern.compile("\\+?[0-9]{7,15}");
     private static final Pattern SPOKEN_NUMBER = Pattern.compile(
         "(?:嗯|呃|啊)*\\s*(?:(?:联系电话|回电号码|回拨号码|电话号码|手机号|电话)(?:是|为)?[：:\\s]*)?(\\+?[0-9][0-9 \\t-]{0,24})[。！.!\\s]*");
-    private static final Set<String> LOCATION_NAMES = Set.of("位置线索", "报修位置", "现场位置", "事发地点", "问题地点",
-        "报修地址", "联系地址", "地址", "附近地标", "周边地标", "地标");
-    private static final Set<String> LOCATION_DETAILS = Set.of("小区", "小区名称", "楼栋", "楼号", "单元", "单元号", "门牌", "门牌号",
-        "房号", "具体地址", "详细地址", "所在区", "行政区", "所属片区", "片区", "区域");
     private static final Pattern LANDMARK = Pattern.compile(
         "([\\p{IsHan}A-Za-z0-9]{2,32}(?:便民超市|超市|便利店|商场|广场|派出所|公交站|十字路口|学校|小学|中学|医院|公园|加油站))"
             + "(?:附近|旁边|对面|门口)?");
@@ -44,6 +37,8 @@ public final class GuidedIntake {
     private final String defaultCallback;
     private final String locationField;
     private String landmarkHint;
+    private String partialPlace;
+    private String collectingField;
     private final LinkedHashMap<String, Object> values = new LinkedHashMap<>();
     private boolean active;
     private boolean awaitingConfirmation;
@@ -68,18 +63,9 @@ public final class GuidedIntake {
     public GuidedIntake(AiTicketTemplateContext template, Set<String> inferredFields, String inboundCallerNumber) {
         this.template = template;
         this.inferredFields = Set.copyOf(inferredFields);
-        var fields = template.fields().stream().filter(field -> "INPUT".equals(field.type()))
-            .filter(field -> !this.inferredFields.contains(field.code()))
-            .filter(field -> CALLBACK_NAMES.contains(field.name().strip())
-                || CALLBACK_CODES.contains(field.code().replace("_", "").toLowerCase(java.util.Locale.ROOT))).toList();
-        var preferred = fields.stream().filter(field -> PREFERRED_CALLBACK_CODES.contains(
-            field.code().replace("_", "").toLowerCase(java.util.Locale.ROOT))).toList();
-        this.callbackField = fields.size() == 1 ? fields.get(0).code() : preferred.size() == 1 ? preferred.get(0).code() : null;
+        this.callbackField = resolveCallbackField(template, this.inferredFields);
         this.defaultCallback = callbackField == null ? null : normalizePhone(inboundCallerNumber);
-        var locations = template.fields().stream().filter(field -> Set.of("INPUT", "TEXTAREA").contains(field.type()))
-            .filter(field -> !this.inferredFields.contains(field.code()) && LOCATION_NAMES.contains(field.name().strip())).toList();
-        var clue = locations.stream().filter(field -> Set.of("位置线索", "附近地标", "周边地标", "地标").contains(field.name().strip())).toList();
-        this.locationField = clue.size() == 1 ? clue.get(0).code() : locations.size() == 1 ? locations.get(0).code() : null;
+        this.locationField = resolveLocationField(template, this.inferredFields);
     }
 
     public AiTicketTemplateContext template() { return template; }
@@ -177,6 +163,8 @@ public final class GuidedIntake {
             previousQuestion = null;
             previousField = null;
             landmarkHint = null;
+            partialPlace = null;
+            collectingField = null;
             title = null;
             summary = null;
             ticketKind = null;
@@ -193,12 +181,66 @@ public final class GuidedIntake {
     public synchronized boolean hasLandmarkClue() { return landmarkHint != null; }
 
     public static boolean asksLocation(String reply) {
-        if (reply == null || reply.contains("这些信息正确吗")) return false;
+        if (reply == null || reply.contains("这些信息正确吗") || reply.contains("请核对")) return false;
         for (var sentence : reply.split("[。！？!?；;\\n]")) {
-            if (sentence.matches(".*(?:小区|地标|标志|地名|路口|位置|地址|门牌|楼栋|哪个区|哪个片区|叫什么名字).*")
-                && sentence.matches(".*(?:请问|方便|哪个|哪里|叫什么|具体|能否|还有).*")) return true;
+            if (asksIssueSentence(sentence)) continue;
+            if (sentence.matches(".*(?:位置|地址|小区|哪里|哪儿|哪个区|哪个片区|地标|标志|地名|路口|门牌|楼栋|超市|叫什么名字).*")
+                && sentence.matches(".*(?:请问|方便|哪个|哪里|哪儿|叫什么|具体|能否|还有).*")) return true;
         }
         return false;
+    }
+
+    public static boolean asksIssue(String reply) {
+        if (reply == null || reply.contains("这些信息正确吗") || reply.contains("请核对")) return false;
+        for (var sentence : reply.split("[。！？!?；;\\n]")) {
+            if (asksIssueSentence(sentence)) return true;
+        }
+        return false;
+    }
+
+    private static boolean asksIssueSentence(String sentence) {
+        if (sentence == null || sentence.isBlank()) return false;
+        if (sentence.matches(".*(?:地址|位置|小区|门牌|楼栋|单元).*")) return false;
+        return sentence.matches(".*(?:请问|具体|什么|哪里|哪儿).*")
+            && sentence.matches(".*(?:问题|故障|情况|怎么了|漏水|描述|报修内容).*");
+    }
+
+    public synchronized boolean asksCollectedField(String reply) {
+        return collectingField != null || currentSlot() != null
+            || !askedMissingFields(reply).isEmpty() || asksLocation(reply) || asksIssue(reply) || asksCallback(reply);
+    }
+
+    public synchronized String captureCurrentAnswer(String speech, String previousReply) {
+        if (!active || saved || awaitingConfirmation || speech == null || speech.length() > 120) return null;
+        if (asksCallback(previousReply)) return null;
+        String field = currentCollectField(previousReply);
+        if (field == null) return null;
+        if (field.equals(issueField())) return captureIssueAnswer(speech, previousReply == null ? "请问具体是什么问题？" : previousReply);
+        if (isLocationField(template.fieldMap().get(field))) {
+            String asked = previousReply != null && (asksLocation(previousReply) || previousReply.contains(
+                template.fieldMap().get(field).name())) ? previousReply : askField(field);
+            return captureSpokenLocation(speech, asked);
+        }
+        String asked = previousReply != null && template.fieldMap().get(field).name() != null
+            && previousReply.contains(template.fieldMap().get(field).name()) ? previousReply : askField(field);
+        return captureAskedAnswer(speech, asked);
+    }
+
+    private String currentCollectField(String previousReply) {
+        String asked = askedMissingField(previousReply);
+        if (asked != null) return asked;
+        if (locationField != null && !values.containsKey(locationField) && asksLocation(previousReply)) return locationField;
+        if (collectingField != null && !values.containsKey(collectingField)) return collectingField;
+        return currentSlot();
+    }
+
+    private String currentSlot() {
+        if (!active || saved || awaitingConfirmation) return null;
+        String issue = issueField();
+        if (issue != null && !values.containsKey(issue)) return issue;
+        if (locationField != null && !values.containsKey(locationField) && landmarkHint == null) return locationField;
+        var missing = missing();
+        return missing.isEmpty() ? null : missing.get(0);
     }
 
     public synchronized void captureLandmark(String speech, String previousReply) {
@@ -227,9 +269,160 @@ public final class GuidedIntake {
             awaitingConfirmation = true;
             return confirmationSpeech();
         }
-        if (missing.isEmpty()) return "我已记下这个地标。方便说一下具体出现了什么问题吗？";
-        if (missing.get(0).equals(callbackField)) return "我已记下这个地标。请报一个方便回拨的号码。";
-        return "我已记下这个地标。还需要补充" + template.fieldMap().get(missing.get(0)).name() + "，方便说一下吗？";
+        if (missing.isEmpty()) return "请问具体是什么问题？";
+        return askField(missing.get(0));
+    }
+
+    public synchronized String askField(String code) {
+        var field = code == null ? null : template.fieldMap().get(code);
+        return field == null || field.name() == null || field.name().isBlank() ? "请问还需要补充什么？" : "请问" + field.name().strip() + "？";
+    }
+
+    public synchronized String captureIssueAnswer(String speech, String previousReply) {
+        if (!active || saved || awaitingConfirmation || speech == null || previousReply == null || speech.length() > 120) return null;
+        if (speech.matches("(?s).*(?:投诉|举报|人工|转接|取消|吗|么|[?？]|说错|记错|改成|更正|不是|不对).*")) return null;
+        if (speech.strip().matches("(?:(?:嗯|啊|哦|好(?:的)?|对(?:的)?|是(?:的)?)[，,。！!\\s]*)+")) return null;
+        String issue = issueField();
+        if (issue == null || values.containsKey(issue)) return null;
+        String issueName = template.fieldMap().get(issue).name();
+        boolean askedIssue = asksIssue(previousReply) || issue.equals(askedMissingField(previousReply))
+            || issue.equals(collectingField) || issue.equals(currentSlot())
+            || issueName != null && previousReply.contains(issueName.strip());
+        if (!askedIssue) return null;
+        if (asksLocation(previousReply) && !asksIssue(previousReply) && !issue.equals(collectingField)) return null;
+        String value = speech.strip().replaceFirst("^(?:(?:嗯|呃|啊)[，,、\\s]*)+", "").replaceFirst("[。！!\\s]+$", "");
+        if (value.isBlank() || value.length() < 2) return null;
+        values.put(issue, value);
+        if (canDefaultCallback() && !hasCallback()) {
+            values.put(callbackField, defaultCallback);
+            defaultCallbackApplied = true;
+        }
+        return nextCollectPrompt();
+    }
+
+    public synchronized String captureSpokenLocation(String speech, String previousReply) {
+        if (!active || saved || awaitingConfirmation || speech == null || previousReply == null || speech.length() > 64
+            || speech.matches("(?s).*(?:投诉|举报|人工|转接|取消|吗|么|[?？]|说错|记错|改成|更正|不是|不对).*")) return null;
+        if (asksIssue(previousReply) && !asksLocation(previousReply)) return null;
+        if (askedMissingFields(previousReply).isEmpty() && !asksLocation(previousReply)) return null;
+        String spoken = speech.strip()
+            .replaceFirst("^(?:(?:嗯|呃|啊)[，,、\\s]*)+", "")
+            .replaceFirst("[。！!\\s]+$", "");
+        if (spoken.isBlank()) return null;
+        var asked = askedMissingFields(previousReply);
+        if (asked.isEmpty() && locationField != null && !values.containsKey(locationField)
+            && (asksLocation(previousReply) || missing().contains(locationField))) {
+            asked = List.of(locationField);
+        }
+        if (asked.size() != 1) return null;
+        String code = asked.get(0);
+        var field = template.fieldMap().get(code);
+        if (!isLocationField(field) || !usableSpokenPlace(spoken, field)) return null;
+        if (values.containsKey(code) && landmarkHint == null) return null;
+        if (needsDispatchableAddress(field) && !dispatchableAddress(spoken)) {
+            if (partialPlace != null) return null;
+            partialPlace = spoken;
+            return "请问具体的小区名称和门牌号是哪里？";
+        }
+        String stored = partialPlace == null || spoken.contains(partialPlace) ? spoken : spoken + "，" + partialPlace;
+        values.put(code, stored);
+        if (canDefaultCallback() && !hasCallback()) {
+            values.put(callbackField, defaultCallback);
+            defaultCallbackApplied = true;
+        }
+        return spokenLocationFollowUp();
+    }
+
+    private String spokenLocationFollowUp() {
+        return nextCollectPrompt();
+    }
+
+    private String nextCollectPrompt() {
+        String issue = issueField();
+        if (issue != null && !values.containsKey(issue)) {
+            collectingField = issue;
+            return "请问具体是什么问题？";
+        }
+        if (locationField != null && !values.containsKey(locationField) && landmarkHint == null) {
+            collectingField = locationField;
+            return partialPlace == null ? askField(locationField) : "请问具体的小区名称和门牌号是哪里？";
+        }
+        var missing = missing();
+        if (missing.isEmpty() && hasDraftContent()) {
+            collectingField = null;
+            awaitingConfirmation = true;
+            return confirmationSpeech();
+        }
+        if (missing.isEmpty()) {
+            collectingField = issue;
+            return "请问具体是什么问题？";
+        }
+        collectingField = missing.get(0);
+        return askField(missing.get(0));
+    }
+
+    public synchronized String captureAskedAnswer(String speech, String previousReply) {
+        if (!active || saved || awaitingConfirmation || speech == null || previousReply == null || speech.length() > 48) return null;
+        if (speech.matches("(?s).*(?:投诉|举报|人工|转接|取消|吗|么|[?？]|说错|记错|改成|更正|不是|不对).*")) return null;
+        if (speech.strip().matches("(?:(?:嗯|啊|哦|好(?:的)?|对(?:的)?|是(?:的)?)[，,。！!\\s]*)+")) return null;
+        String asked = askedMissingField(previousReply);
+        if (asked == null || asked.equals(callbackField) || asked.equals(locationField)) return null;
+        var field = template.fieldMap().get(asked);
+        String value = speech.strip().replaceFirst("^(?:(?:嗯|呃|啊)[，,、\\s]*)+", "").replaceFirst("[。！!\\s]+$", "");
+        if (value.isBlank() || !valid(field, value)) return null;
+        values.put(asked, value);
+        if (canDefaultCallback() && !hasCallback()) {
+            values.put(callbackField, defaultCallback);
+            defaultCallbackApplied = true;
+        }
+        return nextCollectPrompt();
+    }
+
+    private String askedMissingField(String previousReply) {
+        var named = askedMissingFields(previousReply);
+        return named.size() == 1 ? named.get(0) : null;
+    }
+
+    private List<String> askedMissingFields(String previousReply) {
+        if (previousReply == null) return List.of();
+        return missing().stream()
+            .filter(code -> {
+                String name = template.fieldMap().get(code).name();
+                return name != null && !name.isBlank() && previousReply.contains(name.strip());
+            })
+            .toList();
+    }
+
+    private static String resolveCallbackField(AiTicketTemplateContext template, Set<String> inferredFields) {
+        if (configured(template.phoneField(), template, inferredFields)) return template.phoneField();
+        var fields = template.fields().stream().filter(field -> "INPUT".equals(field.type()))
+            .filter(field -> !inferredFields.contains(field.code()))
+            .filter(field -> containsRole(field.name(), "电话", "手机")
+                || CALLBACK_CODES.contains(field.code().replace("_", "").toLowerCase(java.util.Locale.ROOT)))
+            .toList();
+        return fields.size() == 1 ? fields.get(0).code() : null;
+    }
+
+    private static String resolveLocationField(AiTicketTemplateContext template, Set<String> inferredFields) {
+        if (configured(template.regionField(), template, inferredFields)) {
+            var region = template.fieldMap().get(template.regionField());
+            if (region != null && Set.of("INPUT", "TEXTAREA").contains(region.type())) return template.regionField();
+        }
+        var fields = template.fields().stream().filter(field -> Set.of("INPUT", "TEXTAREA").contains(field.type()))
+            .filter(field -> !inferredFields.contains(field.code()))
+            .filter(field -> containsRole(field.name(), "地址", "位置"))
+            .toList();
+        return fields.size() == 1 ? fields.get(0).code() : null;
+    }
+
+    private static boolean configured(String code, AiTicketTemplateContext template, Set<String> inferredFields) {
+        return code != null && !code.isBlank() && template.fieldMap().containsKey(code) && !inferredFields.contains(code);
+    }
+
+    private static boolean containsRole(String name, String... markers) {
+        if (name == null) return false;
+        for (String marker : markers) if (name.contains(marker)) return true;
+        return false;
     }
 
     public synchronized boolean captureLandmarkForFastReply(String speech, String previousReply) {
@@ -249,7 +442,7 @@ public final class GuidedIntake {
             return "请报一个方便联系的号码。";
         }
         if (location && !hasLandmarkClue()
-            && missing().stream().map(template.fieldMap()::get).anyMatch(GuidedIntake::isLocationField)
+            && missing().stream().map(template.fieldMap()::get).anyMatch(this::isLocationField)
             && shortReprompts.add("location")) {
             return "请说一下具体位置，比如小区、路口或附近地标。";
         }
@@ -287,7 +480,7 @@ public final class GuidedIntake {
     }
 
     public boolean asksCallback(String reply) {
-        if (callbackField == null || reply == null || reply.contains("这些信息正确吗")) return false;
+        if (callbackField == null || reply == null || reply.contains("这些信息正确吗") || reply.contains("请核对")) return false;
         for (String sentence : reply.split("[。！？!?；;\\n]")) {
             if (sentence.matches(".*(?:电话|手机号|回[拨电]的?号码|联系的号码|联系方式|来电号码).*")
                 && sentence.matches(".*(?:请问|请报|请您报|直接报|多少|方便|提供|留下|回拨吗|报一下|号码吗|换一个).*")) return true;
@@ -304,9 +497,7 @@ public final class GuidedIntake {
 
     public synchronized String callbackFollowUp() {
         var missing = missing();
-        if (!missing.isEmpty()) {
-            return "好的，回电号码已记录。还需要补充" + template.fieldMap().get(missing.get(0)).name() + "，方便说一下吗？";
-        }
+        if (!missing.isEmpty()) return askField(missing.get(0));
         awaitingConfirmation = true;
         return confirmationSpeech();
     }
@@ -333,6 +524,114 @@ public final class GuidedIntake {
         String number = text.strip().replaceAll("[ \\t-]", "");
         return PHONE_NUMBER.matcher(number).matches() ? number : null;
     }
+
+    public synchronized String startConfiguredRequest(String speech) {
+        if (active || saved || speech == null) return null;
+        String text = speech.strip();
+        if (text.length() < 2 || text.length() > 80) return null;
+        String compact = SPEECH_SEPARATORS.matcher(text).replaceAll("");
+        String category = uniqueCategoryCue(compact);
+        if (category != null) {
+            if (text.matches("(?s).*(?:举报|人工|转接|取消|受伤|不舒服|中毒|触电|怎么办|怎么|如何|[?？]).*")) return null;
+        } else {
+            var path = GuidedTurnRouting.select(text, false);
+            if (path != GuidedTurnRouting.Path.KNOWLEDGE_RETRIEVAL) return null;
+            if (text.matches("(?s).*(?:投诉|举报|人工|转接|取消|受伤|不舒服|中毒|触电|怎么办|怎么|如何|吗|么|[?？]).*")) return null;
+        }
+        String cue = category != null ? category : uniqueConfiguredCue(text);
+        if (cue == null) return null;
+        var updates = new LinkedHashMap<String, Object>();
+        String issue = issueField();
+        if (issue != null && !cueOnlySpeech(text, cue)) updates.put(issue, text);
+        collect(updates, false, null, null, text);
+        summarizeTicketKind("formal");
+        return nextCollectPrompt();
+    }
+
+    private String uniqueConfiguredCue(String speech) {
+        String text = SPEECH_SEPARATORS.matcher(speech).replaceAll("");
+        String category = uniqueCategoryCue(text);
+        if (category != null) return category;
+        var matched = new java.util.ArrayList<String>();
+        addCue(matched, template.templateName());
+        for (var field : template.fields()) {
+            if (!Set.of("SELECT", "RADIO", "CHECKBOX", "MULTI_SELECT").contains(field.type())) continue;
+            if (field.options() != null) field.options().forEach(option -> addCue(matched, option));
+            if (field.optionLabels() != null) field.optionLabels().values().forEach(label -> addCue(matched, label));
+        }
+        String selected = null;
+        for (String cue : matched) {
+            String normalized = SPEECH_SEPARATORS.matcher(cue).replaceAll("");
+            if (normalized.length() < 2 || CUE_STOP.contains(normalized) || !text.contains(normalized)) continue;
+            if (selected == null || normalized.length() > selected.length()) selected = normalized;
+            else if (!normalized.equals(selected) && normalized.length() == selected.length()) return null;
+        }
+        return selected;
+    }
+
+    private String uniqueCategoryCue(String text) {
+        var category = template.fields().stream()
+            .filter(field -> Set.of("SELECT", "RADIO").contains(field.type()) && field.parentFieldCode() == null)
+            .filter(field -> inferredFields.contains(field.code()) || "工单类别".equals(field.name()) || "工单类型".equals(field.name()))
+            .toList();
+        if (category.size() != 1 || category.get(0).optionLabels() == null) return null;
+        var labels = category.get(0).optionLabels().values().stream()
+            .map(label -> SPEECH_SEPARATORS.matcher(label).replaceAll(""))
+            .filter(label -> label.length() >= 2 && !CUE_STOP.contains(label))
+            .distinct().toList();
+        String selected = null;
+        for (String label : labels) {
+            if (!categoryCueHit(text, label, labels)) continue;
+            if (selected != null && !selected.equals(label)) return null;
+            selected = label;
+        }
+        return selected;
+    }
+
+    private static boolean categoryCueHit(String text, String label, List<String> labels) {
+        String core = categorySpeechCore(text);
+        if (text.contains(label) || core.contains(label) || core.equals(label)) return true;
+        if (label.length() < 4) return false;
+        String suffix = label.substring(label.length() - 2);
+        if (CUE_STOP.contains(suffix) || suffix.length() < 2) return false;
+        long owners = labels.stream().filter(item -> item.endsWith(suffix)).count();
+        return owners == 1 && core.equals(suffix);
+    }
+
+    private static String categorySpeechCore(String text) {
+        if (text == null) return "";
+        return text.replaceFirst("^(?:我要|我想|帮我|给我|那个|就是)+", "")
+            .replaceFirst("(?:一下|登记|处理)+$", "")
+            .replaceFirst("[吗么啊呀呢吧]+$", "");
+    }
+
+    private boolean cueOnlySpeech(String speech, String cue) {
+        String text = SPEECH_SEPARATORS.matcher(speech).replaceAll("");
+        String normalizedCue = SPEECH_SEPARATORS.matcher(cue).replaceAll("");
+        String rest = text.replace(normalizedCue, "");
+        if (normalizedCue.length() >= 4) rest = rest.replace(normalizedCue.substring(normalizedCue.length() - 2), "");
+        rest = rest.replaceFirst("^(?:我要|我想|帮我|给我|那个|就是)+", "")
+            .replaceFirst("(?:一下|登记|处理)?$", "")
+            .replaceAll("[吗么啊呀呢吧]", "");
+        return rest.length() <= 1;
+    }
+
+    private static void addCue(List<String> cues, String cue) {
+        if (cue != null && !cue.isBlank() && !cues.contains(cue.strip())) cues.add(cue.strip());
+    }
+
+    private String issueField() {
+        var named = collectionFields().stream()
+            .filter(field -> "TEXTAREA".equals(field.type()))
+            .filter(field -> containsRole(field.name(), "问题描述", "工单内容", "诉求", "咨询内容", "反映内容"))
+            .map(AiTicketTemplateContext.Field::code).toList();
+        if (named.size() == 1) return named.get(0);
+        var areas = collectionFields().stream().filter(field -> "TEXTAREA".equals(field.type()))
+            .map(AiTicketTemplateContext.Field::code).toList();
+        return areas.size() == 1 ? areas.get(0) : null;
+    }
+
+    private static final Set<String> CUE_STOP = Set.of("其他", "其它", "咨询", "查询", "问题", "类型", "工单", "办理");
 
     public synchronized void collect(Map<String, Object> updates, boolean requestConfirmation) {
         collect(updates, requestConfirmation, null, null);
@@ -399,6 +698,9 @@ public final class GuidedIntake {
         String result = nonBlank(summary) ? summary : template.fields().stream().filter(field -> "TEXTAREA".equals(field.type()))
             .map(field -> values.get(field.code())).filter(String.class::isInstance).map(String.class::cast)
             .filter(GuidedIntake::nonBlank).findFirst().map(value -> limit(value, 3600)).orElse("");
+        if (partialPlace != null && !result.contains(partialPlace)) {
+            result = partialPlace + (result.isBlank() ? "" : "\n" + result);
+        }
         if (landmarkHint == null || result.contains(landmarkHint)) return result;
         return "位置线索（待核实）：" + landmarkHint + (result.isBlank() ? "" : "\n" + result);
     }
@@ -424,9 +726,30 @@ public final class GuidedIntake {
             .filter(code -> landmarkHint == null || !isLocationField(template.fieldMap().get(code))).toList();
     }
 
-    private static boolean isLocationField(AiTicketTemplateContext.Field field) {
-        String name = field.name().strip();
-        return LOCATION_NAMES.contains(name) || LOCATION_DETAILS.contains(name);
+    private boolean isLocationField(AiTicketTemplateContext.Field field) {
+        if (field == null) return false;
+        if (field.code().equals(locationField)) return true;
+        return containsRole(field.name(), "地址", "位置", "小区", "地标");
+    }
+
+    private static boolean usableSpokenPlace(String spoken, AiTicketTemplateContext.Field field) {
+        if (spoken == null || spoken.isBlank() || spoken.matches("(?:嗯|啊|哦|好的?|对的?|是的?|不知道|不清楚)")) return false;
+        if (spoken.matches(".*[0-9].*")) return true;
+        boolean namedCommunity = field != null && field.name() != null && field.name().contains("小区")
+            && !field.name().contains("地址") && !field.name().contains("位置");
+        return spoken.length() >= (namedCommunity ? 6 : 2);
+    }
+
+    private static boolean needsDispatchableAddress(AiTicketTemplateContext.Field field) {
+        return field != null && field.name() != null && field.name().contains("地址");
+    }
+
+    static boolean dispatchableAddress(String spoken) {
+        if (spoken == null || spoken.isBlank()) return false;
+        boolean area = spoken.matches(".*(?:小区|花园|社区|苑|村|路|街|巷|道).*");
+        boolean door = spoken.matches(".*(?:[0-9０-９]+|[一二三四五六七八九十]+).*(?:号楼|号院|栋|单元|号|室|楼).*")
+            || spoken.matches(".*(?:号楼|栋|单元).*(?:[0-9０-９]+|[一二三四五六七八九十]+).*");
+        return area && door || spoken.matches(".*(?:[0-9０-９]+|[一二三四五六七八九十]+)(?:号楼|栋|单元).*");
     }
 
     public synchronized List<String> reviewMissing() {
@@ -441,12 +764,12 @@ public final class GuidedIntake {
             .filter(field -> !Set.of("SELECT", "RADIO", "CHECKBOX", "MULTI_SELECT").contains(field.type()))
             .map(field -> landmarkHint != null && field.code().equals(locationField) && landmarkHint.equals(values.get(field.code()))
                 ? "位置线索：" + landmarkHint
-                : field.code().equals(callbackField) ? field.name() + "尾号：" + lastFour(values.get(field.code()))
-                : field.name() + "：" + values.get(field.code()))
+                : field.code().equals(callbackField) ? "电话尾号：" + lastFour(values.get(field.code()))
+                : field.name() + values.get(field.code()))
             .toList());
         if (landmarkHint != null && (locationField == null || !landmarkHint.equals(values.get(locationField)))) facts.add("位置线索：" + landmarkHint);
-        return facts.isEmpty() ? "请确认是否按您刚才描述的情况登记？"
-            : "请核对一下：" + String.join("；", facts) + "。这些信息正确吗？";
+        return facts.isEmpty() ? "请确认是否按刚才的信息登记？"
+            : "请核对：" + String.join("，", facts) + "。对吗？";
     }
 
     private static String lastFour(Object value) {

@@ -34,6 +34,8 @@ public class TicketResponse {
     private String accountNo;
     private String assignDeptCode;
     private String assignDeptName;
+    private Long createBy;
+    private Long createDept;
     /** SECONDARY | INTERNAL */
     private String handlePath;
     private String suggestedDeptName;
@@ -87,13 +89,24 @@ public class TicketResponse {
     private String handleResult;
     /** 内部处理附件 OSS ID（逗号分隔） */
     private String handleAttachments;
+    private LocalDateTime processAt;
+    private String processPerson;
+    private String processPhone;
+    private LocalDateTime completeAt;
+    private String completePerson;
+    private String completePhone;
+    private String completeNote;
+    private String completeAttachments;
     /** 内部进场时间 */
     private LocalDateTime arrivalAt;
     /** 内部进场情况 */
     private String arrivalNote;
     /** 内部进场附件 OSS ID（逗号分隔） */
     private String arrivalAttachments;
+    private String arrivePerson;
+    private String arrivePhone;
     private String signPerson;
+    private String signPhone;
     private LocalDateTime signTime;
     private LocalDateTime assignTime;
     private String responsiblePhone;
@@ -104,6 +117,8 @@ public class TicketResponse {
     private String handleMeasure;
     private LocalDateTime reportTime;
     private String reporterName;
+    private String reportPhone;
+    private String reportSummary;
     /** 内部：无需进场 */
     private Boolean skipArrival;
     private String arrivalOnTime;
@@ -119,6 +134,10 @@ public class TicketResponse {
     private String closeUserOpinion;
     private String closeRemark;
     private String closerName;
+    private String closerPhone;
+    private String dispatchPerson;
+    private String dispatchPhone;
+    private LocalDateTime dispatchAt;
     /** 内部办理跟进（对齐二级 PDF 跟进信息） */
     private java.util.List<InternalFollowUpItem> internalFollowUps;
     private Map<String, Object> formData;

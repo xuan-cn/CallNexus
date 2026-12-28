@@ -210,6 +210,8 @@ public final class WaterDtos {
         private Boolean restored;
         private String restoredAt;
         private String restoreAnnounceBody;
+        /** 已发布或已生效，但停水尚未开始 */
+        private Boolean upcoming;
     }
 
     @Data

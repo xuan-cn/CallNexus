@@ -87,17 +87,30 @@ public class GuidedVoiceDraftService {
             .eq(AiTicketDraft::getSourceCallId, callId).eq(AiTicketDraft::getPolicyId, GuidedIntake.DRAFT_POLICY_ID))) return null;
         var values = new java.util.LinkedHashMap<String, Object>();
         if (sameTemplate && decision.updates() != null) values.putAll(decision.updates());
+        String summary = consultationSummary(decision);
+        String title = consultationTitle(decision);
         for (var field : intake.collectionFields()) {
             if (field.defaultValue() instanceof String defaultValue && field.options() != null && field.options().contains(defaultValue)) {
                 values.putIfAbsent(field.code(), defaultValue);
             }
             if ("TEXTAREA".equals(field.type()) && Set.of("工单内容", "咨询内容", "问题描述", "咨询摘要").contains(field.name())) {
-                values.put(field.code(), decision.ticketSummary());
+                values.put(field.code(), summary);
             }
         }
-        intake.collect(values, false, decision.ticketTitle(), decision.ticketSummary());
+        intake.collect(values, false, title, summary);
         intake.summarizeTicketKind("simple");
         return retain(setup, callId, agentId, AiTicketAutoCreationService.CONSULTATION_RETAIN);
+    }
+
+    private static String consultationSummary(GuidedTurnDecision decision) {
+        if (decision.ticketSummary() != null && !decision.ticketSummary().isBlank()) return decision.ticketSummary();
+        return decision.reply() == null ? "" : decision.reply().strip();
+    }
+
+    private static String consultationTitle(GuidedTurnDecision decision) {
+        if (decision.ticketTitle() != null && !decision.ticketTitle().isBlank()) return decision.ticketTitle();
+        String reply = consultationSummary(decision);
+        return reply.length() <= 40 ? reply : reply.substring(0, 40);
     }
 
     private AiTicketDraftResponse retain(Setup setup, String callId, Long agentId, String auditAction) {

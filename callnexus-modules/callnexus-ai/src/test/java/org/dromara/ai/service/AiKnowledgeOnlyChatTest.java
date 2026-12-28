@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import static org.mockito.Mockito.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -28,10 +29,11 @@ class AiKnowledgeOnlyChatTest {
     private final AiModelProviderMapper providers = mock(AiModelProviderMapper.class);
     private final AiFaqLearningApplicationService learning = mock(AiFaqLearningApplicationService.class);
     private final EmbeddingProviderRegistry embeddings = mock(EmbeddingProviderRegistry.class);
+    private final VectorStore vectors = mock(VectorStore.class);
     private final AiAgentApplicationServiceImpl service = new AiAgentApplicationServiceImpl(agents, bindings, bases, faqs, versions,
         mock(AiKnowledgeFaqAliasMapper.class), models, providers, conversations, messages,
         mock(AiMessageCitationMapper.class), mock(AiModelUsageMapper.class), embeddings, chat,
-        mock(VectorStore.class), learning, mock(org.springframework.jdbc.core.JdbcTemplate.class), mock(AiAgentBusinessCapabilityMapper.class));
+        vectors, learning, mock(org.springframework.jdbc.core.JdbcTemplate.class), mock(AiAgentBusinessCapabilityMapper.class));
     private AiAgent setup(String policy) {
         var agent = new AiAgent(); agent.setId(8L); agent.setEnabled(true); agent.setRetrievalFailurePolicy(policy);
         agent.setFaqScoreThreshold(new BigDecimal("0.8")); agent.setScoreThreshold(new BigDecimal("0.8"));
@@ -40,6 +42,14 @@ class AiKnowledgeOnlyChatTest {
         when(messages.insert(any(AiMessage.class))).thenAnswer(call -> { ((AiMessage) call.getArgument(0)).setId(100L); return 1; });
         return agent;
     }
+    private void stubExactFaq(AiKnowledgeFaq faq, AiKnowledgeFaqVersion version) {
+        faq.setEnabled(true);
+        faq.setStatus("READY");
+        version.setFaqId(faq.getId());
+        when(versions.selectList(any())).thenReturn(List.of(version));
+        when(faqs.selectById(faq.getId())).thenReturn(faq);
+    }
+
     private ChatProvider setupLearning() {
         var agent = setup("FALLBACK_MODEL");
         agent.setFaqLearningEnabled(true);
@@ -128,7 +138,7 @@ class AiKnowledgeOnlyChatTest {
         var faq = new AiKnowledgeFaq(); faq.setId(2L); faq.setCurrentVersionId(3L); faq.setAnswerMode("DIRECT"); faq.setFaqName("上传指引");
         var version = new AiKnowledgeFaqVersion(); version.setId(3L); version.setNormalizedQuestion("怎么上传"); version.setStandardAnswer("按短信上传。");
         when(bindings.selectList(any())).thenReturn(List.of(binding)); when(bases.selectById(1L)).thenReturn(base);
-        when(faqs.selectList(any())).thenReturn(List.of(faq)); when(versions.selectBatchIds(any())).thenReturn(List.of(version));
+        stubExactFaq(faq, version);
         var answer = service.chatOnceKnowledgeOnly(8L, null, "怎么上传");
         assertEquals("FAQ_EXACT", answer.sourceType()); assertEquals("按短信上传。", answer.answer());
         verifyNoInteractions(chat, models, learning);
@@ -142,13 +152,131 @@ class AiKnowledgeOnlyChatTest {
         var version = new AiKnowledgeFaqVersion(); version.setId(3L); version.setNormalizedQuestion("过户带什么");
         version.setStandardAnswer("请准备供水户号。");
         when(bindings.selectList(any())).thenReturn(List.of(binding)); when(bases.selectById(1L)).thenReturn(base);
-        when(faqs.selectList(any())).thenReturn(List.of(faq)); when(versions.selectBatchIds(any())).thenReturn(List.of(version));
+        stubExactFaq(faq, version);
 
         var decision = service.decideGuidedTurn(8L, null, "过户带什么？", null, null, false);
 
         assertEquals(org.dromara.ai.service.model.GuidedTurnDecision.Action.CHAT, decision.action());
         assertEquals("请准备供水户号。", decision.reply());
         verifyNoInteractions(chat, models, learning);
+    }
+
+    @Test void guidedExactFaqAnswersWithoutModelEvenWhenCapabilitiesExist() {
+        setup("FALLBACK_MODEL");
+        var binding = new AiAgentKnowledgeBase(); binding.setKnowledgeBaseId(1L);
+        var base = new AiKnowledgeBase(); base.setId(1L); base.setEnabled(true); base.setCollectionName("test"); base.setStatus("READY");
+        var faq = new AiKnowledgeFaq(); faq.setId(2L); faq.setCurrentVersionId(3L); faq.setAnswerMode("DIRECT"); faq.setFaqName("缴费指引");
+        var version = new AiKnowledgeFaqVersion(); version.setId(3L); version.setNormalizedQuestion("水费怎么交");
+        version.setStandardAnswer("可以在营业厅或线上缴费。");
+        when(bindings.selectList(any())).thenReturn(List.of(binding)); when(bases.selectById(1L)).thenReturn(base);
+        stubExactFaq(faq, version);
+        var capability = new org.dromara.ai.service.model.GuidedTurnDecision.Capability(
+            "12", "水费查询", "用户要查询水费、欠费、余额", "", Map.of());
+
+        var turn = service.decideGuidedTurn(8L, null, "水费怎么交？", null, "客户情绪激动时转人工", false,
+            List.of(capability), null, null);
+
+        assertEquals(org.dromara.ai.service.model.GuidedTurnDecision.Action.CHAT, turn.decision().action());
+        assertEquals("可以在营业厅或线上缴费。", turn.decision().reply());
+        verifyNoInteractions(chat, models, learning);
+    }
+
+    @Test void guidedExactFaqKeepsConsultationKindWhenAutoCreateIsOn() {
+        var agent = setup("FALLBACK_MODEL");
+        agent.setGuidedConsultationAutoCreate(true);
+        var binding = new AiAgentKnowledgeBase(); binding.setKnowledgeBaseId(1L);
+        var base = new AiKnowledgeBase(); base.setId(1L); base.setEnabled(true); base.setCollectionName("test"); base.setStatus("READY");
+        var faq = new AiKnowledgeFaq(); faq.setId(2L); faq.setCurrentVersionId(3L); faq.setAnswerMode("DIRECT"); faq.setFaqName("缴费指引");
+        var version = new AiKnowledgeFaqVersion(); version.setId(3L); version.setNormalizedQuestion("水费怎么交");
+        version.setStandardAnswer("可以在营业厅或线上缴费。");
+        when(bindings.selectList(any())).thenReturn(List.of(binding)); when(bases.selectById(1L)).thenReturn(base);
+        stubExactFaq(faq, version);
+
+        var turn = service.decideGuidedTurn(8L, null, "水费怎么交？", null, null, false, List.of(), null, null);
+
+        assertEquals("simple", turn.decision().ticketKind());
+        assertEquals("可以在营业厅或线上缴费。", turn.decision().reply());
+        verifyNoInteractions(chat, models, learning);
+    }
+
+    @Test void guidedSemanticDirectFaqAnswersWithoutModelWhenTheHitIsUniqueAndHigh() {
+        var client = setupLearning();
+        when(faqs.selectList(any())).thenReturn(List.of());
+        when(vectors.search(any(), any(), any(), anyInt())).thenAnswer(call -> {
+            Map<?, ?> filter = call.getArgument(2);
+            if (!"FAQ".equals(String.valueOf(filter.get("sourceType")))) return List.of();
+            return List.of(new org.dromara.ai.vector.VectorSearchHit("faq-1", 0.95, Map.of(
+                "sourceType", "FAQ", "knowledgeBaseId", 1L, "faqId", 2L, "faqVersionId", 3L,
+                "title", "缴费指引", "content", "可以在营业厅或线上缴费。", "answerMode", "DIRECT")));
+        });
+        try (var tenant = mockStatic(org.dromara.common.tenant.helper.TenantHelper.class)) {
+            tenant.when(org.dromara.common.tenant.helper.TenantHelper::getTenantId).thenReturn("test");
+            var turn = service.decideGuidedTurn(8L, null, "水费如何缴纳？", null, null, false, List.of(), null, null);
+            assertEquals(org.dromara.ai.service.model.GuidedTurnDecision.Action.CHAT, turn.decision().action());
+            assertEquals("可以在营业厅或线上缴费。", turn.decision().reply());
+            verifyNoInteractions(client, learning);
+        }
+    }
+
+    @Test void guidedSemanticFaqStaysWithTheModelWhenTheScoreIsOnlyAboveThreshold() {
+        var client = setupLearning();
+        when(faqs.selectList(any())).thenReturn(List.of());
+        when(vectors.search(any(), any(), any(), anyInt())).thenAnswer(call -> {
+            Map<?, ?> filter = call.getArgument(2);
+            if (!"FAQ".equals(String.valueOf(filter.get("sourceType")))) return List.of();
+            return List.of(new org.dromara.ai.vector.VectorSearchHit("faq-1", 0.85, Map.of(
+                "sourceType", "FAQ", "knowledgeBaseId", 1L, "faqId", 2L, "faqVersionId", 3L,
+                "title", "缴费指引", "content", "可以在营业厅或线上缴费。", "answerMode", "DIRECT")));
+        });
+        when(client.chat(any())).thenReturn(new ChatResult("""
+            {"reply":"可以在营业厅缴费。","action":"CHAT","updates":{},"ticketKind":null}
+            """, null, null));
+        try (var tenant = mockStatic(org.dromara.common.tenant.helper.TenantHelper.class);
+             var spring = mockStatic(cn.hutool.extra.spring.SpringUtil.class)) {
+            tenant.when(org.dromara.common.tenant.helper.TenantHelper::getTenantId).thenReturn("test");
+            spring.when(() -> cn.hutool.extra.spring.SpringUtil.getBean(com.fasterxml.jackson.databind.ObjectMapper.class))
+                .thenReturn(new com.fasterxml.jackson.databind.ObjectMapper());
+            var turn = service.decideGuidedTurn(8L, null, "水费如何缴纳？", null, null, false, List.of(), null, null);
+            assertEquals("可以在营业厅缴费。", turn.decision().reply());
+            verify(client).chat(any());
+        }
+    }
+
+    @Test void guidedKnowledgeTurnSpeaksTheReplyBeforeTheFullDecisionArrives() {
+        var client = setupLearning();
+        when(faqs.selectList(any())).thenReturn(List.of());
+        when(client.stream(any(), any())).thenAnswer(call -> {
+            var delta = call.<java.util.function.Consumer<String>>getArgument(1);
+            delta.accept("{\"reply\":\"请携带申请表。\",");
+            delta.accept("\"action\":\"CHAT\",\"updates\":{},\"ticketKind\":null}");
+            return new ChatResult("{\"reply\":\"请携带申请表。\",\"action\":\"CHAT\",\"updates\":{},\"ticketKind\":null}", null, null);
+        });
+        var early = new java.util.concurrent.atomic.AtomicReference<String>();
+        try (var tenant = mockStatic(org.dromara.common.tenant.helper.TenantHelper.class);
+             var spring = mockStatic(cn.hutool.extra.spring.SpringUtil.class)) {
+            tenant.when(org.dromara.common.tenant.helper.TenantHelper::getTenantId).thenReturn("test");
+            spring.when(() -> cn.hutool.extra.spring.SpringUtil.getBean(com.fasterxml.jackson.databind.ObjectMapper.class))
+                .thenReturn(new com.fasterxml.jackson.databind.ObjectMapper());
+            var turn = service.decideGuidedTurn(8L, null, "办理需要什么材料？", null, null, false, List.of(), null, null, early::set);
+            assertEquals("请携带申请表。", early.get());
+            assertEquals("请携带申请表。", turn.decision().reply());
+            verify(client).stream(any(), any());
+            verify(client, never()).chat(any());
+        }
+    }
+
+    @Test void guidedLiveQueryAsksTheUniqueConfiguredCapabilityWithoutModel() {
+        setup("FALLBACK_MODEL");
+        var capability = new org.dromara.ai.service.model.GuidedTurnDecision.Capability(
+            "12", "水费查询", "用户要查询水费、欠费、余额", "", Map.of());
+
+        var turn = service.decideGuidedTurn(8L, null, "帮我查一下水费", null, null, false,
+            List.of(capability), null, null);
+
+        assertEquals(org.dromara.ai.service.model.GuidedTurnDecision.Action.ASK_CAPABILITY_CONFIRMATION, turn.decision().action());
+        assertEquals("12", turn.decision().capabilityId());
+        assertEquals("帮我查一下水费", turn.decision().capabilityRequestQuote());
+        verifyNoInteractions(chat, models, learning, bindings);
     }
 
     @Test void previewAfterIntentChangeUsesCurrentUtteranceAndDoesNotPersistConversation() {

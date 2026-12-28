@@ -68,6 +68,19 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
             var handler = HttpResponse.BodyHandlers.ofLines();
             var attempt = PhoneTurnMetrics.attempt(body);
             HttpResponse<Stream<String>> response = attempt == null ? client.send(http, handler) : attempt.send(client, http, handler);
+            if ((response.statusCode() == 400 || response.statusCode() == 422) && request.jsonObject()
+                && !OpenAiCompatibleSupport.options(request.model()).containsKey("response_format")) {
+                String error;
+                try (Stream<String> lines = response.body()) { error = String.join("\n", lines.toList()); }
+                if (error.contains("response_format") && body.remove("response_format") != null) {
+                    PhoneTurnMetrics.retry();
+                    http = OpenAiCompatibleSupport.request(request.provider(), "/chat/completions", body);
+                    attempt = PhoneTurnMetrics.attempt(body);
+                    response = attempt == null ? client.send(http, handler) : attempt.send(client, http, handler);
+                } else {
+                    OpenAiCompatibleSupport.requireSuccess(response.statusCode(), error, "Chat");
+                }
+            }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 String error;
                 try (Stream<String> lines = response.body()) { error = String.join("\n", lines.toList()); }
@@ -121,7 +134,7 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
         body.put("model", request.model().getModelName());
         body.put("messages", request.messages());
         body.put("stream", stream);
-        if (request.jsonObject() && !stream && !body.containsKey("structured_outputs")) {
+        if (request.jsonObject() && !body.containsKey("structured_outputs")) {
             body.putIfAbsent("response_format", Map.of("type", "json_object"));
         }
         // CallNexus 全局会把 BigDecimal 序列化为字符串，而 OpenAI 协议要求 temperature 是 JSON 数字。

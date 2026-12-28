@@ -7,7 +7,7 @@ import java.math.BigDecimal;
 
 @Data
 public class TicketInternalNodeRequest {
-    /** SIGN | ACCEPT | DISPATCH | ARRIVE | PROCESS | REPORT | CLOSE | FOLLOW */
+    /** SIGN | ACCEPT | DISPATCH | ARRIVE | PROCESS | COMPLETE | REPORT | CLOSE | FOLLOW */
     @NotBlank
     private String action;
     /** remark / process note / follow content */
@@ -34,8 +34,14 @@ public class TicketInternalNodeRequest {
     private String handleMeasure;
     /** PROCESS / REPORT: 处理结果 */
     private String handleResult;
-    /** PROCESS / REPORT: 处理附件 OSS ID，逗号分隔 */
+    /** PROCESS: 处理中工作照片 OSS ID，逗号分隔 */
     private String handleAttachments;
+    /** COMPLETE: 处理完毕说明 */
+    private String completeNote;
+    /** COMPLETE: 完成照片 OSS ID，逗号分隔 */
+    private String completeAttachments;
+    /** REPORT: 本次工单处理总结 */
+    private String reportSummary;
     /** FOLLOW: 跟进附件 OSS ID，逗号分隔 */
     private String followAttachments;
 
