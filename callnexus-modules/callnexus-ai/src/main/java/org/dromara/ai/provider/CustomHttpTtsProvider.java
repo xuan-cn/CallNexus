@@ -57,12 +57,13 @@ public class CustomHttpTtsProvider implements TtsProvider {
     HttpRequest buildRequest(AiSpeechProvider provider, TtsGenerateRequest request, boolean stream) {
         Map<String, Object> payload = new LinkedHashMap<>();
         if (stream) payload.put("stream", true);
-        payload.put("text", request.text());
+        payload.put("input", request.text());
         payload.put("voice", request.voice());
-        payload.put("format", request.format());
+        payload.put("response_format", request.format());
         payload.put("sampleRate", request.sampleRate());
         payload.put("businessType", request.businessType());
         payload.put("metadata", request.metadata());
+        payload.put("instructions", "标准普通话，吐字清晰，语调平稳，亲切自然，专业客服语气。");
         byte[] json;
         try {
             json = mapper.writeValueAsBytes(payload);

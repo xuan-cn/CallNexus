@@ -1270,6 +1270,7 @@ public class AiRealtimeMrcpEventService {
             return true;
         }
         if (execution != null || StringUtils.isNotBlank(result.reply())) {
+            PhoneTurnMetrics.count("subflowHandled", 1);
             log.info("AI 语音子流程，sessionId={}，turn={}，direction={}，action={}，executionId={}，costMs={}",
                 runtime.entity.getId(), turn.getSequenceNo(), runtime.inbound ? "INBOUND" : "OUTBOUND",
                 result.action(), execution == null ? null : execution.getExecutionId(), elapsedMillis(started));
@@ -3129,7 +3130,8 @@ public class AiRealtimeMrcpEventService {
             retainGuidedDraft(runtime, guidedEndTrigger(reason, runtime.guidedHandoffInProgress.get(), runtime.guidedTicketCreationMode));
             retainCompletedConsultation(runtime, reason);
         } catch (RuntimeException exception) {
-            log.warn("对话办事草稿留存失败，businessCallId={}", runtime.businessCallId, exception);
+            log.warn("AI_RETENTION callId={} result=FAILED compensation=NOT_SCHEDULED errorType={}",
+                runtime.businessCallId, exception.getClass().getSimpleName());
         }
         finishRealtimeTranscript(runtime);
         log.info("AI UniMRCP 会话结束，sessionId={}，businessCallId={}，customerLegUuid={}，reason={}，cancelledTtsConnections={}",
@@ -3194,17 +3196,18 @@ public class AiRealtimeMrcpEventService {
         var setup = sameTemplate ? original : guidedDraftService.load(runtime.agentId,
             original == null ? runtime.inboundCaller : original.callerNumber(), true, configured);
         if (setup == null) {
-            log.warn("普通咨询未留单：模板或策略不可用，businessCallId={}，templateId={}", runtime.businessCallId, configured);
+            log.warn("AI_RETENTION callId={} result=NO_TEMPLATE_OR_POLICY templateId={}", runtime.businessCallId, configured);
             return;
         }
         var draft = guidedDraftService.retainConsultation(setup, runtime.businessCallId, runtime.agentId, decision, sameTemplate);
         if (draft == null) {
-            log.info("普通咨询未新建草稿，businessCallId={}，templateId={}", runtime.businessCallId, setup.templateId());
+            log.info("AI_RETENTION callId={} result=SKIPPED templateId={}", runtime.businessCallId, setup.templateId());
             return;
         }
         setup.intake().markSaved();
         Long ticketId = guidedDraftService.attemptConsultationAutoCreation(draft);
-        log.info("普通咨询留单完成，businessCallId={}，draftId={}，ticketId={}", runtime.businessCallId, draft.getId(), ticketId);
+        log.info("AI_RETENTION callId={} result={} draftId={} ticketId={}", runtime.businessCallId,
+            ticketId != null ? "CREATED" : draft.isAnalysisPending() ? "PENDING_ANALYSIS" : "DRAFT", draft.getId(), ticketId);
     }
 
     private void ensureChannelProbe(RuntimeSession runtime) {

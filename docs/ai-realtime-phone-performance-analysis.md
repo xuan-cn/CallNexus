@@ -1,6 +1,6 @@
-# CallNexus 供水热线实时电话性能分析与第二阶段实施
+# CallNexus 实时电话性能分析与实施
 
-第 1～9 节为第一阶段基线，第二阶段代码、配置与验证步骤见第 10 节。
+第 1～9 节为第一阶段基线，第二阶段见第 10 节，第三阶段轻量决策协议与同输入对照见第 11 节。
 
 基线：后端分支 `xininggongshui`，HEAD `7d39179` **加本地未提交的工作区修改**。按本次读取的文件行号定位，不代表服务器部署包逐字相同。只读分析，未访问模型地址、数据库或生产服务，未实际施压。
 
@@ -427,3 +427,145 @@ mvn -o "-Dstyle.color=never" -pl callnexus-modules/callnexus-ai -am "-Dprofiles.
 2. AiRealtimeTtsInternalServiceTest 用可控时钟分别触发首音与连续静默超时，验证迟到回调被丢弃；AiRealtimeTtsStreamWebSocketHandlerTest 验证 WS 出音后中断及失败不重播。真实端另按第 9 节做单路和 30 路、开关各一轮，用相同模型、音色、采样率和知识库。
 3. 测试电话问同一长知识答复，检查开关前后文本完全一致、启用后 httpTtsParts 大于 1 而 SPEAK 次数不增加；查余额、分段报号、确认户号、报修地址、转人工、结束、外呼各走一遍。分别在首音前、首段中、第二段请求时打断或挂断，确认旧音频不再发出，无重复播报、吞字或跨轮串音。
 4. 隔离环境让 TTS 首包延迟、第二段失败、代理合并输出，核对回退次数、池等待和恢复情况。结合双轨录音测最后有效人声至首个实际答复的 P50/P95/P99、段间空隙、欠载、拒绝、超时和成功率。出现重播、语义断裂或延迟恶化即关闭开关。工单事务回滚另案；下一阶段再依据实测考虑精简协议或安全流式输出。
+
+## 11. 第三阶段：对话办事轻量协议（灰度）
+
+### 11.1 实测基线与预算
+
+附件 2867d8c0 的同一通电话，前五轮均为 KNOWLEDGE_RETRIEVAL，均有 5 个能力。每轮一次非流式请求，未重试；thinkingRequested=false，thinkingEffective、cachedTokens、首正文不可用。第六轮没有模型请求，不计入均值。
+
+|轮|动作|输入/输出 Token|模型往返 ms|决策系统字符|
+|---:|---|---:|---:|---:|
+|1|CHAT|6745/42|2505|9491|
+|2|CHAT|6814/69|3167|9569|
+|3|CHAT|6895/38|2527|9614|
+|4|CHECK_MORE|6889/71|3326|9553|
+|5|END_CALL|6919/67|3189|9565|
+
+均值 6852.4/57.4 Token、2942.8 ms。HTTP 首个响应体字节至决策完成约 0.3～0.8 ms，不能据此推算模型首 Token。V3 直连 1785 Token、首正文 422 ms、完整 561 ms 是不同输入和输出任务，不是本协议 B 组。
+
+第一轮系统消息共 2929 + 9491 = 12420 字符，另有历史 60、当前提问及模型聊天模板。不要再加 agentChars 或重复加各子项。
+
+|组成|第一轮字符|处理|
+|---|---:|---|
+|助手提示词|2891|首条系统消息，角色、语气、共用约束，全文保留|
+|检索未命中说明|38|首条系统消息的其余部分，保留|
+|固定协议|1077|按动作列必要字段，不要求输出全量空 JSON|
+|能力|2620|旧公共说明和标题约 550，其余为五项配置 JSON；改用 ID、名称、原触发条件和可选参数组，完全相同的参数规则仅一次，不按关键词裁剪能力|
+|办事口径|1542|业务分类、受理条件等，与首条配置全文相同才引用；不同则两段原样发送。没有原文无法判断部分重叠，不替管理员改写|
+|工单规则|422|压缩咨询留痕说明，保留回拨、地标、后台分类保护|
+|登记上下文|1904|旧版只要有登记模板就序列化全部字段；长度固定不能证明状态未变。未开始且未保存、非确认时只发编码及有效约束和已有值；其余仍发完整上下文|
+|两个标签|17|办事与采集口径、当前登记信息|
+|状态和策略合计|1909|上一问答、能力确认状态、转人工口径、语义确认、结束策略及已问次数等；原日志不能再细分。历史末对完全一致才引用，保留配置策略|
+
+五轮均完成文档检索，故未走 FAQ 命中返回；2929−2891 恰等于未命中回退提示长度，符合 BELOW_THRESHOLD + MODEL，不是跳过检索。新增 faqCandidates/documentCandidates（返回候选数，不是库内总数）、faqBest/documentBest、faqThreshold/documentThreshold、knowledgeSource、knowledgeReason、knowledgeHits。零候选和有候选未达阈值分开看；跳过检索不当作零候选。knowledgeChars 只计命中正文。未记录正文或客户原话。
+
+### 11.2 变更与验收
+
+AiAgentApplicationServiceImpl.decisionPrompt + GuidedPromptLite 只改变发送的指令和确定性回填，复用原解析、原有一次格式纠错及动作校验。普通 CHAT 只需 action、reply 和有依据的 businessPath；咨询留痕仍需 simple、标题、摘要。正式采集或确认仅对唯一、无选项无父级的“工单内容/问题描述”TEXTAREA 用 ticketSummary 补缺，显式撤回不覆盖。参数、证据、改口、转人工与结束仍由原执行端校验。未增加串行模型请求，不动 TTS 和线程池。
+
+可将完整业务提示放在同一个输入框，不要求拆段；两个不同输入框不做模糊去重。建议把角色语气放助手框、办理细则放办事框，但非必需。长管理员规则和知识命中可能使输入超目标，不强行截断。
+
+默认旧协议。在测试 server 环境传 CALLNEXUS_AI_GUIDED_LITE_ENABLED=true（ai.guided-lite-enabled），按 10.2 重建 server，回滚传 false 并重建。无需 SQL。核对 AI_TURN_PERF 的 decisionLite=1。decisionSystemChars = protocolChars + capabilityChars + decisionStateChars + businessInjectedChars + ticketRuleChars + ticketContextChars + decisionPolicyChars + decisionLabelsChars；businessChars 仍是原始口径长度。
+
+在后端仓库根目录运行，模型地址必须是授权测试端点：
+```bash
+mvn -pl callnexus-modules/callnexus-ai -am -DskipTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dtest=GuidedPromptLiteTest -DexportGuidedPairs=true test
+python3 docs/benchmark-guided-ab.py callnexus-modules/callnexus-ai/target/guided-pairs.json --url "$CHAT_COMPLETIONS_URL" --model "$MODEL" --rounds 5 --out guided-ab.csv
+```
+可加 --system-prompt 指向 UTF-8 的 V3 文件，同步替换两组首条消息；其他配置仍为合成样例。按需用 MODEL_API_KEY 环境变量。10 组每轮各发 A/B 两次共 20 个请求，交替先后，无自动重试。脚本为独立 HTTP 回放，case_ok 是基本动作检查，不能证明业务执行成功。不要使用生产通话导出。
+
+轻量版与旧版共用能力启动、采集回答、请求证据和转人工规则。轻量版另外明确区分问方法、拒绝、投诉背景与要求代查。原 6 组的压缩比例不再适用；重新导出后查看 AB case 日志。新增 case 6～8 应为咨询，case 9 应为投诉，均不得直接进入查询。现场按 conversationId 区分“对话办事直接命中”（管理员整句直达）和“对话办事决策”中的 START_CAPABILITY（模型选择），结合 AI 语音子流程确认实际执行。实际验收需固定模型、配置、并发和缓存预热条件，分别复测未命中和命中咨询、完整提示词、无户号和带前导零查询、能力确认、报修转投诉、撤回、挂断留痕及转人工，逐项核对动作、参数和最终工单。分别统计成功率、重试、输入输出、模型往返均值和 P50/P95、首音；普通咨询目标输入 2500～3500 Token、模型往返低于 1000 ms，未实测不判达标。
+
+## 12. 第四阶段：精简生成、稳定前缀、咨询事实留痕
+
+### 12.1 实施范围
+
+以当前分支为准，application.yml 的 guided-lite-enabled 已为 true。旧版、第三阶段和第四阶段均保留同一 GuidedTurnDecision、证据校验、原有结构化响应、打断、HTTP/媒体线程隔离与 TTS 分段。没有新模型调用、后台任务、数据库、前端或原生插件变更。
+
+|文件（相对 callnexus-ai 的 Java 源目录）|职责|
+|---|---|
+|service/impl/AiAgentApplicationServiceImpl.java|开关、协议选择、消息布局、实际字段数、解析拒绝重复键及尾随 JSON|
+|service/impl/GuidedOptimizations.java（新增）|动作输出契约、稳定前缀、校验、事实留痕、未变摘要复用|
+|service/impl/GuidedPromptLite.java|模板与当前值分开，参数映射稳定，正文不自动恢复已撤回字段|
+|service/model/GuidedIntake.java|跟踪字段撤回，暴露已采标题摘要，保留回拨号码专用保护|
+|service/AiRealtimeMrcpEventService.java、service/PhoneTurnMetrics.java|子流程、协议、模型动作及挂断留单日志|
+|provider/OpenAiCompatibleChatProvider.java|结构化回复 finish_reason=length 拒绝执行，即使片段能解析|
+|测试 service/impl/GuidedPromptLiteTest.java、service/GuidedConsultationGuardTest.java（新增）、provider/PhoneTtsPipelineTest.java|协议差分、撤回、复用、重复留单保护，模拟接收端兼容当前 input 与旧 text，不修改线上 TTS|
+|其他|callnexus-admin/src/main/resources/application.yml、docs/benchmark-guided-ab.py、本节|
+
+### 12.2 动作与字段
+
+表中均须 action；未列字段省略，不输出空串、空集合、null 占位及默认 false。businessPath 为办理轨迹分类，只给有依据的层级；同一动作可能已改口，当前没有可靠的跨轮事项 ID，不从上一轮盲继承分类。模型仍按上下文判断。普通字段保持原键名，不引入别名翻译及新一轮分类。下表是生成契约，不代表所有条件均由 JSON 解析器强制校验。
+
+|action|模型给出|条件字段 / 复用 / 执行端|
+|---|---|---|
+|CHAT|reply|仅完成具体咨询且启用留单附 ticketKind=simple；updates 仅有据的必要模板值；指代追问可用 ticketTitle="=" 引上轮问题。寒暄、插问不覆盖登记|
+|CHECK_MORE|reply（实际答复）|咨询同上；智能结束策略有依据才给 finishAfterReply=true；继续询问、告别由平台追加|
+|START_CAPABILITY|capabilityId、capabilityRequestQuote|仅给本轮明确的 capabilityFields；绑定、原话和参数验证后执行；缺参由子流程补，不给 reply|
+|ASK_CAPABILITY_CONFIRMATION|capabilityId、reply|唯一候选，明确参数才给 capabilityFields；等待已播完的确认问题|
+|ACCEPT_CAPABILITY|confirmationQuote 整句|必须存在待确认候选，复用原始请求及其已验证参数，不引用其他能力|
+|REJECT_CAPABILITY|无|平台拒绝话术，改口另判动作|
+|REASK_CAPABILITY|无|复用当前待确认问题，保留重问限制|
+|COLLECT|reply、确定时 ticketKind；首次、事实变更或改口给完整 ticketSummary|updates 为本轮增量，追问保护开启给 askingField；首次或地点、主题改变给 ticketTitle；同类型无变更复用已采摘要，标题引用失效值时不盲用|
+|CONFIRM_FIELDS|完整 ticketSummary、确定时 ticketKind|变化同 COLLECT；Java 校验 missing、按模板事实复述、回拨只读尾号，不生成第二份复述。多正文/非标准模板仍需填对应正文|
+|ACCEPT_CONFIRMATION|confirmationQuote 整句|仅在等待确认、无更正、无 updates、证据有效时提交，沿用正式工单校验|
+|TRANSFER|无|保留既有优先级、提示音、队列与失败处理|
+|CANCEL|无|Java 清空未提交采集状态；已提交不撤销|
+|END_CALL|confirmationQuote 整句|检查结束策略、待办及明确告别证据，平台结束话术|
+
+updates 缺键保持；明确撤回用键值 null；普通字段合法新值替换，非法值不写入。回拨号码必须按客户原话更换，模型单给 null 不得清号。撤回正文后不能靠后续摘要自动补回，必须显式提供合法新值。未知动作、空响应、截断、错误能力 ID 或未声明参数不允许执行；既有解析纠错最多一次，校验失败可能走既有 AI_ERROR 兜底，灰度需看转人工率。仅 delta 打开且无登记模板、无能力、无知识命中时输出上限 min(管理员配置,1024)，其他保持 min(管理员配置,2048)。不拿缩小上限代替字段精简。
+
+### 12.3 请求与前缀
+
+- 标准：system(角色+知识)，历史角色消息，system(全量协议+能力对象+上轮+业务+模板/状态)，user(本轮)。
+- 第三阶段：顺序同上，能力共享参数组，未开始时传紧凑模板。
+- 第四阶段 prefix：system(完整角色)，system(动作协议+能力+业务+模板)，system(仅有检索说明或证据时)，历史角色消息，system(上轮、实时结果约束、确认、留痕、转接和结束策略、当前值、缺项)，user(本轮)。用组装时边界拆分，不从管理员文本查分隔符。全量配置相同时沿用第三阶段去重。只排映射键，保留配置列表、候选顺序、父子依赖。能力集合变化会缩短公共前缀。
+- 合成例：“怎么查余额？”应为 CHAT，开启事实留痕后可仅输出 {"action":"CHAT","reply":"…","ticketKind":"simple","businessPath":"…"}；“帮我查余额”应为 {"action":"START_CAPABILITY","capabilityId":"lookup_余额","capabilityRequestQuote":"查余额"}。行业名与样例 ID 仅存在测试数据，不参与平台判断。
+- 现场组装约 15～17 ms，模型约 2943 ms。本阶段不引入 Java 跨请求缓存，按当前有效配置重新构造，无 Java 命中率；通话内已有模板快照仍按原生命周期。Java 不共享租户私有数据。vLLM 缓存属于推理服务，非应用缓存；不同租户共用模型时须按实际隔离要求配置独立服务或受支持的缓存隔离，不能把相同前缀视作安全隔离。
+- 仅沿用显式整句唯一直接触发、待执行子流程、按键校验及确认路径。FAQ 直答仍要求既有 PROCEDURE 路径、无候选能力、非采集中、未开普通咨询留痕、无转接指导并命中已审核 FAQ_EXACT 直答。未扩大行业关键词路由；开启留单时仍需判断是否应留痕，不能从精确文本推断无投诉风险。业务查询结果仍走真实服务。
+
+### 12.4 留痕与埋点
+
+原 isConsultationReply 同时检查 simple、reply、标题和摘要，直接删除字段会漏单。新模式先在 Java 用模板可用字段、分类、实际提问和答复恢复内部对象。标题只选短且存在于管理员规则中的分类，否则为“咨询答复”，不拼客户原话。指代追问仅显式引用上一轮，不跨业务默认拼接；长内容受现有草稿长度限制。挂断无需再次确认，但要本轮完成且收到播放结束；打断、未播完不冒充答复。改正式受理或转人工清候选；关闭 CAS、草稿 exists 和 saved 防重复。仍沿用已配置的话后分析和样本分类任务，未增加摘要调用；没有新增持久化补偿，进程异常或数据库失败仍需核对原有草稿及任务。
+
+AI_TURN_PERF 看 protocolVersion=1/3/4、deltaEnabled、prefixEnabled、consultationFacts、decisionAction、deterministic、faqDirect、subflowHandled、outputFields、backfilledFields、summaryReused。outputFields 是模型顶层键数（含 action），backfilledFields 是回填的顶层字段/正文项计数。前缀打开看 fixedPromptChars、dynamicPromptChars（含知识、历史和本轮）、templateChars、ticketStateChars；两者之和为消息正文字符数，不含聊天格式。decisionSystemChars 统计固定决策和动态决策，不能再和前两项相加。adminChars/adminInjectedChars 口径为角色和业务两框；其他策略仍单列。模型时序、Token、重试读第 10 节，未返回 cached_tokens 为 NA。挂断时轮指标可能已结束，用 callId 关联 AI_RETENTION 的 CREATED、DRAFT、PENDING_ANALYSIS、NO_TEMPLATE_OR_POLICY、SKIPPED、FAILED；PENDING_ANALYSIS 不是建单成功，FAILED 不表示已补偿。
+
+### 12.5 部署与回滚
+
+仅在隔离测试节点更新后端包，备份原包和配置。沿用 ai.guided-lite-enabled（CALLNEXUS_AI_GUIDED_LITE_ENABLED）为总门，false 为标准版。第三阶段开启时以下开关独立生效，默认均 false。
+
+|ai 配置键|server 环境变量|作用|
+|---|---|---|
+|guided-delta-enabled|CALLNEXUS_AI_GUIDED_DELTA_ENABLED|动作精简、增量及校验|
+|guided-prefix-enabled|CALLNEXUS_AI_GUIDED_PREFIX_ENABLED|固定前缀重排|
+|guided-consultation-facts-enabled|CALLNEXUS_AI_GUIDED_CONSULTATION_FACTS_ENABLED|仅对已开启普通咨询自动留单的助手生成事实摘要|
+
+建议一次只开一项对照。先确认 Compose 将这些变量透传给 server，排空通话后执行（只 export 不透传无效）：
+
+```bash
+export CALLNEXUS_AI_GUIDED_LITE_ENABLED=true
+export CALLNEXUS_AI_GUIDED_DELTA_ENABLED=true CALLNEXUS_AI_GUIDED_PREFIX_ENABLED=true CALLNEXUS_AI_GUIDED_CONSULTATION_FACTS_ENABLED=true
+docker compose up -d --no-deps --force-recreate server
+docker compose exec -T server printenv | grep '^CALLNEXUS_AI_GUIDED_.*_ENABLED='
+docker compose logs --since 15m server 2>&1 | grep -E 'AI_TURN_PERF|AI_RETENTION|对话办事决策耗时'
+# 回到第三阶段
+export CALLNEXUS_AI_GUIDED_DELTA_ENABLED=false CALLNEXUS_AI_GUIDED_PREFIX_ENABLED=false CALLNEXUS_AI_GUIDED_CONSULTATION_FACTS_ENABLED=false
+docker compose up -d --no-deps --force-recreate server
+```
+
+全量回退（含通用结构化截断拒绝、正文撤回保护和日志）恢复旧包及配置后重建 server。无需 SQL。
+
+### 12.6 隔离验证
+
+```bash
+mvn -pl callnexus-modules/callnexus-ai -am -DskipTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dtest=Guided*Test,AiRealtimeMrcpEventServiceTest,AiBusinessSubflowPreviewServiceTest,PhoneTurnMetricsTest,PhoneTtsPipelineTest -DexportGuidedPairs=true test
+python3 docs/benchmark-guided-ab.py callnexus-modules/callnexus-ai/target/guided-pairs.json --url "$CHAT_COMPLETIONS_URL" --model qwen3.6-35b-a3b --rounds 5 --concurrency 1,5,10,20,30 --out guided-abc.csv
+# 在模型测试机上只读，按实际容器名和可访问的 metrics 地址填写
+docker logs "$MODEL_CONTAINER" 2>&1 | grep -Ei 'enable_prefix_caching|prefix cache hit' | tail -10
+curl -fsS "$METRICS_URL" | grep -Ei '^vllm:.*prefix_cache.*(queries|hits)'
+```
+
+URL 为测试端完整 /v1/chat/completions，可传 --system-prompt 替换三个版本的角色全文。脚本仅请求模型，不执行任何业务；19 组共享相同历史、空知识、配置与采样条件，按轮轮换协议顺序。单并发首轮与后续分开统计；冷启动需分别使用已确认空缓存的独立测试实例，首个请求不一定冷。相同前缀连续回放前后取同实例同标签计数差值，确认单位相同后算 Δhits/Δqueries，分母为零、计数重置或无指标按不可用。避免其他流量；服务级增量不是单请求缓存量。CSV 逐请求，控制台均值及 P50/P95/P99 对成功解析样本统计，错误率按总数；脚本不重试。action_ok 是动作匹配，case_ok 是合成字段检查，非真实业务成功率。真实电话需核对知识命中、首音、子流程、直接挂断、改口、确认和最终工单，按业务分组统计真实成功率及重试。
+
+本机 JDK17 相关模块编译，120 项测试通过。19 组决策消息正文均值：标准 3924.4、轻量 2374.9、第四阶段 2568.9 字符；第四阶段比轻量多 194 字符，不能假设更快。回环 HTTP 固定回复测试 1/5/10/20/30 并发共 399 次，仅验证脚本传输和统计，不代表模型正确率或电话容量。真实 vLLM 缓存开关、上下文模板兼容性、输出 20～40 Token、输入 2500～3500 Token、模型 <1000 ms（争取 700 ms）、电话 2500 ms 及 P95 ≤3000 ms 均待验。若误触发、确认丢失、工单失真、转人工或超时增加，先关闭对应开关。

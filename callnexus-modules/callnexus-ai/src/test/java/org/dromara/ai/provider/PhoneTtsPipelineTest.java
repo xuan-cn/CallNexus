@@ -42,7 +42,8 @@ class PhoneTtsPipelineTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 64);
         server.createContext("/speak", exchange -> {
             try (exchange) {
-                String text = mapper.readTree(exchange.getRequestBody()).path("text").asText();
+                var body = mapper.readTree(exchange.getRequestBody());
+                String text = body.path("input").asText(body.path("text").asText());
                 inputs.add(text);
                 if (SECOND.equals(text) && failSecond) {
                     exchange.sendResponseHeaders(503, -1);

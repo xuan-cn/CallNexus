@@ -45,6 +45,8 @@ public final class GuidedIntake {
     private final String locationField;
     private String landmarkHint;
     private final LinkedHashMap<String, Object> values = new LinkedHashMap<>();
+    private final Set<String> withdrawn = new java.util.HashSet<>();
+    public synchronized boolean withdrawn(String code) { return withdrawn.contains(code); }
     private boolean active;
     private boolean awaitingConfirmation;
     private boolean saved;
@@ -172,6 +174,7 @@ public final class GuidedIntake {
     public synchronized void cancel() {
         if (!saved) {
             values.clear();
+            withdrawn.clear();
             shortReprompts.clear();
             questions.clear();
             previousQuestion = null;
@@ -365,8 +368,13 @@ public final class GuidedIntake {
                         || modelCallbackEvidence(speech, phone, defaultCallback != null || callbackDefaultRejected))) setExplicitCallback(phone);
                     return;
                 }
-                if (value == null) values.remove(code);
-                else if (valid(field, value)) values.put(code, value instanceof Collection<?> items ? List.copyOf(items) : value);
+                if (value == null) {
+                    values.remove(code);
+                    withdrawn.add(code);
+                } else if (valid(field, value)) {
+                    withdrawn.remove(code);
+                    values.put(code, value instanceof Collection<?> items ? List.copyOf(items) : value);
+                }
             });
         }
         if (canDefaultCallback() && !hasCallback()) {
@@ -389,6 +397,9 @@ public final class GuidedIntake {
         return Pattern.compile(context + Pattern.quote(phone) + "(?![0-9])")
             .matcher(speech.replaceAll("[ \\t-]", "")).find();
     }
+
+    public synchronized String collectedTitle() { return title; }
+    public synchronized String collectedSummary() { return summary; }
 
     public synchronized String draftTitle() {
         if (nonBlank(title) && !title.equals(template.templateName())) return title;

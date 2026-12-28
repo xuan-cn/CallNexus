@@ -300,6 +300,10 @@ ai:
   tts-http-threads: ${CALLNEXUS_AI_TTS_HTTP_THREADS:8}
   tts-http-capacity: ${CALLNEXUS_AI_TTS_HTTP_CAPACITY:32}
   tts-early-segment-enabled: ${CALLNEXUS_AI_TTS_EARLY_SEGMENT_ENABLED:true}
+  guided-lite-enabled: ${CALLNEXUS_AI_GUIDED_LITE_ENABLED:true}
+  guided-delta-enabled: ${CALLNEXUS_AI_GUIDED_DELTA_ENABLED:true}
+  guided-prefix-enabled: ${CALLNEXUS_AI_GUIDED_PREFIX_ENABLED:true}
+  guided-consultation-facts-enabled: ${CALLNEXUS_AI_GUIDED_CONSULTATION_FACTS_ENABLED:true}
   # 实时通话意图识别总预算，包含线程排队、精确匹配、Embedding 与向量检索。
   realtime-intent-timeout-ms: ${CALLNEXUS_AI_REALTIME_INTENT_TIMEOUT_MS:1800}
   realtime-transport: ${CALLNEXUS_AI_REALTIME_TRANSPORT:UNIMRCP}

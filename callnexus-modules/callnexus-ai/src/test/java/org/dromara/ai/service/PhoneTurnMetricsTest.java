@@ -21,6 +21,29 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag("dev")
 class PhoneTurnMetricsTest {
     @Test
+    void separatesEmptyCandidatesFromBelowThresholdWithoutLoggingContent() {
+        long start = System.nanoTime();
+        var trace = new PhoneTurnMetrics("test", "leg", "call", 1L, "kb", 1, start, start);
+        try {
+            trace.scoped(() -> {
+                PhoneTurnMetrics.count("faqCandidates", 0);
+                PhoneTurnMetrics.count("documentCandidates", 2);
+                PhoneTurnMetrics.retrieval("MODEL", "BELOW_THRESHOLD", 0, null, 0.9, 0.6, 0.8);
+            });
+            var fields = trace.snapshot();
+            assertEquals(0, fields.get("faqCandidates"));
+            assertFalse(fields.containsKey("faqBest"));
+            assertEquals(2, fields.get("documentCandidates"));
+            assertEquals(0.6, fields.get("documentBest"));
+            assertEquals(0.8, fields.get("documentThreshold"));
+            assertEquals("BELOW_THRESHOLD", fields.get("knowledgeReason"));
+            assertEquals(0, fields.get("knowledgeHits"));
+        } finally {
+            trace.finish("END");
+        }
+    }
+
+    @Test
     void nonStreamingBodyIsNotFirstTokenAndCountsAreProviderReported() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {

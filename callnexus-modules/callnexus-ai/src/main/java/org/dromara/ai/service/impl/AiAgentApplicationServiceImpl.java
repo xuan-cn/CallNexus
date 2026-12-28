@@ -42,6 +42,19 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @Slf4j
 public class AiAgentApplicationServiceImpl implements AiAgentApplicationService {
+    @org.springframework.beans.factory.annotation.Value("${ai.guided-lite-enabled:false}")
+    private boolean guidedLiteEnabled;
+    @org.springframework.beans.factory.annotation.Value("${ai.guided-delta-enabled:false}")
+    private boolean deltaEnabled;
+    @org.springframework.beans.factory.annotation.Value("${ai.guided-prefix-enabled:false}")
+    private boolean prefixEnabled;
+    @org.springframework.beans.factory.annotation.Value("${ai.guided-consultation-facts-enabled:false}")
+    private boolean consultationFactsEnabled;
+
+    private GuidedOptimizations options() {
+        return guidedLiteEnabled ? new GuidedOptimizations(deltaEnabled, prefixEnabled, consultationFactsEnabled)
+            : GuidedOptimizations.OFF;
+    }
 
     private static final String DEFAULT_SYSTEM_PROMPT = """
         你是 CallNexus AI助手。请依据知识库准确回答，不要编造。
@@ -338,11 +351,19 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         request.setMessage(text);
         AiConversation conversation = prepareConversation(agent, 0L, request);
         AiMessage user = saveMessage(conversation, agent, "USER", text, "USER", "COMPLETED", null);
+        var features = options();
+        PhoneTurnMetrics.count("protocolVersion", !guidedLiteEnabled ? 1 : features.equals(GuidedOptimizations.OFF) ? 3 : 4);
+        PhoneTurnMetrics.count("deltaEnabled", features.delta() ? 1 : 0);
+        PhoneTurnMetrics.count("prefixEnabled", features.prefix() ? 1 : 0);
+        PhoneTurnMetrics.count("consultationFacts", features.consultation() ? 1 : 0);
+        PhoneTurnMetrics.count("summaryReused", 0);
+        PhoneTurnMetrics.count("faqDirect", 0);
         boolean collecting = intake != null && intake.active() && !intake.saved();
         if (!collecting && !allowSemanticConfirmation && pendingCapabilityId == null) {
             var direct = directCapability(text, capabilities);
             if (direct != null) {
                 log.info("AI 对话办事直接命中，conversationId={}，capabilityId={}", conversation.getId(), direct.capabilityId());
+                PhoneTurnMetrics.guidedAction(direct.action(), true);
                 PhoneTurnMetrics.point("decisionComplete");
                 return new GuidedTurn(direct, null, null, null, "DIRECT_CAPABILITY");
             }
@@ -357,6 +378,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             : retrieve(agent, text);
         long retrievalFinished = System.nanoTime();
         PhoneTurnMetrics.point("retrievalEnd");
+        PhoneTurnMetrics.retrieval(retrieval.sourceType(), retrieval.reason(), retrieval.hits().size(),
+            retrieval.bestFaqScore(), retrieval.faqThreshold(), retrieval.bestDocumentScore(), retrieval.documentThreshold());
         if (path == GuidedTurnRouting.Path.PROCEDURE && capabilities.isEmpty() && !collecting
             && !Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())
             && StringUtils.isBlank(handoffGuidance)
@@ -366,14 +389,78 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 (retrievalFinished - started) / 1_000_000L);
             var direct = new GuidedTurnDecision(GuidedCallPolicy.read(agent.getGuidedCallPolicyJson()).autoEnd()
                 ? GuidedTurnDecision.Action.CHECK_MORE : GuidedTurnDecision.Action.CHAT, retrieval.directAnswer(), Map.of(), null, null, null, null);
+            PhoneTurnMetrics.guidedAction(direct.action(), true);
+            PhoneTurnMetrics.count("faqDirect", 1);
             PhoneTurnMetrics.point("decisionComplete");
             return new GuidedTurn(direct, null, null, null, "FAQ_DIRECT");
         }
         List<ChatMessage> messages = buildPrompt(agent, conversation.getId(), user, retrieval);
-        String context = intake == null ? "本次不提供工单登记能力" : JsonUtils.toJsonString(Map.of(
+        String instruction = decisionPrompt(guidedLiteEnabled, agent, intake, handoffGuidance, allowSemanticConfirmation,
+            capabilities, previousTurn, pendingCapabilityId, path, messages, retrieval.directAnswer(),
+            !retrieval.hits().isEmpty() && Objects.equals(retrieval.hits().get(0).content(), retrieval.directAnswer()),
+            JsonUtils::toJsonString, features);
+        messages.add(messages.size() - 1, new ChatMessage("system", instruction));
+        AiModel model = requireModel(agent.getChatModelId(), "CHAT");
+        AiModelProvider provider = requireProvider(model.getProviderId());
+        long modelStarted = System.nanoTime();
+        var decisionRequest = new ChatRequest(provider, model, messages, agent.getTemperature(),
+            Math.min(agent.getMaxOutputTokens() == null ? 2048 : agent.getMaxOutputTokens(),
+                features.delta() && intake == null && capabilities.isEmpty() && retrieval.hits().isEmpty() ? 1024 : 2048), true);
+        PhoneTurnMetrics.point("modelPrepared");
+        GuidedTurnDecision decision = requestDecision(JsonUtils.getObjectMapper(), chatRegistry.get(provider.getProviderType()),
+            decisionRequest, conversation.getId());
+        String rejection = features.delta() ? GuidedOptimizations.validate(decision, capabilities, text, intake) : null;
+        long modelFinished = System.nanoTime();
+
+        log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，modelId={}，model={}，path={}，retrievalMs={}，promptPrepareMs={}，modelRoundTripMs={}，decisionTotalMs={}",
+            agentId, conversation.getId(), model.getId(), model.getModelCode(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
+            (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
+            (modelFinished - started) / 1_000_000L);
+        log.info("AI 对话办事决策，conversationId={}，action={}，availableCapabilities={}，matchedCapabilityId={}",
+            conversation.getId(), decision.action(), capabilities.size(), capabilities.stream()
+                .map(GuidedTurnDecision.Capability::id).filter(id -> id.equals(decision.capabilityId())).findFirst().orElse(null));
+        PhoneTurnMetrics.guidedAction(decision.action(), false);
+        if (rejection != null) {
+            PhoneTurnMetrics.count("capabilityRejected", 1);
+            PhoneTurnMetrics.point("decisionComplete");
+            log.warn("AI 能力未启动，conversationId={}，action={}，reason={}，availableCapabilities={}",
+                conversation.getId(), decision.action(), rejection, capabilities.size());
+            // No invocation, confirmation, FAQ learning or ticket updates for an untrusted selection.
+            var clarification = new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT,
+                "请再说一下您具体想办理什么业务？", Map.of(), null, null, null, null);
+            return new GuidedTurn(clarification, null, null, null, "CAPABILITY_REJECTED");
+        }
+        var resolved = guidedLiteEnabled ? features.resolve(decision, intake,
+            Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate()), text, previousTurn,
+            Objects.toString(agent.getSystemPrompt(), "") + "\n" + Objects.toString(agent.getGuidedBusinessPrompt(), "")) : decision;
+        PhoneTurnMetrics.point("decisionComplete");
+        boolean learn = retrieval.learningMiss() && !collecting && GuidedTurnRouting.isFaqAnswer(text, decision);
+        return new GuidedTurn(resolved, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore(), path.name());
+    }
+
+    static String decisionPrompt(boolean compact, AiAgent agent, GuidedIntake intake, String handoffGuidance,
+                                 boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
+                                 HistoryTurn previousTurn, String pendingCapabilityId, GuidedTurnRouting.Path path,
+                                 List<ChatMessage> messages, String directAnswer, boolean directInKnowledge,
+                                 java.util.function.Function<Object, String> json) {
+        return decisionPrompt(compact, agent, intake, handoffGuidance, allowSemanticConfirmation, capabilities,
+            previousTurn, pendingCapabilityId, path, messages, directAnswer, directInKnowledge, json, GuidedOptimizations.OFF);
+    }
+
+    static String decisionPrompt(boolean compact, AiAgent agent, GuidedIntake intake, String handoffGuidance,
+                                 boolean allowSemanticConfirmation, List<GuidedTurnDecision.Capability> capabilities,
+                                 HistoryTurn previousTurn, String pendingCapabilityId, GuidedTurnRouting.Path path,
+                                 List<ChatMessage> messages, String directAnswer, boolean directInKnowledge,
+                                 java.util.function.Function<Object, String> json, GuidedOptimizations features) {
+        String schema = features.prefix() && intake != null ? GuidedPromptLite.schema(intake, json) : "";
+        String context = features.prefix() && intake != null ? GuidedOptimizations.state(intake, json)
+            : compact && intake != null && !intake.active() && !intake.saved() && !allowSemanticConfirmation
+            ? GuidedPromptLite.fields(intake, json) : intake == null ? "本次不提供工单登记能力" : json.apply(Map.of(
             "fields", intake.collectionFields(), "currentValues", intake.values(), "missing", intake.missing(),
             "active", intake.active(), "saved", intake.saved()));
-        String instruction = GUIDED_SYSTEM_INSTRUCTIONS;
+        String instruction = features.delta() ? GuidedOptimizations.protocol(intake != null)
+            : compact ? GuidedPromptLite.protocol(intake != null) : GUIDED_SYSTEM_INSTRUCTIONS;
+        int protocolSize = instruction.length();
         PhoneTurnMetrics.count("protocolChars", instruction.length());
         if (!capabilities.isEmpty()) {
             instruction += """
@@ -387,11 +474,16 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 用户原话可能指某个已配置能力但需要确认时，返回 ASK_CAPABILITY_CONFIRMATION、唯一候选的 capabilityId、
                 reply（只问用户是否要办理这项能力）、capabilityFields（只提取原话中的明确参数），不要用 CHAT 问这种确认问题。
                 同时提出多个事项且无先后顺序时，用 CHAT 问先办哪一个，不启动任何能力。转人工优先。
-                """ + "\n可用能力（配置数据）：" + JsonUtils.toJsonString(capabilities);
+                """;
+            instruction += compact ? GuidedPromptLite.capabilities(capabilities, json)
+                : "\n可用能力（配置数据）：" + json.apply(capabilities);
         }
-        PhoneTurnMetrics.count("capabilityChars", instruction.length() - GUIDED_SYSTEM_INSTRUCTIONS.length());
-        if (previousTurn != null) {
-            instruction += "\n上一轮已播完的问答（对话数据）：" + JsonUtils.toJsonString(previousTurn);
+        PhoneTurnMetrics.count("capabilityChars", instruction.length() - protocolSize);
+        int stateStart = instruction.length();
+        if (compact && GuidedPromptLite.inHistory(messages, previousTurn)) {
+            instruction += "\n历史末对问答已播完。";
+        } else if (previousTurn != null) {
+            instruction += "\n上一轮已播完的问答（对话数据）：" + json.apply(previousTurn);
         }
         if (path == GuidedTurnRouting.Path.LIVE_QUERY) {
             instruction += "\n本轮尚无已核实的实时查询结果。若不启动匹配能力，不得自行提供实时结果。仍需判断投诉、转人工及严重风险。";
@@ -404,16 +496,21 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 明确拒绝该项且没有新诉求时返回 REJECT_CAPABILITY。听不清或不能确认且没有新诉求时返回 REASK_CAPABILITY。
                 明确提出另一事项时按新诉求选择动作，不得接受旧能力。疑问、否定或要求人工不能视为同意。
                 """;
-        } else {
+        } else if (!compact) {
             instruction += "\n当前没有待确认能力，不得返回 ACCEPT_CAPABILITY、REJECT_CAPABILITY 或 REASK_CAPABILITY。";
         }
-        if (retrieval.directAnswer() != null) instruction += "\n已有参考答复：" + retrieval.directAnswer();
+        if (directAnswer != null) instruction += compact && directInKnowledge
+            ? "\n首条知识为已有参考答复。" : "\n已有参考答复：" + directAnswer;
+        PhoneTurnMetrics.count("decisionStateChars", instruction.length() - stateStart);
         String business = StringUtils.defaultIfBlank(agent.getGuidedBusinessPrompt(), GUIDED_DEFAULT_BUSINESS_PROMPT);
-        instruction += "\n办事与采集口径：" + business;
+        boolean shared = compact && business.strip().equals(StringUtils.trimToEmpty(agent.getSystemPrompt()));
+        int businessStart = instruction.length();
+        instruction += shared ? "\n办事与采集口径同首条系统消息。" : "\n办事与采集口径：" + business;
+        PhoneTurnMetrics.count("businessInjectedChars", shared ? 0 : business.length());
         PhoneTurnMetrics.count("businessChars", business.length());
         int ticketStart = instruction.length();
         if (Boolean.TRUE.equals(agent.getGuidedConsultationAutoCreate())) {
-            instruction += """
+            instruction += features.consultation() ? GuidedOptimizations.CONSULTATION : compact ? GuidedPromptLite.CONSULTATION : """
                 普通咨询自动留痕已开启。仅当客户本轮只问具体业务问题，而且本轮会直接答复（包括如实说明目前不能核实）时，
                 返回 CHAT、ticketKind 为 simple，提供 ticketTitle、ticketSummary 和可确定的模板字段 updates。
                 摘要写明本次已回答的咨询事项与实际答复，不编造查询结果。不要为了留痕向客户补问工单字段或要求确认。
@@ -436,35 +533,33 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         }
         PhoneTurnMetrics.count("ticketRuleChars", instruction.length() - ticketStart);
         PhoneTurnMetrics.count("ticketContextChars", context.length());
+        int policyStart = instruction.length();
         if (StringUtils.isNotBlank(handoffGuidance)) instruction += "\n管理员的语义转人工口径：" + handoffGuidance;
         instruction += allowSemanticConfirmation
             ? "\n上一句已复述并请求确认。仅在客户这一句完整表达无条件同意按刚才信息登记，且没有更正、疑问或新要求时，"
                 + "返回 ACCEPT_CONFIRMATION，confirmationQuote 原样复制客户整句，updates 必须为空。不能确认时走正常动作。"
-            : "\n本轮不允许返回 ACCEPT_CONFIRMATION。";
+            : compact ? "" : "\n本轮不允许返回 ACCEPT_CONFIRMATION。";
         var policy = GuidedCallPolicy.read(agent.getGuidedCallPolicyJson());
         instruction += policy.instructions();
-        if (intake != null && policy.protect()) instruction += "\n已问次数：" + JsonUtils.toJsonString(intake.questionCounts());
-        messages.add(messages.size() - 1, new ChatMessage("system", instruction + "\n当前登记信息：" + context));
-        PhoneTurnMetrics.count("decisionSystemChars", messages.get(messages.size() - 2).content().length());
-        AiModel model = requireModel(agent.getChatModelId(), "CHAT");
-        AiModelProvider provider = requireProvider(model.getProviderId());
-        long modelStarted = System.nanoTime();
-        var decisionRequest = new ChatRequest(provider, model, messages, agent.getTemperature(),
-            Math.min(agent.getMaxOutputTokens() == null ? 2048 : agent.getMaxOutputTokens(), 2048), true);
-        PhoneTurnMetrics.point("modelPrepared");
-        GuidedTurnDecision decision = requestDecision(JsonUtils.getObjectMapper(), chatRegistry.get(provider.getProviderType()),
-            decisionRequest, conversation.getId());
-        long modelFinished = System.nanoTime();
-        PhoneTurnMetrics.point("decisionComplete");
-        log.info("AI 对话办事决策耗时，agentId={}，conversationId={}，modelId={}，model={}，path={}，retrievalMs={}，promptPrepareMs={}，modelRoundTripMs={}，decisionTotalMs={}",
-            agentId, conversation.getId(), model.getId(), model.getModelCode(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
-            (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
-            (modelFinished - started) / 1_000_000L);
-        log.info("AI 对话办事决策，conversationId={}，action={}，availableCapabilities={}，matchedCapabilityId={}",
-            conversation.getId(), decision.action(), capabilities.size(), capabilities.stream()
-                .map(GuidedTurnDecision.Capability::id).filter(id -> id.equals(decision.capabilityId())).findFirst().orElse(null));
-        boolean learn = retrieval.learningMiss() && !collecting && GuidedTurnRouting.isFaqAnswer(text, decision);
-        return new GuidedTurn(decision, learn ? user : null, retrieval.bestFaqScore(), retrieval.bestDocumentScore(), path.name());
+        if (intake != null && policy.protect() && (!compact || !intake.questionCounts().isEmpty())) instruction += "\n已问次数：" + json.apply(intake.questionCounts());
+        PhoneTurnMetrics.count("decisionPolicyChars", instruction.length() - policyStart);
+        PhoneTurnMetrics.count("decisionLite", compact ? 1 : 0);
+        String label = "\n当前登记信息：";
+        PhoneTurnMetrics.count("decisionLabelsChars", label.length() + ticketStart - businessStart - (shared ? 0 : business.length()));
+        PhoneTurnMetrics.count("adminChars", StringUtils.length(agent.getSystemPrompt()) + business.length());
+        PhoneTurnMetrics.count("adminInjectedChars", StringUtils.length(agent.getSystemPrompt()) + (shared ? 0 : business.length()));
+        if (features.prefix()) {
+            String role = StringUtils.isBlank(agent.getSystemPrompt()) ? DEFAULT_SYSTEM_PROMPT : agent.getSystemPrompt();
+            String fixed = instruction.substring(0, stateStart) + instruction.substring(businessStart, ticketStart) + schema;
+            String state = instruction.substring(stateStart, businessStart) + instruction.substring(ticketStart) + label + context;
+            PhoneTurnMetrics.count("templateChars", schema.length());
+            PhoneTurnMetrics.count("ticketStateChars", context.length());
+            PhoneTurnMetrics.count("decisionSystemChars", fixed.length() + state.length());
+            return GuidedOptimizations.arrange(messages, role, fixed, state);
+        }
+        String result = instruction + label + context;
+        PhoneTurnMetrics.count("decisionSystemChars", result.length());
+        return result;
     }
 
     static GuidedTurnDecision directCapability(String text, List<GuidedTurnDecision.Capability> capabilities) {
@@ -520,8 +615,11 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         if (json.startsWith("```") && json.endsWith("```") && json.length() >= 6) {
             json = json.substring(3, json.length() - 3).strip().replaceFirst("(?i)^json\\s*", "");
         }
-        GuidedTurnDecision decision = mapper.readerFor(GuidedTurnDecision.class)
-            .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(json);
+        var tree = mapper.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(json);
+        if (tree == null || !tree.isObject() || !tree.path("action").isTextual()) throw new IllegalArgumentException("Missing guided action");
+        PhoneTurnMetrics.count("outputFields", tree.size());
+        GuidedTurnDecision decision = mapper.treeToValue(tree, GuidedTurnDecision.class);
         if (decision == null || decision.action() == null) throw new IllegalArgumentException("Missing guided action");
         return decision;
     }
@@ -749,6 +847,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         PhoneTurnMetrics.point("faqEnd");
         log.info("AI 知识检索阶段完成，agentId={}，embeddingMs={}，faqSearchMs={}", agent.getId(),
             embeddingCompleted - embeddingStarted, faqSearchCompleted - embeddingCompleted);
+        PhoneTurnMetrics.count("faqCandidates", faqHits.size());
         Double bestFaqScore = faqHits.stream().mapToDouble(VectorSearchHit::score).max().stream().boxed().findFirst().orElse(null);
         double faqThreshold = agent.getFaqScoreThreshold().doubleValue();
         Optional<Hit> faq = faqHits.stream().filter(item -> item.score() >= faqThreshold).map(this::hit)
@@ -767,6 +866,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         PhoneTurnMetrics.point("documentEnd");
         log.info("AI 文档检索阶段完成，agentId={}，documentSearchMs={}", agent.getId(),
             System.currentTimeMillis() - faqSearchCompleted);
+        PhoneTurnMetrics.count("documentCandidates", docs.size());
         Double bestDocumentScore = docs.stream().mapToDouble(VectorSearchHit::score).max().stream().boxed().findFirst().orElse(null);
         List<Hit> hits = docs.stream().filter(item -> item.score() >= agent.getScoreThreshold().doubleValue())
             .map(this::hit).sorted(hitComparator(bindings)).limit(agent.getTopK()).toList();
@@ -1130,7 +1230,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         value.setGuidedTicketCreationMode(defaultValue(item.getGuidedTicketCreationMode(), "DRAFT_REVIEW"));
         value.setGuidedConsultationAutoCreate(Boolean.TRUE.equals(item.getGuidedConsultationAutoCreate()));
         value.setGuidedConsultationTemplateId(item.getGuidedConsultationTemplateId());
-        value.setGuidedSystemInstructions(GUIDED_SYSTEM_INSTRUCTIONS);
+        value.setGuidedSystemInstructions(options().delta() ? GuidedOptimizations.protocol(true) : guidedLiteEnabled ? GuidedPromptLite.protocol(true) : GUIDED_SYSTEM_INSTRUCTIONS);
         value.setGuidedDefaultBusinessPrompt(GUIDED_DEFAULT_BUSINESS_PROMPT);
         value.setBargeInEnabled(Boolean.TRUE.equals(item.getBargeInEnabled()));
         value.setOpeningBargeInEnabled(Boolean.TRUE.equals(item.getOpeningBargeInEnabled()));

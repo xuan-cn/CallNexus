@@ -35,6 +35,9 @@ public class OpenAiCompatibleChatProvider implements ChatProvider {
                 response.attempt().parsed();
                 response.attempt().usage(root);
             }
+            if (request.jsonObject() && "length".equals(root.path("choices").path(0).path("finish_reason").asText())) {
+                throw new ServiceException("结构化回复达到输出上限，已停止执行");
+            }
             JsonNode message = root.path("choices").path(0).path("message");
             String content = message.path("content").asText("");
             if (content.isBlank()) {

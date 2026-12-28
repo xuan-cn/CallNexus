@@ -100,9 +100,29 @@ public final class PhoneTurnMetrics {
         if (trace != null) trace.mark(name);
     }
 
+    public static void guidedAction(org.dromara.ai.service.model.GuidedTurnDecision.Action action, boolean direct) {
+        var trace = current();
+        if (trace == null) return;
+        trace.fields.put("decisionAction", action.name());
+        trace.fields.put("deterministic", direct);
+    }
+
     public static void count(String name, int value) {
         var trace = current();
         if (trace != null) trace.fields.put(name, value);
+    }
+
+    public static void retrieval(String source, String reason, int hits, Double faqScore, Double faqThreshold,
+                                 Double documentScore, Double documentThreshold) {
+        var trace = current();
+        if (trace == null) return;
+        trace.fields.put("knowledgeSource", source);
+        trace.fields.put("knowledgeReason", reason);
+        trace.fields.put("knowledgeHits", hits);
+        if (faqScore != null) trace.fields.put("faqBest", faqScore);
+        if (faqThreshold != null) trace.fields.put("faqThreshold", faqThreshold);
+        if (documentScore != null) trace.fields.put("documentBest", documentScore);
+        if (documentThreshold != null) trace.fields.put("documentThreshold", documentThreshold);
     }
 
     public static void retry() {
