@@ -21,7 +21,7 @@ public final class WaterDefaults {
 
     public static List<WaterDtos.EndpointConfig> endpoints() {
         List<WaterDtos.EndpointConfig> list = new ArrayList<>();
-        list.add(endpoint("accountByPhone", "手机号查户号", "/account-by-phone", "平台→客户", null));
+        list.add(endpoint("accountByPhone", "手机号查户号", "/meterInfo", "营收获取用户水表信息", "P1"));
         list.add(endpoint("accountProfile", "用户基础信息", "/userInfo", "平台→客户", "P1"));
         list.add(endpoint("billing", "余额查询", "/bill", "平台→客户", "P1"));
         list.add(endpoint("pay", "缴费记录", "/pay", "平台→客户", "P1"));
@@ -51,7 +51,7 @@ public final class WaterDefaults {
         item.setUsername("test");
         item.setPassword("test");
         item.setTokenUrl("/login");
-        item.setRemark("POST /login 换票；userInfo/pay/bill/waterBill");
+        item.setRemark("POST /login 换票；meterInfo/userInfo/pay/bill/waterBill");
         return item;
     }
 

@@ -1283,6 +1283,7 @@ public class WaterIntegrationService {
     private WaterIntegrationConfig requireConfig() {
         WaterIntegrationConfig config = configMapper.selectOne(new LambdaQueryWrapper<WaterIntegrationConfig>().last("LIMIT 1"));
         if (config != null) {
+            config.setEndpointsJson(JsonUtils.toJsonString(mergeEndpoints(httpClient.parseEndpoints(config.getEndpointsJson()))));
             return config;
         }
         config = new WaterIntegrationConfig();
@@ -1637,6 +1638,11 @@ public class WaterIntegrationService {
                 } else {
                     merged.setPlatformCode(StringUtils.hasText(item.getPlatformCode()) ? item.getPlatformCode().trim() : null);
                 }
+            } else if ("accountByPhone".equals(item.getKey()) && isPlaceholderPhoneLookup(item)) {
+                merged.setName(StringUtils.hasText(base.getName()) ? base.getName() : item.getName());
+                merged.setPath(base.getPath());
+                merged.setDirection(StringUtils.hasText(base.getDirection()) ? base.getDirection() : item.getDirection());
+                merged.setPlatformCode(base.getPlatformCode());
             } else {
                 merged.setName(StringUtils.hasText(item.getName()) ? item.getName() : base.getName());
                 merged.setPath(StringUtils.hasText(item.getPath()) ? item.getPath() : base.getPath());
@@ -1646,6 +1652,12 @@ public class WaterIntegrationService {
             defaults.put(item.getKey(), merged);
         }
         return List.copyOf(defaults.values());
+    }
+
+    private boolean isPlaceholderPhoneLookup(WaterDtos.EndpointConfig item) {
+        String path = item.getPath() == null ? "" : item.getPath().trim();
+        boolean unbound = !StringUtils.hasText(item.getPlatformCode());
+        return path.isEmpty() || "/account-by-phone".equals(path) || (unbound && "/meterInfo".equals(path));
     }
 
     private void ensureEnabled(WaterIntegrationConfig config, String apiKey) {

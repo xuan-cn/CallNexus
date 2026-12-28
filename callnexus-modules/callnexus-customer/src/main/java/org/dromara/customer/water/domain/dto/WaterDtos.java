@@ -122,6 +122,8 @@ public final class WaterDtos {
     public static class AccountByPhoneResult {
         private String phone;
         private String accountNo;
+        /** 同一手机号命中的全部户号，去重后保留查询顺序 */
+        private List<String> accountNos = new ArrayList<>();
     }
 
     @Data

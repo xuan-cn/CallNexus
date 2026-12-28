@@ -1173,8 +1173,12 @@ public class WaterHotlineStatsService {
             note);
     }
 
+    private static final List<String> FLOW_CATEGORY_ORDER = List.of("业务咨询", "信息反馈", "业务报修", "业务投诉");
+
     private Map<String, Object> flowSheet(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
-        Map<String, long[]> byDept = new LinkedHashMap<>();
+        Map<String, String> labels = bizOptionLabels();
+        Map<String, long[]> grouped = new LinkedHashMap<>();
+        Map<String, String[]> groupDims = new LinkedHashMap<>();
         long[] total = new long[6]; // consult, flow, rejudge, pushOk, callback, pushHoursSum
         for (Ticket ticket : tickets) {
             boolean consult = isConsultTicket(ticket);
@@ -1182,10 +1186,13 @@ public class WaterHotlineStatsService {
             if (!consult && !flow) {
                 continue;
             }
+            String category = resolveBizLabel(ticket.getBizCategory(), labels);
             String dept = flow
                 ? defaultText(ticket.getAssignDeptName(), "未指定部门")
                 : "咨询台账";
-            long[] arr = byDept.computeIfAbsent(dept, k -> new long[6]);
+            String groupKey = category + "||" + dept;
+            long[] arr = grouped.computeIfAbsent(groupKey, k -> new long[6]);
+            groupDims.putIfAbsent(groupKey, new String[] {category, dept});
             if (consult) {
                 arr[0]++;
                 total[0]++;
@@ -1215,32 +1222,18 @@ public class WaterHotlineStatsService {
             }
         }
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (Map.Entry<String, long[]> e : byDept.entrySet()) {
-            long[] v = e.getValue();
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("dept", e.getKey());
-            row.put("consult", v[0]);
-            row.put("flow", v[1]);
-            row.put("rejudgeRate", formatRate(rate(v[2], v[1])) + "%");
-            row.put("pushOkRate", formatRate(rate(v[3], v[1])) + "%");
-            row.put("avgPushHours", v[3] == 0 ? 0 : Math.round(v[5] * 1.0 / v[3]));
-            row.put("callbackRate", formatRate(rate(v[4], Math.max(v[3], 1))) + "%");
-            row.put("rowType", "normal");
-            rows.add(row);
+        for (Map.Entry<String, long[]> e : grouped.entrySet()) {
+            String[] dims = groupDims.get(e.getKey());
+            rows.add(flowRow(dims[0], dims[1], e.getValue(), "normal"));
         }
-        rows.sort(Comparator.comparing((Map<String, Object> r) -> -((Number) r.get("flow")).longValue()));
-        Map<String, Object> sum = new LinkedHashMap<>();
-        sum.put("dept", "合计");
-        sum.put("consult", total[0]);
-        sum.put("flow", total[1]);
-        sum.put("rejudgeRate", formatRate(rate(total[2], total[1])) + "%");
-        sum.put("pushOkRate", formatRate(rate(total[3], total[1])) + "%");
-        sum.put("avgPushHours", total[3] == 0 ? 0 : Math.round(total[5] * 1.0 / total[3]));
-        sum.put("callbackRate", formatRate(rate(total[4], Math.max(total[3], 1))) + "%");
-        sum.put("rowType", "subtotal");
-        rows.add(sum);
+        rows.sort(Comparator
+            .comparingInt((Map<String, Object> r) -> flowCategoryOrder(String.valueOf(r.get("bizCategory"))))
+            .thenComparing((Map<String, Object> r) -> -(((Number) r.get("flow")).longValue() + ((Number) r.get("consult")).longValue()))
+            .thenComparing(r -> String.valueOf(r.get("dept"))));
+        rows.add(flowRow("合计", "—", total, "subtotal"));
         return sheet("工单分类与流转报表",
             List.of(
+                col("bizCategory", "工单类型", 110),
                 col("dept", "处置单位/台账", 140),
                 col("consult", "咨询工单", 90),
                 col("flow", "流转工单", 90),
@@ -1250,7 +1243,29 @@ public class WaterHotlineStatsService {
                 col("callbackRate", "回调及时率", 100)
             ),
             rows,
-            "咨询=简易/反馈单；流转=正式交办；改判≈审核退回/RETURNED；推送成功=已有二级单号或推送时间；回调=有 lastCallbackAt");
+            "按工单类型和处置单位汇总。咨询=简易/反馈单；流转=正式交办；改判≈审核退回/RETURNED；推送成功=已有二级单号或推送时间；回调=有 lastCallbackAt");
+    }
+
+    private Map<String, Object> flowRow(String category, String dept, long[] v, String rowType) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("bizCategory", category);
+        row.put("dept", dept);
+        row.put("consult", v[0]);
+        row.put("flow", v[1]);
+        row.put("rejudgeRate", formatRate(rate(v[2], v[1])) + "%");
+        row.put("pushOkRate", formatRate(rate(v[3], v[1])) + "%");
+        row.put("avgPushHours", v[3] == 0 ? 0 : Math.round(v[5] * 1.0 / v[3]));
+        row.put("callbackRate", formatRate(rate(v[4], Math.max(v[3], 1))) + "%");
+        row.put("rowType", rowType);
+        return row;
+    }
+
+    private int flowCategoryOrder(String category) {
+        int idx = FLOW_CATEGORY_ORDER.indexOf(category);
+        if (idx >= 0) {
+            return idx;
+        }
+        return "未分类".equals(category) ? FLOW_CATEGORY_ORDER.size() + 1 : FLOW_CATEGORY_ORDER.size();
     }
 
     private Map<String, Object> agentSheet(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket,
@@ -2560,7 +2575,8 @@ public class WaterHotlineStatsService {
                 expect.equals(defaultText(ticket.getAssignDeptName(), "未指定部门"))
                     || ("咨询台账".equals(expect) && isConsultTicket(ticket));
             case "cat", "category", "bizcategory" ->
-                expect.equals(defaultText(ticket.getBizCategory(), "其他"));
+                expect.equals(resolveBizLabel(ticket.getBizCategory(), bizOptionLabels()))
+                    || expect.equals(defaultText(ticket.getBizCategory(), "其他"));
             case "topic", "biztopic", "work" ->
                 expect.equals(defaultText(ticket.getBizTopic(), "未分类"));
             case "district" -> {

@@ -18,8 +18,11 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -39,7 +42,7 @@ public class WaterHttpClient {
     }
 
     public WaterDtos.AccountByPhoneResult accountByPhone(WaterIntegrationConfig config, String phone) {
-        return adaptAccountByPhone(getRaw(config, "accountByPhone", Map.of("phone", phone)), phone);
+        return adaptAccountByPhone(getRaw(config, "accountByPhone", meterQueryParams(config, phone)), phone);
     }
 
     public WaterDtos.AccountProfile accountProfile(WaterIntegrationConfig config, String accountNo) {
@@ -860,7 +863,7 @@ public class WaterHttpClient {
 
     private String pathOf(WaterIntegrationConfig config, String apiKey) {
         List<WaterDtos.EndpointConfig> endpoints = parseEndpoints(config.getEndpointsJson());
-        return endpoints.stream()
+        String path = endpoints.stream()
             .filter(item -> apiKey.equals(item.getKey()))
             .map(WaterDtos.EndpointConfig::getPath)
             .findFirst()
@@ -869,6 +872,46 @@ public class WaterHttpClient {
                 .map(WaterDtos.EndpointConfig::getPath)
                 .findFirst()
                 .orElse("/" + apiKey));
+        if ("accountByPhone".equals(apiKey) && (!hasText(path) || "/account-by-phone".equals(path.trim()))) {
+            return "/meterInfo";
+        }
+        return path;
+    }
+
+    /**
+     * 营收「获取用户水表信息」：网关风格传 phone/MOBILE；
+     * 原始 CSApi 路径再补 accessToken、queryJson、pagination。
+     */
+    private Map<String, String> meterQueryParams(WaterIntegrationConfig config, String phone) {
+        String mobile = phone == null ? "" : phone.trim();
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("phone", mobile);
+        params.put("MOBILE", mobile);
+        String path = pathOf(config, "accountByPhone");
+        if (isMeterCsApi(path)) {
+            Map<String, String> queryJson = new LinkedHashMap<>();
+            queryJson.put("MOBILE", mobile);
+            Map<String, Object> pagination = new LinkedHashMap<>();
+            pagination.put("rows", 100);
+            pagination.put("page", 1);
+            pagination.put("sidx", "");
+            pagination.put("sord", "ASC");
+            params.put("queryJson", JsonUtils.toJsonString(queryJson));
+            params.put("pagination", JsonUtils.toJsonString(pagination));
+            String token = resolveBearerToken(resolveTarget(config, "accountByPhone"));
+            if (hasText(token)) {
+                params.put("accessToken", token);
+            }
+        }
+        return params;
+    }
+
+    private boolean isMeterCsApi(String path) {
+        if (!hasText(path)) {
+            return false;
+        }
+        String normalized = path.toLowerCase();
+        return normalized.contains("getusermeterinfo") || normalized.contains("csapi");
     }
 
     public List<WaterDtos.EndpointConfig> parseEndpoints(String json) {
@@ -1032,25 +1075,65 @@ public class WaterHttpClient {
 
     @SuppressWarnings("unchecked")
     private WaterDtos.AccountByPhoneResult adaptAccountByPhone(String raw, String phone) {
+        WaterDtos.AccountByPhoneResult result = new WaterDtos.AccountByPhoneResult();
+        result.setPhone(phone);
         WaterDtos.AccountByPhoneResult direct = tryParse(raw, WaterDtos.AccountByPhoneResult.class);
-        if (direct != null && hasText(direct.getAccountNo())) {
+        if (direct != null && hasText(direct.getAccountNo()) && (direct.getAccountNos() == null || direct.getAccountNos().isEmpty())) {
             if (!hasText(direct.getPhone())) {
                 direct.setPhone(phone);
             }
+            direct.setAccountNos(new ArrayList<>(List.of(direct.getAccountNo())));
             return direct;
         }
-        WaterDtos.AccountByPhoneResult result = new WaterDtos.AccountByPhoneResult();
-        result.setPhone(phone);
         Object parsed = JsonUtils.parseObject(raw, Object.class);
+        Set<String> accountNos = new LinkedHashSet<>();
         if (parsed instanceof Map<?, ?> map) {
             Object cons = map.get("C_CONS");
             if (cons instanceof Map<?, ?> consMap) {
-                result.setAccountNo(str(consMap.get("CONS_NO")));
-            } else {
-                result.setAccountNo(str(firstNonBlank(map.get("accountNo"), map.get("CONS_NO"))));
+                addAccountNo(accountNos, consMap.get("CONS_NO"));
             }
+            addAccountNo(accountNos, firstNonBlank(map.get("accountNo"), map.get("CONS_NO")));
+            collectMeterAccountNos(accountNos, extractRows(parsed), phone);
+        } else {
+            collectMeterAccountNos(accountNos, extractRows(parsed), phone);
+        }
+        result.setAccountNos(new ArrayList<>(accountNos));
+        if (!accountNos.isEmpty()) {
+            result.setAccountNo(accountNos.iterator().next());
         }
         return result;
+    }
+
+    private void collectMeterAccountNos(Set<String> accountNos, List<Map<String, Object>> rows, String phone) {
+        if (rows == null || rows.isEmpty()) {
+            return;
+        }
+        List<Map<String, Object>> matched = new ArrayList<>();
+        String expect = digits(phone);
+        for (Map<String, Object> row : rows) {
+            String mobile = digits(str(firstNonBlank(row.get("MOBILE"), row.get("HOMEPHONE"), row.get("phone"))));
+            if (!hasText(expect) || !hasText(mobile) || mobile.equals(expect) || mobile.endsWith(expect) || expect.endsWith(mobile)) {
+                matched.add(row);
+            }
+        }
+        List<Map<String, Object>> source = matched.isEmpty() ? rows : matched;
+        for (Map<String, Object> row : source) {
+            addAccountNo(accountNos, firstNonBlank(row.get("CONS_NO"), row.get("accountNo")));
+        }
+    }
+
+    private void addAccountNo(Set<String> accountNos, Object value) {
+        String accountNo = str(value);
+        if (hasText(accountNo)) {
+            accountNos.add(accountNo);
+        }
+    }
+
+    private String digits(String value) {
+        if (!hasText(value)) {
+            return "";
+        }
+        return value.replaceAll("\\D+", "");
     }
 
     @SuppressWarnings("unchecked")

@@ -26,6 +26,9 @@ public class WaterMockClient {
         WaterDtos.AccountByPhoneResult result = new WaterDtos.AccountByPhoneResult();
         result.setPhone(phone);
         result.setAccountNo(PHONE_ACCOUNT.get(normalizePhone(phone)));
+        if (result.getAccountNo() != null && !result.getAccountNo().isBlank()) {
+            result.getAccountNos().add(result.getAccountNo());
+        }
         return result;
     }
 
