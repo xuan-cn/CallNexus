@@ -10,6 +10,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @org.junit.jupiter.api.Tag("dev")
 class GuidedTurnRoutingTest {
     @Test
+    void suppressLookupDescriptionsOnlyForNumericIntakeAnswers() {
+        assertTrue(GuidedTurnRouting.numericIntakeReply("一号楼一单元。", "请问几号楼几单元？"));
+        assertTrue(GuidedTurnRouting.numericIntakeReply("101。", "请问房号是多少？"));
+        assertTrue(GuidedTurnRouting.numericIntakeReply("13800000000", "请提供回拨电话。"));
+        assertFalse(GuidedTurnRouting.numericIntakeReply("供水公司", "请问交给物业还是供水公司？"));
+        assertFalse(GuidedTurnRouting.numericIntakeReply("101，帮我查余额", "请问房号是多少？"));
+        assertFalse(GuidedTurnRouting.numericIntakeReply("12345678", "请问户号或电话号码？"));
+    }
+
+    @Test
     void skipsOnlyRepliesCompatibleWithThePriorQuestion() {
         String address = "请问您的具体地址是哪里？";
         assertTrue(GuidedTurnRouting.answersIntakeQuestion("三号楼二单元101。", address));

@@ -364,18 +364,6 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         PhoneTurnMetrics.count("summaryReused", 0);
         PhoneTurnMetrics.count("faqDirect", 0);
         boolean collecting = intake != null && intake.active() && !intake.saved() && !intake.confirmedForEnd();
-        boolean leak = GuidedTurnRouting.leakReport(text);
-        boolean firstTurn = previousTurn == null && pendingCapabilityId == null && !collecting;
-        int offered = capabilities.size();
-        boolean payeeCheck = !leak && capabilities.stream()
-            .anyMatch(c -> GuidedTurnRouting.needsPayeeCheck(text, firstTurn, c.triggerGuidance()));
-        if (leak || payeeCheck) {
-            // Don't replace an ineligible no-water investigation with another account lookup.
-            capabilities = payeeCheck ? List.of() : capabilities.stream().filter(GuidedTurnRouting::handlesLeak).toList();
-            PhoneTurnMetrics.count("siteFaultFiltered", offered - capabilities.size());
-            log.info("AI 业务能力筛选，conversationId={}，leak={}，payeeCheck={}，before={}，after={}",
-                conversation.getId(), leak, payeeCheck, offered, capabilities.size());
-        }
         if (!collecting && !allowSemanticConfirmation && pendingCapabilityId == null) {
             var direct = directCapability(text, capabilities);
             if (direct != null) {
@@ -385,10 +373,16 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
                 return new GuidedTurn(direct, null, null, null, "DIRECT_CAPABILITY");
             }
         }
-        boolean fieldAnswer = collecting && previousTurn != null
-            && GuidedTurnRouting.answersIntakeQuestion(text, previousTurn.reply());
+        String previousReply = previousTurn == null || pendingCapabilityId != null || allowSemanticConfirmation
+            ? null : previousTurn.reply();
+        boolean fieldAnswer = collecting && GuidedTurnRouting.answersIntakeQuestion(text, previousReply);
+        if (features.delta() && fieldAnswer && !capabilities.isEmpty()
+            && GuidedTurnRouting.numericIntakeReply(text, previousReply)) {
+            PhoneTurnMetrics.count("intakeCapabilitiesSkipped", capabilities.size());
+            capabilities = List.of();
+        }
         PhoneTurnMetrics.count("intakeAnswer", fieldAnswer ? 1 : 0);
-        var path = fieldAnswer || (leak && !text.matches("(?s).*(?:怎么|如何|为什么|吗|[?？]).*"))
+        var path = fieldAnswer
             ? GuidedTurnRouting.Path.MODEL_NO_KNOWLEDGE : GuidedTurnRouting.select(text, collecting);
         long retrievalStarted = System.nanoTime();
         PhoneTurnMetrics.point("retrievalStart");
@@ -420,11 +414,6 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             capabilities, previousTurn, pendingCapabilityId, path, messages, retrieval.directAnswer(),
             !retrieval.hits().isEmpty() && Objects.equals(retrieval.hits().get(0).content(), retrieval.directAnswer()),
             JsonUtils::toJsonString, features);
-        if (leak || payeeCheck) {
-            instruction += "\n客户描述现场异常，不是要求查账户数据。遵守管理范围、紧急转接和投诉规则。"
-                + (payeeCheck ? "核查前先按办事口径确认缴费对象，已明确交给物业时按物业口径答复。" : "")
-                + (capabilities.isEmpty() ? "本轮无匹配能力，继续主对话，不要收户号或输出能力动作。" : "");
-        }
         AiModel model = requireModel(agent.getChatModelId(), "CHAT");
         AiModelProvider provider = requireProvider(model.getProviderId());
         var client = chatRegistry.get(provider.getProviderType());
@@ -456,9 +445,10 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             agentId, conversation.getId(), model.getId(), model.getModelCode(), path, (retrievalFinished - retrievalStarted) / 1_000_000L,
             (modelStarted - retrievalFinished) / 1_000_000L, (modelFinished - modelStarted) / 1_000_000L,
             (modelFinished - started) / 1_000_000L);
+        String selectedId = decision.capabilityId();
         log.info("AI 对话办事决策，conversationId={}，action={}，availableCapabilities={}，matchedCapabilityId={}",
             conversation.getId(), decision.action(), capabilities.size(), capabilities.stream()
-                .map(GuidedTurnDecision.Capability::id).filter(id -> id.equals(decision.capabilityId())).findFirst().orElse(null));
+                .map(GuidedTurnDecision.Capability::id).filter(id -> id.equals(selectedId)).findFirst().orElse(null));
         PhoneTurnMetrics.guidedAction(decision.action(), false);
         if (rejection != null) {
             PhoneTurnMetrics.count("capabilityRejected", 1);
@@ -466,8 +456,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             log.warn("AI 能力未启动，conversationId={}，action={}，reason={}，availableCapabilities={}",
                 conversation.getId(), decision.action(), rejection, capabilities.size());
             // No invocation, confirmation, FAQ learning or ticket updates for an untrusted selection.
-            String question = payeeCheck ? "请问您的水费是交给物业还是直接交给供水公司的？"
-                : leak ? "您是希望报修处理吗？" : "请再说一下您具体想办理什么业务？";
+            String question = "请再说一下您希望我们怎么帮您？";
             var clarification = new GuidedTurnDecision(GuidedTurnDecision.Action.CHAT,
                 question, Map.of(), null, null, null, null);
             return new GuidedTurn(clarification, null, null, null, "CAPABILITY_REJECTED");
@@ -508,12 +497,12 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         if (!capabilities.isEmpty()) {
             instruction += """
 
-                先判断本轮是在回答当前事项，还是明确提出新的办理请求。上一问正在收集字段时，单独回答人名、地点、号码、
-                时间等，属于当前事项，应走 COLLECT 或 CONFIRM_FIELDS。不能因这些值恰好也是某项能力的入参而启动能力。
-                仅当用户本轮明确提出清单中的操作，或明确选择上一轮询问的办理项目时，返回 START_CAPABILITY，
-                先满足能力的启动条件和办事口径，未确认的受理条件由主对话先问，不视为缺少查询参数。
-                仅在目标和条件都明确时启动，户号等查询参数由子流程补采。开场白举例不代表客户请求。
-                并填写 capabilityId、capabilityRequestQuote、capabilityFields。请求依据必须是用户本轮原话中表达操作或选择的连续片段，
+                按管理员办事口径和客户本轮期望的结果独立判断诉求，再检查是否需要调用能力。允许不选任何能力。
+                描述现场情况、反馈、报修或投诉不等于请求查账户。按口径只问一个必要事实，不因有查询工具就索取查询参数。
+                受理条件未明确时用CHAT澄清，不写工单字段。正式受理后用COLLECT按模板补缺，位置、现象和联系电话不是操作请求。
+                只有客户明确要求或选择了某项操作，且符合该能力触发条件，才用START_CAPABILITY。缺查询参数由子流程采集。
+                选择或确认能力时填businessPath；能力配置了业务路径时，必须与独立判断的诉求一致，不匹配则留在主对话。
+                填写capabilityId、capabilityRequestQuote、capabilityFields。引用客户本轮原话中明确要求操作或选择的连续片段，
                 不是地址、号码等参数本身。参数只使用该能力声明的键、用户本轮原话中的值，不猜测。
                 用户原话可能指某个已配置能力但需要确认时，返回 ASK_CAPABILITY_CONFIRMATION、唯一候选的 capabilityId、
                 reply（只问用户是否要办理这项能力）、capabilityFields（只提取原话中的明确参数），不要用 CHAT 问这种确认问题。
@@ -543,7 +532,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             instruction += "\n本轮尚无已核实的实时查询结果。若不启动匹配能力，不得自行提供实时结果。仍需判断投诉、转人工及严重风险。";
         }
         if (intake == null) instruction += "\n没有工单登记能力，禁止输出 COLLECT、CONFIRM_FIELDS、ACCEPT_CONFIRMATION、CANCEL；不影响已配置的业务能力。";
-        else instruction += "\n按管理员办事口径和历史对话判断是否受理，先问必要的前置条件，不按模板顺序机械追问。每轮只问一个未明确的事实。";
+        else instruction += "\n受理条件、要采集的信息及顺序以管理员办事口径为准。先结合历史理解客户对上一问的回答，听不清时澄清，不凭猜测改换事项。每轮只问一个必要事实。";
         if (pendingCapabilityId != null) {
             instruction += "\n上一问正在确认的能力ID：" + pendingCapabilityId + """
 

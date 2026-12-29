@@ -16,24 +16,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Tag("dev")
 class GuidedPromptLiteTest {
     @Test
-    void fieldReportsDoNotActivateAnUnrelatedLookup() {
-        assertThat(GuidedTurnRouting.leakReport("家里厨房水管也得漏水。")).isTrue();
-        assertThat(GuidedTurnRouting.leakReport("家里厨房有点漏水了。")).isTrue();
-        assertThat(GuidedTurnRouting.leakReport("厨房漏水，想查一下用水量")).isFalse();
-        assertThat(GuidedTurnRouting.leakReport("我家没有漏水")).isFalse();
-        assertThat(GuidedTurnRouting.handlesLeak(new GuidedTurnDecision.Capability("7", "余额查询",
-            "查询余额。以下情况不得调用：漏水。", "", Map.of()))).isFalse();
-        assertThat(GuidedTurnRouting.handlesLeak(new GuidedTurnDecision.Capability("8", "现场报修",
-            "现场漏水时受理", "", Map.of()))).isTrue();
-    }
-
-    @Test
-    void onlyConfiguredNoWaterInvestigationRequiresFirstTurnPayeeCheck() {
-        String guidance = "启动条件：已经确认客户水费直接缴纳给供水公司。";
-        assertThat(GuidedTurnRouting.needsPayeeCheck("我家没水了", true, guidance)).isTrue();
-        assertThat(GuidedTurnRouting.needsPayeeCheck("我家没水了，水费交给供水公司", true, guidance)).isFalse();
-        assertThat(GuidedTurnRouting.needsPayeeCheck("我家没水了", true, "查询停水公告")).isFalse();
-        assertThat(GuidedTurnRouting.needsPayeeCheck("今天有停水公告吗", true, guidance)).isFalse();
+    void quotedIncidentIsNotEvidenceForAnUnrelatedConfiguredCapability() {
+        var options = List.of(new GuidedTurnDecision.Capability("lookup", "查询", "按条件查询\n业务路径：业务咨询 > 账户查询",
+            "", Map.of()));
+        String incident = "我看路边这个水水井有点冒水啊。";
+        for (var action : List.of(GuidedTurnDecision.Action.START_CAPABILITY, GuidedTurnDecision.Action.ASK_CAPABILITY_CONFIRMATION)) {
+            var conflict = new GuidedTurnDecision(action, null, null, null, null, null, null, "lookup",
+                incident, Map.of(), null, false, "业务报修 > 井室故障");
+            assertThat(GuidedOptimizations.validate(conflict, options, incident, intake)).isEqualTo("BUSINESS_PATH_MISMATCH");
+            var missing = new GuidedTurnDecision(action, null, null, null, null, null, null, "lookup", incident, Map.of());
+            assertThat(GuidedOptimizations.validate(missing, options, incident, intake)).isEqualTo("MISSING_BUSINESS_PATH");
+            var lookup = new GuidedTurnDecision(action, null, null, null, null, null, null, "lookup",
+                "查一下账户", Map.of(), null, false, "业务咨询＞账户查询");
+            assertThat(GuidedOptimizations.validate(lookup, options, "查一下账户", intake)).isNull();
+        }
     }
 
     @Test
@@ -133,7 +129,7 @@ class GuidedPromptLiteTest {
                 "ticketKind=simple", "TRANSFER", "START_CAPABILITY", "capabilityRequestQuote", "businessPath")
                 .containsOnlyOnce("accountNo").doesNotContain(last.reply());
             if (pending == null) assertThat(b).doesNotContain("ACCEPT_CAPABILITY");
-            String rules = a.substring(a.indexOf("先判断本轮"), a.indexOf("可用能力（配置数据）")).strip();
+            String rules = a.substring(a.indexOf("按管理员办事口径和客户本轮"), a.indexOf("可用能力（配置数据）")).strip();
             assertThat(b).contains(rules, "只问方法、政策、含义用CHAT", "参数说明不是触发条件");
             caps.forEach(c -> assertThat(b).contains(c.id(), c.triggerGuidance()));
             System.out.printf("AB case=%d legacy=%d lite=%d optimized=%d%n", index, a.length(), b.length(),

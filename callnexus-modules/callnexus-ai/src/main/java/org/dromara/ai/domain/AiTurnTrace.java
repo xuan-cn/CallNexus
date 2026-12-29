@@ -22,18 +22,28 @@ public class AiTurnTrace {
     public record Node(String name, String status, String branch, Long durationMs) {}
 
     public void classify(String path, String source) {
-        if (path == null || path.isBlank() || path.length() > 128) return;
-        String[] labels = path.strip().split("[>＞]", -1);
-        if (labels.length > 4 || Arrays.stream(labels).anyMatch(label ->
-            !label.strip().matches("[\\p{L} ·、（）()/-]{1,30}") || label.isBlank())) return;
-        businessPath = String.join(" > ", Arrays.stream(labels).map(String::strip).toList());
+        String normalized = normalizePath(path);
+        if (normalized == null) return;
+        businessPath = normalized;
         categorySource = source;
     }
 
+    public static String normalizePath(String path) {
+        if (path == null || path.isBlank() || path.length() > 128) return null;
+        String[] labels = path.strip().split("[>＞]", -1);
+        if (labels.length > 4 || Arrays.stream(labels).anyMatch(label ->
+            !label.strip().matches("[\\p{L} ·、（）()/-]{1,30}") || label.isBlank())) return null;
+        return String.join(" > ", Arrays.stream(labels).map(String::strip).toList());
+    }
+
+    public static String configuredPath(String guidance) {
+        if (guidance == null) return null;
+        return guidance.lines().map(String::strip).filter(line -> line.startsWith("业务路径：") || line.startsWith("业务路径:"))
+            .findFirst().map(line -> normalizePath(line.substring("业务路径：".length()))).orElse(null);
+    }
+
     public void configure(String guidance) {
-        if (guidance == null) return;
-        guidance.lines().map(String::strip).filter(line -> line.startsWith("业务路径：") || line.startsWith("业务路径:"))
-            .findFirst().ifPresent(line -> classify(line.substring("业务路径：".length()), "CONFIG"));
+        classify(configuredPath(guidance), "CONFIG");
     }
 
     public void recordExecution(AiWorkflowTestExecutionResponse execution, AiWorkflowTestExecutionResponse previous) {

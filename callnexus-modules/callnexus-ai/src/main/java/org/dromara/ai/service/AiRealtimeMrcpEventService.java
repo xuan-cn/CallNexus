@@ -1476,6 +1476,8 @@ public class AiRealtimeMrcpEventService {
                             if (!isInputTaskCurrent(runtime, generation)) return;
                             intake.collect(decision.updates(), decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS,
                                 decision.ticketTitle(), decision.ticketSummary(), text);
+                            PhoneTurnMetrics.count("intakeMissing", intake.missing().size());
+                            PhoneTurnMetrics.count("intakeLocationRejected", intake.rejectedLocation() ? 1 : 0);
                             if (decision.ticketKind() != null || !intake.previouslyConfirmed()) {
                                 intake.summarizeTicketKind(decision.ticketKind());
                             }
@@ -1491,8 +1493,10 @@ public class AiRealtimeMrcpEventService {
                             reply = planClosing(runtime, turn, "刚才确认的信息已经记下了。",
                                 runtime.callPolicy.ticket(), false, runtime.callPolicy.retries());
                         } else if (decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS
+                            || GuidedClosing.asksTicketReview(reply)
                             || GuidedClosing.claimsRegistration(reply)
                             || GuidedClosing.asksMore(reply, runtime.callPolicy.question())) {
+                            PhoneTurnMetrics.count("intakeReviewRequested", 1);
                             reply = intake.nextConfirmationQuestion();
                         }
                     } else {
@@ -1531,6 +1535,7 @@ public class AiRealtimeMrcpEventService {
                 case CHAT, CHECK_MORE -> {
                     if (pending == null && intake != null && intake.active() && !intake.saved()
                         && !intake.confirmedForEnd() && (decision.action() == GuidedTurnDecision.Action.CHECK_MORE
+                        || GuidedClosing.asksTicketReview(reply)
                         || GuidedClosing.asksMore(reply, runtime.callPolicy.question())
                         || GuidedClosing.claimsRegistration(reply))) {
                         synchronized (runtime.playbackTransitionLock) {
@@ -1558,8 +1563,10 @@ public class AiRealtimeMrcpEventService {
             if (intake != null && !intake.saved() && !intake.confirmedForEnd() && (decision.action() == GuidedTurnDecision.Action.COLLECT
                 || decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS || decision.action() == GuidedTurnDecision.Action.CHAT)) {
                 if (intake.hasLandmarkClue() && GuidedIntake.asksLocation(reply)) {
+                    PhoneTurnMetrics.count("intakeLandmarkFollowUp", 1);
                     reply = intake.locationFollowUp();
                 } else if (intake.hasCallback() && intake.asksCallback(reply)) {
+                    PhoneTurnMetrics.count("intakeCallbackFollowUp", 1);
                     reply = intake.callbackFollowUp();
                 }
             }
@@ -1570,7 +1577,10 @@ public class AiRealtimeMrcpEventService {
             }
             if (resumeIntake || decision.action() == GuidedTurnDecision.Action.COLLECT || decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS
                 || decision.action() == GuidedTurnDecision.Action.CHAT) {
+                String beforeGuard = reply;
                 reply = guardIntake(runtime, intake, reply, Objects.equals(reply, decision.reply()) ? decision.askingField() : null);
+                PhoneTurnMetrics.count("intakeGuardChanged", Objects.equals(beforeGuard, reply) ? 0 : 1);
+                PhoneTurnMetrics.count("intakeReplyChanged", Objects.equals(decision.reply(), reply) ? 0 : 1);
             }
             if (reply == null) {
                 if (timing != null) timing.discardSpeechPreview();

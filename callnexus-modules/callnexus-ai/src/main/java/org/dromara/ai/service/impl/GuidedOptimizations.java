@@ -1,5 +1,6 @@
 package org.dromara.ai.service.impl;
 
+import org.dromara.ai.domain.AiTurnTrace;
 import org.dromara.ai.domain.request.AiBusinessSubflowPreviewRequest.HistoryTurn;
 import org.dromara.ai.provider.ChatMessage;
 import org.dromara.ai.service.PhoneTurnMetrics;
@@ -33,7 +34,8 @@ record GuidedOptimizations(boolean delta, boolean prefix, boolean consultation) 
             """;
         if (!registration) return base;
         String collection = """
-            登记或变更COLLECT给reply，明确取消CANCEL；核实CONFIRM_FIELDS由平台复述，不写重复reply。
+            COLLECT先给reply，只问一个缺项；取消CANCEL。受理条件明确且必填齐全才CONFIRM_FIELDS，平台复述，不写reply。
+            房间、设施、现象不是联系地址。正文和摘要只写事实与诉求，不写待追问事项或判断步骤。
             采集和核实给ticketKind（咨询查询simple，正式受理formal，不明省略）、updates仅本轮有据的模板编码增量；
             缺键保持，明确撤回用null，变更用新值。联系方式须明确提供或核实，不填占位；地标不等于详细地址，不知不重复问。
             """;
@@ -42,7 +44,7 @@ record GuidedOptimizations(boolean delta, boolean prefix, boolean consultation) 
             : "首次、改口、事实变更及核实时给完整ticketSummary（位置、现象、影响、持续时间、诉求，区分待核实）；\n";
         return base + collection + summaryRule + """
             ticketTitle首次、地点或主题变化时给，不含电话、户号、门牌、模板名。无变化的采集轮省略已有标题摘要。
-            唯一普通问题正文由系统按摘要补齐；其他正文按模板。改口按新诉求，不问内部类型。
+            唯一普通文本域“问题描述”或“工单内容”由系统回填ticketSummary，不在updates重复输出；其他正文按模板。改口按新诉求，不问内部类型。
             """;
     }
 
@@ -82,6 +84,12 @@ record GuidedOptimizations(boolean delta, boolean prefix, boolean consultation) 
                     .orElse(null);
                 if (blank(d.capabilityId())) return "MISSING_ID";
                 if (option == null) return "UNBOUND_ID";
+                String configured = AiTurnTrace.configuredPath(option.triggerGuidance());
+                if (configured != null) {
+                    String actual = AiTurnTrace.normalizePath(d.businessPath());
+                    if (actual == null) return "MISSING_BUSINESS_PATH";
+                    if (!configured.equals(actual)) return "BUSINESS_PATH_MISMATCH";
+                }
                 if (d.action() == GuidedTurnDecision.Action.START_CAPABILITY
                     && !AiBusinessSubflowPreviewService.hasRequestEvidence(text, d.capabilityRequestQuote())) {
                     return "MISSING_EVIDENCE";

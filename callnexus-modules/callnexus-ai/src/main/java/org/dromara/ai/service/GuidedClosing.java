@@ -64,6 +64,10 @@ final class GuidedClosing {
         return normalized(reply).matches(".*(?:已(?:经)?(?:为您|帮您|给您)?(?:登记|受理|提交|派单|建单|记录好)|(?:登记|报修|工单)(?:成功|完成|已提交|已生成)).*");
     }
 
+    static boolean asksTicketReview(String reply) {
+        return normalized(reply).matches(".*(?:请核对一下联系地址|这些信息正确吗|以上信息是否正确|确认按以上信息登记).*");
+    }
+
     static boolean farewell(String speech) {
         return speech != null && !speech.matches("(?s).*[?？].*")
             && normalized(speech).matches("(?:嗯|好的?|那|谢谢您?){0,3}(?:再见|拜拜|挂了|就这样吧)(?:了|啊|吧|再见|拜拜)?");
