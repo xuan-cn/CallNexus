@@ -2,6 +2,7 @@ package org.dromara.common.web.config;
 
 import jakarta.servlet.DispatcherType;
 import org.dromara.common.web.config.properties.XssProperties;
+import org.dromara.common.web.filter.HttpMethodOverrideFilter;
 import org.dromara.common.web.filter.RepeatableFilter;
 import org.dromara.common.web.filter.XssFilter;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -21,11 +22,22 @@ import org.springframework.context.annotation.Bean;
 public class FilterConfig {
 
     @Bean
+    @FilterRegistration(
+        name = "httpMethodOverrideFilter",
+        urlPatterns = "/*",
+        order = FilterRegistrationBean.HIGHEST_PRECEDENCE,
+        dispatcherTypes = DispatcherType.REQUEST
+    )
+    public HttpMethodOverrideFilter httpMethodOverrideFilter() {
+        return new HttpMethodOverrideFilter();
+    }
+
+    @Bean
     @ConditionalOnProperty(value = "xss.enabled", havingValue = "true")
     @FilterRegistration(
         name = "xssFilter",
         urlPatterns = "/*",
-        order = FilterRegistrationBean.HIGHEST_PRECEDENCE + 1,
+        order = FilterRegistrationBean.HIGHEST_PRECEDENCE + 2,
         dispatcherTypes = DispatcherType.REQUEST
     )
     public XssFilter xssFilter() {

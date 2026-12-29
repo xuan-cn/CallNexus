@@ -11,6 +11,7 @@ import org.dromara.common.core.domain.R;
 import org.dromara.common.mybatis.core.page.PageQuery;
 import org.dromara.common.mybatis.core.page.TableDataInfo;
 import org.dromara.customer.water.domain.dto.WaterOutageDtos;
+import org.dromara.customer.water.service.WaterOutageAccountFillService;
 import org.dromara.customer.water.service.WaterOutageLocationBusinessService;
 import org.dromara.customer.water.service.WaterOutageService;
 import org.springframework.web.bind.annotation.*;
@@ -26,6 +27,14 @@ public class WaterOutageController {
 
     private final WaterOutageService waterOutageService;
     private final WaterOutageLocationBusinessService locationLookup;
+    private final WaterOutageAccountFillService fillService;
+
+    @PostMapping("/accounts/fill")
+    @SaCheckPermission(value = {"callcenter:water-outage:add", "callcenter:water-outage:edit",
+        "callcenter:water:view", "callcenter:water:biz-config", "callcenter:water:config:edit"}, mode = SaMode.OR)
+    public R<WaterOutageAccountFillService.FillResult> fillAccounts(@RequestBody WaterOutageAccountFillService.FillRequest request) {
+        return R.ok(fillService.fill(request));
+    }
 
     @GetMapping("/public-by-location")
     @SaCheckPermission(value = {"callcenter:water-outage:query", "callcenter:water:view", "callcenter:water:biz-config"}, mode = SaMode.OR)

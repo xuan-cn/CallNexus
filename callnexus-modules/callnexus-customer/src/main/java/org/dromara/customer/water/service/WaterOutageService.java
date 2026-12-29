@@ -451,11 +451,12 @@ public class WaterOutageService {
         Set<String> seen = new HashSet<>();
         List<WaterOutageDtos.AccountItem> accounts = new ArrayList<>();
         for (Map<String, String> row : rows) {
-            String no = normalizeExcelText(cellByAliases(row, "\u6237\u53f7", "\u7528\u6237\u7f16\u53f7"));
-            String name = trimToNull(cellByAliases(row, "\u7528\u6237\u59d3\u540d", "\u7528\u6237\u540d\u79f0", "\u6237\u540d"));
-            String meterNo = normalizeExcelText(cellByAliases(row, "\u6c34\u8868\u7f16\u53f7"));
-            String address = trimToNull(cellByAliases(row, "\u7528\u6237\u5730\u5740"));
-            String phone = normalizeExcelText(cellByAliases(row, "\u8054\u7cfb\u7535\u8bdd"));
+            // 同时兼容导入模板、营收导出和 GIS 受影响用户表头
+            String no = normalizeExcelText(cellByAliases(row, "户号", "用户编号", "用户号", "用户号码", "客户编号"));
+            String name = trimToNull(cellByAliases(row, "用户姓名", "用户名称", "户名", "客户名称", "姓名"));
+            String meterNo = normalizeExcelText(cellByAliases(row, "水表编号", "表号", "表身号"));
+            String address = trimToNull(cellByAliases(row, "用户地址", "用水地址", "地址"));
+            String phone = normalizeExcelText(cellByAliases(row, "联系电话", "手机号码", "手机号", "电话"));
             Integer arrearsMonths = parseInteger(cellByAliases(row, "\u6b20\u8d39\u6708\u4efd", "\u6b20\u8d39\u6708\u6570"));
             String arrearsPeriod = trimToNull(cellByAliases(row, "\u6b20\u8d39\u5468\u671f"));
             BigDecimal arrearsAmount = parseDecimal(cellByAliases(row, "\u6b20\u8d39\u91d1\u989d", "\u6b20\u8d39\u5408\u8ba1"));
@@ -801,6 +802,7 @@ public class WaterOutageService {
             return;
         }
         Set<String> seen = new HashSet<>();
+        List<WaterOutageAccount> rows = new ArrayList<>(accounts.size());
         for (WaterOutageDtos.AccountItem item : accounts) {
             if (item == null || !StringUtils.isNotBlank(item.getAccountNo())) {
                 continue;
@@ -820,7 +822,11 @@ public class WaterOutageService {
             row.setArrearsPeriod(trimToNull(item.getArrearsPeriod()));
             row.setArrearsAmount(item.getArrearsAmount());
             row.setRemark(trimToNull(item.getRemark()));
-            accountMapper.insert(row);
+            rows.add(row);
+        }
+        // GIS 一次圈选可能上千户，批量写入
+        if (!rows.isEmpty()) {
+            accountMapper.insertBatch(rows, 500);
         }
     }
 
