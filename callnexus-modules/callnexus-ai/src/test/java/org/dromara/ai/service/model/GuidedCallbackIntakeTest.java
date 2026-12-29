@@ -27,23 +27,14 @@ class GuidedCallbackIntakeTest {
     }
 
     @Test
-    void fillerRepromptsOnceWithoutFillingOrConfirmingThePhone() {
-        var intake = active();
-        assertNull(intake.shortFillerReprompt("嗯，我说的不是这个号。", ASK));
-        assertNull(intake.shortFillerReprompt("嗯？", ASK));
-        assertNull(intake.shortFillerReprompt("啊。", "您还要查停水吗？"));
-        assertTrue(intake.shortFillerReprompt("唔，啊。", ASK).contains("方便联系的号码"));
-        assertTrue(intake.missing().contains("callback"));
-        assertNull(intake.shortFillerReprompt("嗯。", ASK));
-    }
-
-    @Test
     void explicitConsentStoresActualCurrentNumberAndEnablesConfirmation() {
         var intake = active();
         assertEquals(CAPTURED, intake.captureCallback("嗯，就这个拨打的电话。", CALLER, ASK));
         assertEquals(CALLER, intake.values().get("callback"));
         assertTrue(intake.missing().isEmpty());
-        String reply = intake.callbackFollowUp();
+        assertFalse(intake.confirms("正确"));
+        intake.collect(Map.of(), true);
+        String reply = intake.confirmationSpeech();
         assertTrue(reply.contains("尾号：8000"));
         assertFalse(reply.contains(CALLER));
         assertTrue(intake.confirms("正确"));

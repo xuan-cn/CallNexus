@@ -10,20 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @org.junit.jupiter.api.Tag("dev")
 class GuidedTurnRoutingTest {
     @Test
-    void suppressLookupDescriptionsOnlyForNumericIntakeAnswers() {
-        assertTrue(GuidedTurnRouting.numericIntakeReply("一号楼一单元。", "请问几号楼几单元？"));
-        assertTrue(GuidedTurnRouting.numericIntakeReply("101。", "请问房号是多少？"));
-        assertTrue(GuidedTurnRouting.numericIntakeReply("13800000000", "请提供回拨电话。"));
-        assertFalse(GuidedTurnRouting.numericIntakeReply("供水公司", "请问交给物业还是供水公司？"));
-        assertFalse(GuidedTurnRouting.numericIntakeReply("101，帮我查余额", "请问房号是多少？"));
-        assertFalse(GuidedTurnRouting.numericIntakeReply("12345678", "请问户号或电话号码？"));
-    }
-
-    @Test
     void skipsOnlyRepliesCompatibleWithThePriorQuestion() {
         String address = "请问您的具体地址是哪里？";
         assertTrue(GuidedTurnRouting.answersIntakeQuestion("三号楼二单元101。", address));
-        assertTrue(GuidedTurnRouting.answersIntakeQuestion("供水公司。", "请问是交给物业还是供水公司？"));
+        assertFalse(GuidedTurnRouting.answersIntakeQuestion("供水公司。", "请问是交给物业还是供水公司？"));
         assertTrue(GuidedTurnRouting.answersIntakeQuestion("用本机号码", "请提供回拨号码。"));
         assertFalse(GuidedTurnRouting.answersIntakeQuestion("三号楼二单元101。", "请问什么时候发生的？"));
         assertFalse(GuidedTurnRouting.answersIntakeQuestion("阳光花园，过户要带什么材料？", address));
@@ -91,7 +81,9 @@ class GuidedTurnRoutingTest {
         assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("位置是中心公园，之前的处理我想投诉", true));
         assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("市民广场附近有人受伤", true));
         assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("是阳光花园吗？", true));
-        assertEquals(LIVE_QUERY, GuidedTurnRouting.select("查一下我家水费，还要转人工", true));
-        assertEquals(LIVE_QUERY, GuidedTurnRouting.select("几点来水", false));
+        assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("查一下我家水费，还要转人工", true));
+        assertEquals(KNOWLEDGE_RETRIEVAL, GuidedTurnRouting.select("几点来水", false));
+        assertEquals(LIVE_QUERY, GuidedTurnRouting.select("查一下余额", false));
+        assertEquals(LIVE_QUERY, GuidedTurnRouting.select("什么时候恢复", false));
     }
 }

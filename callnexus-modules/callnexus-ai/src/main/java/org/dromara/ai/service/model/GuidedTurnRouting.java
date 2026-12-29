@@ -9,14 +9,15 @@ public final class GuidedTurnRouting {
             + "多少|几点|什么时候|何时|为什么|怎么办|能不能|可不可以|吗|么|[?？]");
     private static final Pattern PROCEDURE = Pattern.compile(
         "^(?:您好|你好|请问|我想问一下|我想问|想问一下|我想咨询|麻烦问一下|麻烦问下|请教一下|请教)*[，,、\\s]*"
-            + "(?:(?:水费|缴费)(?:怎么交|在哪里交|在哪交|如何缴纳)"
-            + "|(?:过户|报装|新装|接水|移表)(?:怎么办理|怎么申请|如何办理|需要什么材料|(?:需要|要)?带什么(?:材料)?|去哪里办))"
+            + "[\\p{IsHan}A-Za-z0-9]{0,16}"
+            + "(?:怎么办理|怎么申请|如何办理|如何申请|怎么交|在哪里交|在哪交|如何缴纳|"
+            + "需要什么材料|需要带什么|带什么材料|带什么|去哪里办|在哪办)"
             + "[。！？!?\\s]*$");
     private static final Pattern LIVE_QUERY = Pattern.compile(
-        "(?:查(?:一下|一查|下)?|查询|看看|核查|核实).{0,12}(?:欠费|余额|账单|水费|停水|来水)"
-            + "|(?:什么时候|几点|何时)(?:来水|恢复供水|恢复)|(?:欠了|还欠|欠费|水费)(?:多少|多少钱)");
+        "(?:查(?:一下|一查|下)?|查询|看看|核查|核实).{0,12}(?:余额|账单|欠费|费用|记录|进度|状态|公告|明细)"
+            + "|(?:什么时候|几点|何时)(?:恢复|开通|处理)");
     private static final Pattern OTHER_REQUEST = Pattern.compile(
-        "余额|预存|用水量|用水记录|用水信息|多少吨|缴费记录|交费记录|欠费|账单|停水公告|用水明细|抄表记录|工单进度|投诉|转人工|人工服务");
+        "余额|账单|明细|记录|进度|公告|投诉|转人工|人工服务");
     private static final Pattern CORRECTION = Pattern.compile(
         "(?:说错|记错|改成|更正|不是|不对).{0,30}(?:号楼|栋|单元|小区|门牌|室|地址|电话|手机号)");
     private static final Pattern FIELD_ANSWER = Pattern.compile(
@@ -31,7 +32,7 @@ public final class GuidedTurnRouting {
         "^(?:(?:嗯|啊|哦|好(?:的)?|对(?:的)?|是(?:的)?)[，,。！!\\s]*)+$");
     private static final Pattern BUSINESS_SHIFT = Pattern.compile(
         "投诉|举报|人工|转接|取消|不登记|不要登记|受伤|不舒服|身体不适|中毒|污染|触电|淹|塌陷|"
-            + "影响通行|井盖.{0,3}(?:没|丢|缺)|报修|漏水|没水|没来水|停水|欠费");
+            + "影响通行|紧急|危险");
     private static final Pattern STANDALONE_LANDMARK = Pattern.compile(
         "^(?:在|就在)?[\\p{IsHan}A-Za-z0-9]{2,32}(?:附近|旁边|对面|门口)[。！!\\s]*$");
     private static final Pattern STANDALONE_AREA = Pattern.compile(
@@ -40,28 +41,13 @@ public final class GuidedTurnRouting {
     private GuidedTurnRouting() {
     }
 
-    static boolean payeeOnly(String speech) {
-        return speech != null && speech.length() <= 48
-            && speech.matches("(?:嗯[，,]?)?(?:我家|我们|我)?(?:水费)?(?:是)?(?:直接)?(?:交给|交到|给|在)?"
-                + "(?:供.公司|自来水公司|水务公司|小区物业|物业公司|物业)(?:交的|的|交|缴费)?[呀啊呢。！!\\s]*");
-    }
-
-    /** Only numeric address/phone fragments. A payee or eligibility answer can enable a lookup. */
-    public static boolean numericIntakeReply(String speech, String previous) {
-        return previous != null && speech != null && speech.length() <= 48
-            && previous.matches("(?s).*(?:楼栋|楼号|栋楼|几栋|号楼|几楼|单元|室号|门牌|房号|房间号|几室|地址|回拨|电话|联系方式).*")
-            && !previous.contains("户号")
-            && speech.strip().matches("(?:在|是)?[0-9零〇一二三四五六七八九十百幺栋号楼单元层室、，, -]+[。！!]*")
-            && answersIntakeQuestion(speech, previous);
-    }
-
     // Only suppress retrieval for an answer to an actual question. Never choose the business action here.
     public static boolean answersIntakeQuestion(String speech, String previous) {
         if (speech == null || previous == null || speech.length() > 64) return false;
         String answer = speech.strip().replaceFirst("[。！!\\s]+$", "");
         if (answer.isBlank() || KNOWLEDGE_REQUEST.matcher(answer).find() || BUSINESS_SHIFT.matcher(answer).find()
             || OTHER_REQUEST.matcher(answer).find()
-            || answer.matches(".*(?:咨询|想问|费用|收费|政策|办理|查询|是否|能否|材料|规定|价格|水价|发票|过户|哪里|为啥|怎样|需要|核查).*")) return false;
+            || answer.matches(".*(?:咨询|想问|费用|收费|政策|办理|查询|是否|能否|材料|规定|价格|发票|过户|哪里|为啥|怎样|需要|核查).*")) return false;
         String prompt = previous.strip().replaceFirst("。+$", "");
         String question = prompt.substring(prompt.lastIndexOf('。') + 1);
         if (!question.matches(".*(?:请问|请说|请报|请提供|请补充|方便|[？?]).*")) return false;
@@ -71,12 +57,8 @@ public final class GuidedTurnRouting {
             && answer.matches("(?:[0-9零〇一二三四五六七八九幺 -]{3,22}|(?:就)?用(?:这个|当前|来电|本机)(?:号码|电话)?(?:就行)?)")) return true;
         if (question.matches(".*(?:称呼|姓名|联系人|贵姓).*")
             && answer.matches("(?:我叫|我姓|叫我)?[\\p{IsHan}]{1,4}(?:先生|女士)?")) return true;
-        if (question.matches(".*(?:楼栋|楼号|栋楼|几栋|号楼|几楼|单元|室号|门牌|房号|房间号|几室|地址).*")
-            && answer.matches("(?:在|是)?[0-9零〇一二三四五六七八九十百幺栋号楼单元层室、，, -]{1,32}")) return true;
-        if (question.matches(".*(?:物业|水费.*交给|缴费对象).*")
-            && answer.matches("(?:我家|我们)?(?:是|直接)?(?:交给|交到|给|在)?(?:小区物业|物业公司|物业|供水公司|自来水公司|水务公司)(?:交的|的|交|缴费)?")) return true;
-        return question.matches(".*(?:室内|室外|表前|表后|影响范围|哪里|位置).*")
-            && answer.matches("(?:就在|是在|是|在)?(?:厨房|卫生间|室内|室外|表前|表后|家里|楼道|只有我家|整个小区)(?:里面|里|的)?");
+        return question.matches(".*(?:楼栋|楼号|栋楼|几栋|号楼|几楼|单元|室号|门牌|房号|房间号|几室|地址).*")
+            && answer.matches("(?:在|是)?[0-9零〇一二三四五六七八九十百幺栋号楼单元层室、，, -]{1,32}");
     }
 
     public static boolean isFaqAnswer(String text, GuidedTurnDecision decision) {

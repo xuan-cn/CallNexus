@@ -107,11 +107,18 @@ class GuidedClosingTest {
             new AiTicketTemplateContext.Field("place", "地点", "INPUT", false, null, List.of()),
             new AiTicketTemplateContext.Field("name", "姓名", "INPUT", true, null, List.of()))));
         intake.collect(Map.of("place", "地点甲"), false);
-        assertEquals("请您补充一下姓名。", intake.guardQuestion("请问地点？", "place", 2));
-        assertEquals("怎么称呼？", intake.guardQuestion("怎么称呼？", "name", 2));
-        assertNull(intake.guardQuestion("请说姓名？", "name", 2));
+        String placeQuestion = "请问地点？";
+        assertEquals(placeQuestion, intake.guardQuestion(placeQuestion, "place", 2));
+        String askName = "怎么称呼？";
+        assertEquals(askName, intake.guardQuestion(askName, "name", 2));
+        assertEquals(askName, intake.guardQuestion(askName, "name", 2));
+        assertNull(intake.guardQuestion(askName, "name", 2));
         intake.collect(Map.of("name", "甲"), false);
-        assertTrue(intake.guardQuestion("请说姓名？", "name", 2).contains("请核对"));
+        String nameQuestion = "请说姓名？";
+        assertEquals(nameQuestion, intake.guardQuestion(nameQuestion, "name", 2));
+        assertEquals(nameQuestion, intake.guardQuestion(nameQuestion, "name", 2));
+        assertNull(intake.guardQuestion(nameQuestion, "name", 2));
+        assertFalse(intake.confirms("是的"));
         intake.cancel();
         assertTrue(intake.questionCounts().isEmpty());
     }

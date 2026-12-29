@@ -12,7 +12,6 @@ public final class GuidedIntake {
     private static final Pattern CONFIRMATION = Pattern.compile(
         "(?:嗯|啊|哦)*(?:确认登记|可以登记|信息正确|都正确|正确(?:的)?|没问题|没错|好(?:的)?|是(?:的)?|确认|对(?:的)?)+");
     private static final Pattern SPEECH_SEPARATORS = Pattern.compile("[\\p{P}\\s\\p{Zs}]+");
-    private static final Pattern FILLER_ONLY = Pattern.compile("[嗯呃啊哦唔，、,.。！!\\s]+");
     private static final Set<String> CALLBACK_NAMES = Set.of("联系电话", "联系号码", "联系人电话", "联系人手机号", "联系手机",
         "联系方式", "手机号码", "手机", "手机号", "电话号码", "回电电话", "回电号码", "回访电话", "回访号码", "回拨号码", "报修电话");
     private static final Set<String> CALLBACK_CODES = Set.of("contactphone", "contactnumber", "contacttel", "contactmobile",
@@ -33,17 +32,6 @@ public final class GuidedIntake {
         "报修地址", "联系地址", "地址", "附近地标", "周边地标", "地标");
     private static final Set<String> LOCATION_DETAILS = Set.of("小区", "小区名称", "楼栋", "楼号", "单元", "单元号", "门牌", "门牌号",
         "房号", "具体地址", "详细地址", "所在区", "行政区", "所属片区", "片区", "区域");
-    // Fault sentences need independent location evidence. Bare place names remain valid.
-    private static final Pattern FAULT_CLAUSE = Pattern.compile("漏水|滴水|渗水|爆管|跑水|不出水|没水|停水|水压小|水管.{0,6}(?:破了|漏了|爆了)");
-    private static final Pattern LOCATION_EVIDENCE = Pattern.compile(
-        "[\\p{IsHan}A-Za-z0-9]{2,32}(?:小区|花园|新村|家属院|大厦|公寓|苑|街道|路口|广场|社区|街|路|巷|村)"
-            + "|[0-9零〇一二三四五六七八九十百]+(?:号|栋|楼|幢|单元|室)");
-    private static final Pattern FAULT_ONLY = Pattern.compile(
-        "(?:客户反映|用户反映|在|我家|家里|家中|的|厨房|卫生间|洗手间|厕所|阳台|室内|屋里|水龙头|龙头|角阀|水管|管道|水表"
-            + "|有点|有些|正在|一直|漏水|渗水|滴水|没水|停水|不出水|水压小|了|里|内|处){1,18}");
-    private static final Pattern INTERNAL_NOTE = Pattern.compile(
-        "(?:^|[，,；;。])\\s*(?:还?需(?:要)?|待)(?:进一步)?(?:确认|核实|询问|判断)[^，,。；;\\n]{0,60}"
-            + "(?:受理范围|管理范围|缴费对象|缴费主体|表前表后)(?:以判断受理范围)?(?=[，,。；;\\n]|$)");
     private static final Pattern LANDMARK = Pattern.compile(
         "([\\p{IsHan}A-Za-z0-9]{2,32}(?:便民超市|超市|便利店|商场|广场|派出所|公交站|十字路口|学校|小学|中学|医院|公园|加油站))"
             + "(?:附近|旁边|对面|门口)?");
@@ -54,8 +42,6 @@ public final class GuidedIntake {
     private final String callbackField;
     private final String defaultCallback;
     private final String locationField;
-    private boolean rejectedLocation;
-    public synchronized boolean rejectedLocation() { return rejectedLocation; }
     private String landmarkHint;
     private final LinkedHashMap<String, Object> values = new LinkedHashMap<>();
     private final Set<String> withdrawn = new java.util.HashSet<>();
@@ -78,6 +64,10 @@ public final class GuidedIntake {
         return true;
     }
 
+    private boolean readyForReview() {
+        return active && !saved && hasDraftContent() && missing().isEmpty();
+    }
+
     public synchronized boolean confirmedForEnd() {
         return confirmed != null && !saved && confirmed.equals(facts());
     }
@@ -94,7 +84,6 @@ public final class GuidedIntake {
     private String summary;
     private String ticketKind;
     private Set<String> additionalConfirmations = Set.of();
-    private final Set<String> shortReprompts = new java.util.HashSet<>();
 
     public GuidedIntake(AiTicketTemplateContext template) {
         this(template, Set.of());
@@ -172,7 +161,7 @@ public final class GuidedIntake {
 
     public synchronized Map<String, Integer> questionCounts() { return Map.copyOf(questions); }
 
-    // A null result requests manual review. Never invent an answer for a missing mandatory field.
+    // Returns the model reply unchanged. Only a stuck loop (same question up to the limit) falls back.
     public synchronized String guardQuestion(String reply, String askingField, int limit) {
         if (!active || saved || confirmedForEnd() || awaitingConfirmation || reply == null || reply.isBlank()) return reply;
         String normalized = SPEECH_SEPARATORS.matcher(reply).replaceAll("");
@@ -185,60 +174,61 @@ public final class GuidedIntake {
                 .map(AiTicketTemplateContext.Field::code).findFirst().orElse(repeated ? previousField : "");
             if (field.isEmpty() && callbackField != null && asksCallback(reply)) field = callbackField;
         }
-        String detail = addressDetail(reply, field);
-        String key = detail != null ? detail : field.isEmpty() ? "@" + normalized : field;
-        boolean blocked = (detail == null && values.containsKey(field)) || inferredFields.contains(field)
-            || questions.getOrDefault(key, 0) >= limit;
-        if (!blocked) {
+        // A filled field may still be asked about in more detail (building, unit, room), so only
+        // identical questions count against it. Never rewrite the model's wording.
+        String key = field.isEmpty() || values.containsKey(field) || inferredFields.contains(field)
+            ? "@" + normalized : field;
+        if (questions.getOrDefault(key, 0) < limit) {
             previousQuestion = normalized;
             previousField = field;
             questions.merge(key, 1, Integer::sum);
             return reply;
         }
-        for (String code : missing()) {
-            if (questions.getOrDefault(code, 0) >= limit) continue;
-            previousField = code;
-            questions.merge(code, 1, Integer::sum);
-            String next = "请您补充一下" + template.fieldMap().get(code).name() + "。";
-            previousQuestion = SPEECH_SEPARATORS.matcher(next).replaceAll("");
-            return next;
-        }
-        return beginReview();
-    }
-
-    // One text field may hold several independently requested parts of an address.
-    private String addressDetail(String question, String code) {
-        var field = template.fieldMap().get(code);
-        if (field == null || !Set.of("联系地址", "报修地址", "详细地址", "具体地址", "地址").contains(field.name().strip())
-            || !(values.get(code) instanceof String address)) return null;
-        if (question.matches(".*(?:楼栋|几栋|哪栋|几号楼|楼号).*") && !address.matches(".*(?:号楼|栋|幢).*")) return code + ":building";
-        if (question.contains("单元") && !address.contains("单元")) return code + ":unit";
-        if (question.matches(".*(?:门牌|房号|几室|室号).*") && !address.matches(".*(?:门牌|房号|[0-9]室).*")) return code + ":room";
         return null;
-    }
-
-    private boolean readyForReview() {
-        return active && !saved && !rejectedLocation && hasDraftContent() && missing().isEmpty();
-    }
-
-    private String beginReview() {
-        awaitingConfirmation = readyForReview();
-        return awaitingConfirmation ? confirmationSpeech() : null;
     }
 
     public synchronized void interruptConfirmation() { awaitingConfirmation = false; }
 
-    /** A model's closing suggestion is not evidence that the caller confirmed the fields. */
-    public synchronized String nextConfirmationQuestion() {
-        if (!active || saved || confirmedForEnd()) return null;
-        String review = beginReview();
-        if (review != null) return review;
+    /** Only used when the model tries to finish an incomplete registration. */
+    public synchronized String incompleteReply() {
         var required = missing();
-        if (required.isEmpty() && rejectedLocation) return "请问具体地点在哪里？";
-        if (required.isEmpty()) return "请您说明一下需要登记的具体情况。";
-        String code = required.get(0);
-        if (code.equals(callbackField)) return "请您报一个方便回拨的号码。";
-        return "还需要补充" + template.fieldMap().get(code).name() + "，方便说一下吗？";
+        if (required.isEmpty()) return "登记还未完成，请问您还有什么情况需要补充？";
+        return "请问您的" + template.fieldMap().get(required.get(0)).name() + "是什么？";
+    }
+
+    // Keep a bounded caller-only window: a location can precede the first COLLECT turn.
+    private final java.util.ArrayDeque<String> spoken = new java.util.ArrayDeque<>();
+
+    public synchronized void rememberSpeech(String speech) {
+        if (saved || speech == null || speech.isBlank()) return;
+        String fragment = locationText(limit(speech, 1000));
+        if (fragment.isEmpty() || fragment.equals(spoken.peekLast())) return;
+        if (spoken.size() >= 16) spoken.removeFirst();
+        spoken.addLast(fragment);
+    }
+
+    private static String locationText(String text) {
+        String compact = SPEECH_SEPARATORS.matcher(text).replaceAll("");
+        StringBuilder normalized = new StringBuilder(compact.length());
+        for (int i = 0; i < compact.length(); i++) {
+            char c = compact.charAt(i);
+            int digit = "零一二三四五六七八九".indexOf(c);
+            normalized.append(digit < 0 ? c : (char) ('0' + digit));
+        }
+        return normalized.toString();
+    }
+
+    private boolean supportedLocation(String text, Object prior) {
+        if (text.equals(prior)) return true;
+        if (text.isBlank() || text.length() > 4000) return false;
+        String candidate = locationText(text);
+        if (candidate.isEmpty()) return false;
+        if (spoken.stream().anyMatch(line -> line.contains(candidate))) return true;
+        if (!(prior instanceof String address)) return false;
+        String prefix = locationText(address);
+        if (!candidate.startsWith(prefix)) return false;
+        String added = candidate.substring(prefix.length());
+        return !added.isEmpty() && spoken.stream().anyMatch(line -> line.contains(added));
     }
 
     public synchronized void cancel() {
@@ -246,9 +236,8 @@ public final class GuidedIntake {
             confirmed = null;
             values.clear();
             withdrawn.clear();
-            shortReprompts.clear();
             questions.clear();
-            rejectedLocation = false;
+            spoken.clear();
             previousQuestion = null;
             previousField = null;
             landmarkHint = null;
@@ -294,39 +283,6 @@ public final class GuidedIntake {
             if (locationField != null) values.put(locationField, candidate);
             return;
         }
-    }
-
-    public synchronized String locationFollowUp() {
-        var missing = missing();
-        String review = beginReview();
-        if (review != null) return review;
-        if (missing.isEmpty()) return "我已记下这个地标。方便说一下具体出现了什么问题吗？";
-        if (missing.get(0).equals(callbackField)) return "我已记下这个地标。请报一个方便回拨的号码。";
-        return "我已记下这个地标。还需要补充" + template.fieldMap().get(missing.get(0)).name() + "，方便说一下吗？";
-    }
-
-    public synchronized boolean captureLandmarkForFastReply(String speech, String previousReply) {
-        if (landmarkHint != null || !GuidedTurnRouting.isOnlyLandmark(speech)) return false;
-        captureLandmark(speech, previousReply);
-        return landmarkHint != null;
-    }
-
-    public synchronized String shortFillerReprompt(String speech, String previousReply) {
-        if (!active || saved || awaitingConfirmation || speech == null || speech.length() > 24
-            || !FILLER_ONLY.matcher(speech).matches()
-            || SPEECH_SEPARATORS.matcher(speech).replaceAll("").isEmpty()) return null;
-        boolean callback = asksCallback(previousReply);
-        boolean location = asksLocation(previousReply);
-        if (callback == location) return null;
-        if (callback && !hasCallback() && missing().contains(callbackField) && shortReprompts.add("callback")) {
-            return "请报一个方便联系的号码。";
-        }
-        if (location && !hasLandmarkClue()
-            && missing().stream().map(template.fieldMap()::get).anyMatch(GuidedIntake::isLocationField)
-            && shortReprompts.add("location")) {
-            return "请说一下具体位置，比如小区、路口或附近地标。";
-        }
-        return null;
     }
 
     public synchronized CallbackCapture captureCallback(String speech, String callerNumber, String previousReply) {
@@ -375,14 +331,6 @@ public final class GuidedIntake {
         return false;
     }
 
-    public synchronized String callbackFollowUp() {
-        var missing = missing();
-        if (!missing.isEmpty()) {
-            return "好的，回电号码已记录。还需要补充" + template.fieldMap().get(missing.get(0)).name() + "，方便说一下吗？";
-        }
-        return nextConfirmationQuestion();
-    }
-
     public enum CallbackCapture { NONE, CAPTURED, INVALID, CALLER_UNAVAILABLE }
 
     public synchronized void noteCallbackPreference(String speech) {
@@ -416,8 +364,7 @@ public final class GuidedIntake {
 
     public synchronized void collect(Map<String, Object> updates, boolean requestConfirmation, String title, String summary, String speech) {
         if (saved) return;
-        rejectedLocation = false;
-        summary = factualDescription(summary);
+        rememberSpeech(speech);
         noteCallbackPreference(speech);
         var previous = Map.copyOf(values);
         active = true;
@@ -425,16 +372,9 @@ public final class GuidedIntake {
             template.fieldMap().forEach((code, field) -> {
                 if (!updates.containsKey(code) || inferredFields.contains(code)) return;
                 Object value = updates.get(code);
-                if (value instanceof String text) {
-                    if (isLocationField(field) && ("INPUT".equals(field.type()) || "TEXTAREA".equals(field.type()))
-                        && !supportedLocation(text, speech, previous.get(code))) {
-                        rejectedLocation = true;
-                        return;
-                    }
-                    if ("问题描述".equals(field.name()) || "工单内容".equals(field.name())) {
-                        value = factualDescription(text);
-                    }
-                }
+                if (speech != null && value instanceof String text && isLocationField(field)
+                    && ("INPUT".equals(field.type()) || "TEXTAREA".equals(field.type()))
+                    && !supportedLocation(text, previous.get(code))) return;
                 if (landmarkHint != null && isLocationField(field)) {
                     boolean correction = speech != null && speech.matches(".*(?:位置|地址|地标|小区).*")
                         && speech.matches(".*(?:说错|记错|改一下|不对|不是).*");
@@ -469,39 +409,6 @@ public final class GuidedIntake {
         if (changed || nonBlank(title)) this.title = nonBlank(title) ? limit(title.strip().replaceAll("\\s+", " "), 80) : null;
         if (changed || nonBlank(summary)) this.summary = nonBlank(summary) ? limit(summary.strip(), 3600) : null;
         awaitingConfirmation = requestConfirmation && readyForReview();
-    }
-
-    private boolean supportedLocation(String text, String speech, Object prior) {
-        if (text.length() > 4000 || text.isBlank()) return false;
-        String compact = SPEECH_SEPARATORS.matcher(text).replaceAll("");
-        if (compact.isEmpty() || compact.length() <= 64 && FAULT_ONLY.matcher(compact).matches()) return false;
-        if (FAULT_CLAUSE.matcher(compact).find() && !LOCATION_EVIDENCE.matcher(compact).find()
-            && !LANDMARK.matcher(compact).find()) return false;
-        if (compact.matches(".*(?:缴费|交水费|交给|代收|支付水费).*")) return false;
-        if (speech == null || text.equals(prior)) return true;
-        if (GuidedTurnRouting.payeeOnly(speech)) return false;
-        String spoken = normalizeLocation(speech);
-        String candidate = normalizeLocation(text);
-        if (spoken.contains(candidate)) return true;
-        for (var field : collectionFields()) {
-            if (!isLocationField(field) || !(values.get(field.code()) instanceof String known)) continue;
-            String prefix = normalizeLocation(known);
-            if (candidate.startsWith(prefix) && spoken.contains(candidate.substring(prefix.length()))) return true;
-        }
-        return false;
-    }
-
-    private static String normalizeLocation(String value) {
-        String compact = SPEECH_SEPARATORS.matcher(value).replaceAll("").replace("号楼", "栋").replace('幢', '栋');
-        String digits = "零一二三四五六七八九";
-        for (int i = 0; i < digits.length(); i++) compact = compact.replace(digits.charAt(i), (char) ('0' + i));
-        return compact;
-    }
-
-    private static String factualDescription(String value) {
-        if (value == null) return null;
-        String cleaned = INTERNAL_NOTE.matcher(value).replaceAll("");
-        return cleaned.equals(value) ? value : cleaned.replaceFirst("^[，,。；;\\s]+", "");
     }
 
     private static boolean modelCallbackEvidence(String speech, String phone, boolean requirePhoneContext) {

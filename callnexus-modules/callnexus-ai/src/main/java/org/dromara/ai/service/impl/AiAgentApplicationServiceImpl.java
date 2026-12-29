@@ -364,23 +364,9 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         PhoneTurnMetrics.count("summaryReused", 0);
         PhoneTurnMetrics.count("faqDirect", 0);
         boolean collecting = intake != null && intake.active() && !intake.saved() && !intake.confirmedForEnd();
-        if (!collecting && !allowSemanticConfirmation && pendingCapabilityId == null) {
-            var direct = directCapability(text, capabilities);
-            if (direct != null) {
-                log.info("AI 对话办事直接命中，conversationId={}，capabilityId={}", conversation.getId(), direct.capabilityId());
-                PhoneTurnMetrics.guidedAction(direct.action(), true);
-                PhoneTurnMetrics.point("decisionComplete");
-                return new GuidedTurn(direct, null, null, null, "DIRECT_CAPABILITY");
-            }
-        }
         String previousReply = previousTurn == null || pendingCapabilityId != null || allowSemanticConfirmation
             ? null : previousTurn.reply();
         boolean fieldAnswer = collecting && GuidedTurnRouting.answersIntakeQuestion(text, previousReply);
-        if (features.delta() && fieldAnswer && !capabilities.isEmpty()
-            && GuidedTurnRouting.numericIntakeReply(text, previousReply)) {
-            PhoneTurnMetrics.count("intakeCapabilitiesSkipped", capabilities.size());
-            capabilities = List.of();
-        }
         PhoneTurnMetrics.count("intakeAnswer", fieldAnswer ? 1 : 0);
         var path = fieldAnswer
             ? GuidedTurnRouting.Path.MODEL_NO_KNOWLEDGE : GuidedTurnRouting.select(text, collecting);
@@ -520,7 +506,7 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
         } else if (intake != null && intake.needsReconfirmation()) {
             instruction += "\n原确认后有变更，须用最新事实重新核对，信息齐全时返回CONFIRM_FIELDS。";
         } else if (intake != null && intake.active() && !intake.saved()) {
-            instruction += "\n登记尚未确认。信息齐全时返回CONFIRM_FIELDS，缺项时COLLECT。插问可用CHAT回答。"
+            instruction += "\n登记未确认。插问用CHAT，继续采集用COLLECT。只有受理条件明确、必要事实齐全且无需追问时才用CONFIRM_FIELDS。"
                 + "不得用CHECK_MORE代替核对，也不自行宣称登记完毕或询问是否还有其他问题。";
         }
         if (compact && GuidedPromptLite.inHistory(messages, previousTurn)) {
@@ -532,7 +518,8 @@ public class AiAgentApplicationServiceImpl implements AiAgentApplicationService 
             instruction += "\n本轮尚无已核实的实时查询结果。若不启动匹配能力，不得自行提供实时结果。仍需判断投诉、转人工及严重风险。";
         }
         if (intake == null) instruction += "\n没有工单登记能力，禁止输出 COLLECT、CONFIRM_FIELDS、ACCEPT_CONFIRMATION、CANCEL；不影响已配置的业务能力。";
-        else instruction += "\n受理条件、要采集的信息及顺序以管理员办事口径为准。先结合历史理解客户对上一问的回答，听不清时澄清，不凭猜测改换事项。每轮只问一个必要事实。";
+        else instruction += "\n受理条件及采集顺序以管理员口径为准。条件未明用CHAT澄清。每轮只问一个必要事实。"
+            + "地址仅合并客户明确提供的地点，保留原话，不以问题现象、设施或单位名称代填。仅CONFIRM_FIELDS可请求工单核对。";
         if (pendingCapabilityId != null) {
             instruction += "\n上一问正在确认的能力ID：" + pendingCapabilityId + """
 

@@ -28,7 +28,6 @@ import org.dromara.ai.domain.response.AiWorkflowCustomerContext;
 import org.dromara.ai.domain.response.AiWorkflowVoiceExecutionResponse;
 import org.dromara.ai.service.model.GuidedTurnDecision;
 import org.dromara.ai.service.model.GuidedCallPolicy;
-import org.dromara.ai.service.model.GuidedTurnRouting;
 import org.dromara.ai.service.model.GuidedIntake;
 import org.dromara.ai.mapper.AiAgentMapper;
 import org.dromara.ai.mapper.AiCallRecordingSourceMapper;
@@ -1370,6 +1369,7 @@ public class AiRealtimeMrcpEventService {
                 synchronized (runtime.playbackTransitionLock) {
                     if (!isInputTaskCurrent(runtime, generation)) return;
                     // Record verified facts without advancing the administrator's question sequence.
+                    intake.rememberSpeech(text);
                     intake.noteCallbackPreference(text);
                     intake.interruptConfirmation();
                     intake.captureLandmark(text, runtime.lastAssistantText);
@@ -1377,8 +1377,7 @@ public class AiRealtimeMrcpEventService {
                 }
             }
             var previous = runtime.lastCompletedGuidedTurn;
-            var capabilities = pending == null && previous != null && GuidedTurnRouting.answersLocationQuestion(text, previous.reply())
-                ? List.<GuidedTurnDecision.Capability>of() : businessSubflow.voiceCapabilities(runtime.agentId);
+            var capabilities = businessSubflow.voiceCapabilities(runtime.agentId);
             var timing = PhoneTurnMetrics.current();
             if (timing != null && timing.active() && runtime.voiceTransport == VoiceTransport.WS
                 && properties.isTtsEarlySegmentEnabled() && previewExecutor != null
@@ -1419,7 +1418,6 @@ public class AiRealtimeMrcpEventService {
                 }
             }
             String reply = decision.reply();
-            boolean resumeIntake = false;
             switch (decision.action()) {
                 case ASK_CAPABILITY_CONFIRMATION -> {
                     if (pending != null && Objects.equals(pending.question().capabilityId(), decision.capabilityId())) {
@@ -1477,7 +1475,6 @@ public class AiRealtimeMrcpEventService {
                             intake.collect(decision.updates(), decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS,
                                 decision.ticketTitle(), decision.ticketSummary(), text);
                             PhoneTurnMetrics.count("intakeMissing", intake.missing().size());
-                            PhoneTurnMetrics.count("intakeLocationRejected", intake.rejectedLocation() ? 1 : 0);
                             if (decision.ticketKind() != null || !intake.previouslyConfirmed()) {
                                 intake.summarizeTicketKind(decision.ticketKind());
                             }
@@ -1492,12 +1489,14 @@ public class AiRealtimeMrcpEventService {
                             intake.interruptConfirmation();
                             reply = planClosing(runtime, turn, "刚才确认的信息已经记下了。",
                                 runtime.callPolicy.ticket(), false, runtime.callPolicy.retries());
-                        } else if (decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS
-                            || GuidedClosing.asksTicketReview(reply)
-                            || GuidedClosing.claimsRegistration(reply)
-                            || GuidedClosing.asksMore(reply, runtime.callPolicy.question())) {
+                        } else if (decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS) {
+                            String review = intake.confirmationSpeech();
                             PhoneTurnMetrics.count("intakeReviewRequested", 1);
-                            reply = intake.nextConfirmationQuestion();
+                            PhoneTurnMetrics.count("intakeReviewBlocked", review == null ? 1 : 0);
+                            reply = review != null ? review : intake.incompleteReply();
+                        } else if (GuidedClosing.claimsRegistration(reply) || GuidedClosing.asksTicketReview(reply)
+                            || GuidedClosing.asksMore(reply, runtime.callPolicy.question())) {
+                            reply = intake.incompleteReply();
                         }
                     } else {
                         reply = "目前不能继续自动登记，我可以帮您转人工。";
@@ -1533,24 +1532,11 @@ public class AiRealtimeMrcpEventService {
                     }
                 }
                 case CHAT, CHECK_MORE -> {
-                    if (pending == null && intake != null && intake.active() && !intake.saved()
-                        && !intake.confirmedForEnd() && (decision.action() == GuidedTurnDecision.Action.CHECK_MORE
-                        || GuidedClosing.asksTicketReview(reply)
-                        || GuidedClosing.asksMore(reply, runtime.callPolicy.question())
-                        || GuidedClosing.claimsRegistration(reply))) {
-                        synchronized (runtime.playbackTransitionLock) {
-                            if (!isInputTaskCurrent(runtime, generation)) return;
-                            String question = intake.nextConfirmationQuestion();
-                            if (question != null) {
-                                resumeIntake = true;
-                                // Keep a genuine answer to a side question, never a premature success message.
-                                reply = isConsultationReply(decision) && !GuidedClosing.claimsRegistration(reply)
-                                    && !GuidedClosing.asksMore(reply, runtime.callPolicy.question())
-                                    && !reply.strip().matches("(?s).*[?？]$") ? reply + " " + question : question;
-                                trace.setResult("RESUME_INTAKE");
-                                log.info("AI_GUIDED_CLOSE callId={} turn={} action={} result=RESUME_INTAKE missing={}",
-                                    runtime.businessCallId, turn.getSequenceNo(), decision.action(), intake.missing().size());
-                            }
+                    if (pending == null && intake != null && intake.active() && !intake.saved() && !intake.confirmedForEnd()) {
+                        // An aside must neither arm confirmation nor close an unfinished registration.
+                        if (GuidedClosing.claimsRegistration(reply) || GuidedClosing.asksTicketReview(reply)
+                            || GuidedClosing.asksMore(reply, runtime.callPolicy.question())) {
+                            reply = intake.incompleteReply();
                         }
                     } else if (pending == null && StringUtils.isNotBlank(reply) && !reply.strip().matches("(?s).*[?？]$")
                         && (decision.action() == GuidedTurnDecision.Action.CHECK_MORE || isConsultationReply(decision))) {
@@ -1560,22 +1546,12 @@ public class AiRealtimeMrcpEventService {
                 }
             }
             if (!isInputTaskCurrent(runtime, generation)) return;
-            if (intake != null && !intake.saved() && !intake.confirmedForEnd() && (decision.action() == GuidedTurnDecision.Action.COLLECT
-                || decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS || decision.action() == GuidedTurnDecision.Action.CHAT)) {
-                if (intake.hasLandmarkClue() && GuidedIntake.asksLocation(reply)) {
-                    PhoneTurnMetrics.count("intakeLandmarkFollowUp", 1);
-                    reply = intake.locationFollowUp();
-                } else if (intake.hasCallback() && intake.asksCallback(reply)) {
-                    PhoneTurnMetrics.count("intakeCallbackFollowUp", 1);
-                    reply = intake.callbackFollowUp();
-                }
-            }
             if (StringUtils.isBlank(reply)) {
                 log.warn("对话办事缺少回复，sessionId={}，turn={}，action={}", runtime.entity.getId(), turn.getSequenceNo(), decision.action());
                 PhoneTurnMetrics.count("missingGuidedReply", 1);
                 reply = "抱歉，请您再补充一下具体情况。";
             }
-            if (resumeIntake || decision.action() == GuidedTurnDecision.Action.COLLECT || decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS
+            if (decision.action() == GuidedTurnDecision.Action.COLLECT || decision.action() == GuidedTurnDecision.Action.CONFIRM_FIELDS
                 || decision.action() == GuidedTurnDecision.Action.CHAT) {
                 String beforeGuard = reply;
                 reply = guardIntake(runtime, intake, reply, Objects.equals(reply, decision.reply()) ? decision.askingField() : null);

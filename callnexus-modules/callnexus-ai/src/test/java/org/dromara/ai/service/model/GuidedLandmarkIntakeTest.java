@@ -11,28 +11,12 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag("dev")
 class GuidedLandmarkIntakeTest {
     @Test
-    void locationFillerPromptsForAClueButDoesNotTreatDialectOrCorrectionsAsFillers() {
+    void standaloneNamedLandmarkIsCapturedDuringLocationCollection() {
         var intake = intake(true);
         var question = "请问具体在哪个位置？";
-        assertNull(intake.shortFillerReprompt("尕巷子那个口。", question));
-        assertNull(intake.shortFillerReprompt("嗯，不是东区。", question));
-        assertNull(intake.shortFillerReprompt("嗯，先转人工。", question));
-        assertTrue(intake.shortFillerReprompt("啊。", question).contains("地标"));
-        assertFalse(intake.values().containsKey("address"));
-        assertNull(intake.shortFillerReprompt("嗯。", question));
-    }
-
-    @Test
-    void fastReplyAcceptsOnlyStandaloneNamedLandmarkInLocationCollection() {
-        var intake = intake(true);
-        var question = "请问具体在哪个位置？";
-        assertFalse(intake.captureLandmarkForFastReply("张三丰便民超市附近，我要投诉", question));
-        assertFalse(intake.captureLandmarkForFastReply("张三丰便民超市附近有人受伤", question));
-        assertFalse(intake.captureLandmarkForFastReply("张三丰便民超市附近", "您的联系电话是多少？"));
-        assertTrue(intake.captureLandmarkForFastReply("张三丰便民超市附近", question));
-        assertFalse(intake.captureLandmarkForFastReply("中心广场对面", question));
+        intake.captureLandmark("张三丰便民超市附近", question);
         assertEquals("张三丰便民超市附近", intake.values().get("address"));
-        assertTrue(intake.locationFollowUp().contains("位置线索"));
+        assertTrue(intake.draftSummary().contains("位置线索"));
     }
 
     @Test
@@ -45,7 +29,9 @@ class GuidedLandmarkIntakeTest {
         assertFalse(intake.values().containsKey("community"));
         assertEquals(List.of("community"), intake.reviewMissing());
         assertTrue(intake.missing().isEmpty());
-        assertTrue(intake.locationFollowUp().contains("位置线索：张三丰便民超市附近"));
+        assertFalse(intake.confirms("正确"));
+        intake.collect(Map.of(), true);
+        assertTrue(intake.confirmationSpeech().contains("位置线索：张三丰便民超市附近"));
         assertTrue(intake.confirms("正确"));
         assertTrue(intake.draftSummary().contains("待核实"));
     }

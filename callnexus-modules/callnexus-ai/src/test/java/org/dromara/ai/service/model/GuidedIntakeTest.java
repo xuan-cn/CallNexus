@@ -17,90 +17,47 @@ class GuidedIntakeTest {
     }
 
     @Test
-    void payeeCannotSupplyAnAddressOrUnlockReview() {
+    void filledAddressStillAllowsDetailQuestionsWithoutReplacingModelWording() {
         var repair = repairIntake();
-        String answer = "我直接交给供水公司的呀。";
-        for (String address : List.of("西宁供水公司缴费", "供水公司", "幸福小区")) {
-            repair.collect(Map.of("address", address, "body", "卫生间地板漏水"), true, null, null, answer);
-            assertTrue(repair.rejectedLocation());
-            assertFalse(repair.values().containsKey("address"));
-            assertNull(repair.confirmationSpeech());
-            assertFalse(repair.nextConfirmationQuestion().contains("请核对"));
-            assertFalse(repair.confirmForEnd());
-        }
         repair.collect(Map.of("address", "幸福小区"), false, null, null, "幸福小区。");
-        assertFalse(repair.rejectedLocation());
-        String question = "请问您住几号楼？";
-        assertEquals(question, repair.guardQuestion(question, "address", 2));
+        String building = "请问您住几号楼？";
+        assertEquals(building, repair.guardQuestion(building, "address", 2));
+        String unit = "请问是几单元？";
+        assertEquals(unit, repair.guardQuestion(unit, "address", 2));
+        String room = "请问门牌号是多少？";
+        assertEquals(room, repair.guardQuestion(room, "address", 2));
         assertFalse(repair.confirms("是的"));
-        repair.collect(Map.of("address", "幸福小区1号楼"), false, null, null, "一号楼。");
-        assertEquals("幸福小区1号楼", repair.values().get("address"));
-        repair.collect(Map.of("address", "幸福小区1号楼102室"), true, null, null, "101室。");
-        assertTrue(repair.rejectedLocation());
-        assertNull(repair.confirmationSpeech());
-        assertEquals("幸福小区1号楼", repair.values().get("address"));
+        repair.collect(Map.of("address", "幸福小区1号楼2单元101室"), false, null, null, "一号楼二单元101。");
+        assertEquals("幸福小区1号楼2单元101室", repair.values().get("address"));
     }
 
     @Test
-    void payeeAndRealLocationCanBeProvidedTogether() {
+    void repeatedQuestionFallsBackOnlyAfterTheConfiguredLimit() {
         var repair = repairIntake();
-        repair.collect(Map.of("address", "幸福小区"), false, null, null, "水费直接交给供水公司，我住幸福小区。");
+        repair.collect(Map.of("address", "幸福小区"), false, null, null, "幸福小区。");
+        String question = "请问具体地址在哪里？";
+        assertEquals(question, repair.guardQuestion(question, "address", 2));
+        assertEquals(question, repair.guardQuestion(question, "address", 2));
+        assertNull(repair.guardQuestion(question, "address", 2));
+    }
+
+    @Test
+    void unsupportedAddressCannotTriggerConfirmation() {
+        var repair = repairIntake();
+        repair.collect(Map.of("address", "西宁供水公司缴费", "body", "设备异常"), true, null, null, "我直接交给供水公司的呀。");
+        assertFalse(repair.values().containsKey("address"));
+        assertNull(repair.confirmationSpeech());
+        assertFalse(repair.confirms("是的"));
+        repair.rememberSpeech("地址在幸福小区。");
+        repair.collect(Map.of("address", "幸福小区"), false, null, null, "请帮忙登记。");
         assertEquals("幸福小区", repair.values().get("address"));
-    }
-
-    @Test
-    void meterLeakAndPayeeAnswerCannotCompleteContactAddress() {
-        var repair = repairIntake();
-        repair.collect(Map.of("address", "水表一点漏水。", "body", "水表处有一点漏水。"),
-            false, null, null, "水表一点漏水。");
-        assertEquals(List.of("address"), repair.missing());
-        String payee = "请问您家的水费是直接交给供水公司，还是交给物业的呢？";
-        assertEquals(payee, repair.guardQuestion(payee, null, 2));
-        repair.collect(Map.of("address", "水表一点漏水。"), true, null, null, "交给供程公司。");
         assertNull(repair.confirmationSpeech());
-        assertFalse(repair.confirmForEnd());
-        String address = "请问您住在哪个小区？";
-        assertEquals(address, repair.guardQuestion(address, "address", 2));
-        repair.collect(Map.of("address", "锦绣苑"), true, null, null, "锦绣苑。");
-        assertTrue(repair.confirmationSpeech().contains("联系地址：锦绣苑"));
     }
 
     @Test
-    void locationEvidenceDoesNotRequireEstateSuffix() {
-        var repair = repairIntake();
-        for (String fragment : List.of("厨房里点漏水。", "水表好像一直在漏水", "我家水管突然爆管了")) {
-            repair.collect(Map.of("address", fragment), false);
-            assertTrue(repair.values().isEmpty());
-        }
-        for (String address : List.of("万科城", "阳光花园1号楼厨房漏水", "人民医院附近漏水")) {
-            repair.collect(Map.of("address", address), false);
-            assertEquals(address, repair.values().get("address"));
-        }
-    }
-
-    @Test
-    void kitchenLeakDoesNotCompleteAddressOrTriggerReview() {
-        var repair = repairIntake();
-        String description = "客户反映厨房漏水，需进一步确认漏水位置及缴费对象以判断受理范围。";
-        repair.collect(Map.of("address", "厨房漏水", "body", description), true, null, description, "厨房有点漏水。");
-        assertEquals(List.of("address"), repair.missing());
-        assertEquals("客户反映厨房漏水。", repair.values().get("body"));
-        assertEquals("客户反映厨房漏水。", repair.draftSummary());
-        assertNull(repair.confirmationSpeech());
-        assertFalse(repair.confirmForEnd());
-        String question = "请问水费交给物业还是供水公司？";
-        assertEquals(question, repair.guardQuestion(question, "address", 2));
-        assertFalse(repair.confirms("是的"));
-    }
-
-    @Test
-    void symptomCannotOverwriteAddressAndConfirmationUsesOneFullStop() {
+    void addressCorrectionAndConfirmationUseOneFullStop() {
         var repair = repairIntake();
         repair.collect(Map.of("address", "阳光花园1号楼101室厨房", "body", "水管漏水。"), false);
-        for (String fragment : List.of("厨房", "卫生间", "水龙头", "家里厨房有点漏水。", "水管漏水")) {
-            repair.collect(Map.of("address", fragment), false);
-            assertEquals("阳光花园1号楼101室厨房", repair.values().get("address"));
-        }
         repair.collect(Map.of("address", "锦绣苑"), true);
         assertEquals("请核对一下：联系地址：锦绣苑；问题描述：水管漏水。这些信息正确吗？", repair.confirmationSpeech());
     }
@@ -108,15 +65,17 @@ class GuidedIntakeTest {
     @Test
     void prematureClosingRequiresActualConfirmationBeforeAskingForMore() {
         intake.collect(Map.of("category", "repair", "topic", "leak"), false);
-        assertNotNull(intake.nextConfirmationQuestion());
+        assertNull(intake.confirmationSpeech());
         assertFalse(intake.confirms("是的"));
         intake.collect(Map.of("address", "阳光花园"), false);
-        String question = intake.nextConfirmationQuestion();
-        assertEquals(intake.confirmationSpeech(), question);
+        assertNull(intake.confirmationSpeech());
+        assertFalse(intake.confirms("是的"));
+        intake.collect(Map.of(), true);
+        assertNotNull(intake.confirmationSpeech());
         assertFalse(intake.confirmedForEnd());
         assertTrue(intake.confirms("是的"));
         assertTrue(intake.confirmForEnd());
-        assertNull(intake.nextConfirmationQuestion());
+        assertNull(intake.confirmationSpeech());
     }
 
     @Test
