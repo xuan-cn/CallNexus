@@ -1,6 +1,8 @@
 package org.dromara.customer.water.service;
 
+import cn.idev.excel.ExcelWriter;
 import cn.idev.excel.FastExcel;
+import cn.idev.excel.write.metadata.WriteSheet;
 import cn.idev.excel.metadata.data.WriteCellData;
 import cn.idev.excel.write.handler.CellWriteHandler;
 import cn.idev.excel.write.handler.SheetWriteHandler;
@@ -59,6 +61,7 @@ public class WaterHotlineStatsService {
     private static final ZoneId ZONE = ZoneId.systemDefault();
     private static final List<String> FLOW_STAGES = List.of("待签收", "已签收", "派工", "进场", "处理中", "上报", "办结");
     private static final Map<String, String> REPORT_TITLES;
+    private static final String WORK_STATS = "workstats";
     /** 切换报表菜单时复用近期工单查询，避免每张表都重新扫全年 */
     private static final long TICKET_CACHE_TTL_MS = 45_000L;
     private static final long OPTION_LABEL_CACHE_TTL_MS = 60_000L;
@@ -96,6 +99,7 @@ public class WaterHotlineStatsService {
         titles.put("ai", "AI效能分析");
         titles.put("flow", "工单分类与流转");
         titles.put("agent", "坐席绩效");
+        titles.put(WORK_STATS, "工单统计分析");
         REPORT_TITLES = Collections.unmodifiableMap(titles);
     }
 
@@ -116,7 +120,7 @@ public class WaterHotlineStatsService {
         LocalDateTime begin = target.atStartOfDay();
         LocalDateTime end = target.atTime(LocalTime.MAX);
         List<Ticket> tickets = listTickets(begin, end);
-        List<WaterTicketDispatch> dispatches = listDispatches(tickets);
+        List<WaterTicketDispatch> dispatches = WaterTicketStats.mergeDispatches(tickets, listDispatches(tickets));
         Map<Long, WaterTicketDispatch> dispatchByTicket = indexDispatch(dispatches);
 
         CallTraffic traffic = callTraffic(begin, end);
@@ -317,6 +321,9 @@ public class WaterHotlineStatsService {
         LocalDateTime beginAt = begin.atStartOfDay();
         LocalDateTime endAt = end.atTime(LocalTime.MAX);
         String id = reportId == null ? "daily" : reportId.trim().toLowerCase(Locale.ROOT);
+        if (WORK_STATS.equals(id)) {
+            return workStatsReport(begin, end);
+        }
 
         // lite 不拉年累计；全量才按报表需要加载 YTD
         ReportWindows windows = buildWindows(begin, end);
@@ -336,7 +343,12 @@ public class WaterHotlineStatsService {
                 .stream()
                 .filter(this::isFormal)
                 .toList();
-            allDispatch = indexDispatch(listDispatches(dispatchTickets));
+            List<WaterTicketDispatch> loaded = listDispatches(dispatchTickets);
+            if (Set.of("ticket", "sla", "daily", "agent").contains(id)) {
+                // 内部办理工单没有二级记录，按工单自身的办理结果折算
+                loaded = WaterTicketStats.mergeDispatches(dispatchTickets, loaded);
+            }
+            allDispatch = indexDispatch(loaded);
         }
         List<WaterTicketDispatch> dispatches = needDispatch ? filterDispatches(allDispatch, tickets) : List.of();
         List<WaterTicketDispatch> momDispatches = needDispatch ? filterDispatches(allDispatch, momTickets) : List.of();
@@ -379,6 +391,76 @@ public class WaterHotlineStatsService {
         String aiSummary = buildReportAiSummary(begin, end, tickets, curBundle.assign(), summaryAi, summaryLeave, summaryTraffic);
         result.put("aiSummary", aiSummary);
         result.put("agentSummary", aiSummary);
+        return result;
+    }
+
+    private List<WaterTicketStats.Fact> workFacts(LocalDateTime begin, LocalDateTime end) {
+        List<Ticket> tickets = listTickets(begin, end);
+        Map<String, String> labels = bizOptionLabels();
+        Map<String, String> districts = new HashMap<>();
+        Map<Long, WaterTicketDispatch> merged = indexDispatch(WaterTicketStats.mergeDispatches(
+            tickets, listDispatches(tickets.stream().filter(this::isFormal).toList())));
+        List<WaterTicketStats.Fact> facts = new ArrayList<>(tickets.size());
+        for (Ticket t : tickets) {
+            String category = StringUtils.hasText(t.getBizCategory()) ? resolveBizLabel(t.getBizCategory(), labels) : "";
+            String topic = StringUtils.hasText(t.getBizTopic()) ? resolveBizLabel(t.getBizTopic(), labels) : "";
+            String district = districts.computeIfAbsent(defaultText(t.getDistrict(), ""), districtCatalog::normalize);
+            facts.add(WaterTicketStats.fact(t, merged.get(t.getId()), category, topic, district));
+        }
+        return facts;
+    }
+
+    private List<WaterTicketStats.Fact> formalFacts(List<Ticket> tickets, Map<Long, WaterTicketDispatch> merged) {
+        Map<String, String> labels = bizOptionLabels();
+        return tickets.stream().filter(this::isFormal)
+            .map(t -> WaterTicketStats.fact(t, merged.get(t.getId()), resolveBizLabel(t.getBizCategory(), labels), "-", "-"))
+            .toList();
+    }
+
+    private Map<String, Object> repairMetric(List<Ticket> cur, List<WaterTicketDispatch> curD, List<Ticket> yoy,
+                                             List<WaterTicketDispatch> yoyD, List<Ticket> mom, List<WaterTicketDispatch> momD) {
+        return metric("repairRate", "抢修率",
+            WaterTicketStats.agg(formalFacts(cur, indexDispatch(curD)), f -> true).repairRate(), "%",
+            WaterTicketStats.agg(formalFacts(yoy, indexDispatch(yoyD)), f -> true).repairRate(),
+            WaterTicketStats.agg(formalFacts(mom, indexDispatch(momD)), f -> true).repairRate());
+    }
+
+    private Map<String, Object> workStatsReport(LocalDate begin, LocalDate end) {
+        LocalDateTime beginAt = begin.atStartOfDay();
+        LocalDateTime endAt = end.atTime(LocalTime.MAX);
+        PeriodSpan span = periodSpan(beginAt, endAt);
+        List<WaterTicketStats.Fact> cur = workFacts(beginAt, endAt);
+        List<Map<String, Object>> kpis = new ArrayList<>();
+        for (WaterTicketStats.Kpi k : WaterTicketStats.kpis(List.of(cur,
+            workFacts(span.yoyBegin(), span.yoyEnd()), workFacts(span.momBegin(), span.momEnd())))) {
+            long[] v = k.values();
+            long[] b = k.bases();
+            if (!k.isRate()) {
+                kpis.add(metric(k.key(), k.name(), v[0], k.unit(), v[1], v[2]));
+                continue;
+            }
+            Map<String, Object> m = metric(k.key(), k.name(), rate(v[0], b[0]), k.unit(), rate(v[1], b[1]), rate(v[2], b[2]));
+            String[][] keys = {{"current", ""}, {"yoyValue", "yoyDelta"}, {"momValue", "momDelta"}};
+            for (int i = 0; i < 3; i++) {
+                if (b[i] == 0) m.put(keys[i][0], WaterTicketStats.NONE);
+                if (i > 0 && (b[0] == 0 || b[i] == 0)) m.put(keys[i][1], WaterTicketStats.NONE);
+            }
+            kpis.add(m);
+        }
+        List<Map<String, Object>> sections = WaterTicketStats.sections(cur, districtCatalog.labels());
+        String summary = WaterTicketStats.summary(begin.equals(end) ? begin.toString() : begin + " 至 " + end, cur);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("reportId", WORK_STATS);
+        result.put("beginDate", begin.toString());
+        result.put("endDate", end.toString());
+        result.put("source", "live");
+        result.put("lite", false);
+        result.put("kpis", kpis);
+        result.put("sheet", sections.get(0));
+        result.put("sections", sections);
+        result.put("trend", List.of());
+        result.put("aiSummary", summary);
+        result.put("agentSummary", summary);
         return result;
     }
 
@@ -492,6 +574,37 @@ public class WaterHotlineStatsService {
         FileUtils.setAttachmentResponseHeader(response, filename);
         response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=UTF-8");
 
+        if (WORK_STATS.equals(id)) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> sections = (List<Map<String, Object>>) data.get("sections");
+            try (ExcelWriter writer = FastExcel.write(response.getOutputStream()).autoCloseStream(false).build()) {
+                for (int i = 0; i < sections.size(); i++) {
+                    ExportTable table = exportTable(sections.get(i), true);
+                    WriteSheet target = FastExcel.writerSheet(i, String.valueOf(sections.get(i).get("title")))
+                        .head(table.head())
+                        .registerWriteHandler(reportHeaderStyleHandler())
+                        .registerWriteHandler(reportColumnWidthHandler(table.widths()))
+                        .build();
+                    writer.write(table.body(), target);
+                }
+            }
+            return;
+        }
+        ExportTable table = exportTable(sheet, false);
+        FastExcel.write(response.getOutputStream())
+            .autoCloseStream(false)
+            .head(table.head())
+            .registerWriteHandler(new LongestMatchColumnWidthStyleStrategy())
+            .registerWriteHandler(reportHeaderStyleHandler())
+            .registerWriteHandler(reportColumnWidthHandler(table.widths()))
+            .sheet(title)
+            .doWrite(table.body());
+    }
+
+    private record ExportTable(List<List<String>> head, List<List<Object>> body, List<Integer> widths) {
+    }
+
+    private ExportTable exportTable(Map<String, Object> sheet, boolean markPercent) {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> columns = sheet == null ? List.of() : (List<Map<String, Object>>) sheet.getOrDefault("columns", List.of());
         @SuppressWarnings("unchecked")
@@ -499,7 +612,12 @@ public class WaterHotlineStatsService {
 
         List<List<String>> head = new ArrayList<>();
         for (Map<String, Object> col : columns) {
-            head.add(List.of(String.valueOf(col.getOrDefault("label", ""))));
+            String label = String.valueOf(col.getOrDefault("label", ""));
+            String prop = String.valueOf(col.get("prop"));
+            if (markPercent && (prop.endsWith("Rate") || prop.toLowerCase(Locale.ROOT).endsWith("share"))) {
+                label += "(%)";
+            }
+            head.add(List.of(label));
         }
         if (head.isEmpty()) {
             head.add(List.of("（无列）"));
@@ -526,14 +644,7 @@ public class WaterHotlineStatsService {
             int fromPx = fromMeta > 0 ? Math.max(fromMeta / 7, fromLabel) : fromLabel;
             colWidths.add(Math.min(Math.max(fromPx, fromLabel), 40));
         }
-        FastExcel.write(response.getOutputStream())
-            .autoCloseStream(false)
-            .head(head)
-            .registerWriteHandler(new LongestMatchColumnWidthStyleStrategy())
-            .registerWriteHandler(reportHeaderStyleHandler())
-            .registerWriteHandler(reportColumnWidthHandler(colWidths))
-            .sheet(title)
-            .doWrite(body);
+        return new ExportTable(head, body, colWidths);
     }
 
     /** 表头不折行、垂直居中 */
@@ -660,7 +771,8 @@ public class WaterHotlineStatsService {
                 metric("overtimeCnt", "超时事项", cur.overtime(), "件", yoy.overtime(), mom.overtime()),
                 metric("finishCnt", "办结事项", cur.finish(), "件", yoy.finish(), mom.finish()),
                 metric("finishRate", "办结率", rate(cur.finish(), cur.assign()), "%", rate(yoy.finish(), yoy.assign()), rate(mom.finish(), mom.assign())),
-                metric("satRate", "满意率", cur.sat().rate(), "%", yoy.sat().rate(), mom.sat().rate())
+                metric("satRate", "满意率", cur.sat().rate(), "%", yoy.sat().rate(), mom.sat().rate()),
+                repairMetric(tickets, dispatches, yoyTickets, yoyDispatches, momTickets, momDispatches)
             );
             case "sla" -> List.of(
                 metric("assignCnt", "交办事项", cur.assign(), "件", yoy.assign(), mom.assign()),
@@ -670,6 +782,8 @@ public class WaterHotlineStatsService {
                 metric("visitDoneRate", "回访成功率", rate(curVisit.done(), curVisit.total()), "%",
                     rate(yoyVisit.done(), yoyVisit.total()), rate(momVisit.done(), momVisit.total())),
                 metric("satRate", "满意率", cur.sat().rate(), "%", yoy.sat().rate(), mom.sat().rate()),
+                metric("finishRate", "办结率", rate(cur.finish(), cur.assign()), "%", rate(yoy.finish(), yoy.assign()), rate(mom.finish(), mom.assign())),
+                repairMetric(tickets, dispatches, yoyTickets, yoyDispatches, momTickets, momDispatches),
                 metric("resendCnt", "二次流转(重发)", cur.resend(), "件", yoy.resend(), mom.resend())
             );
             case "topic" -> List.of(
@@ -846,8 +960,16 @@ public class WaterHotlineStatsService {
         List<Ticket> stageTickets = listStageTickets(begin.atStartOfDay(), end.atTime(LocalTime.MAX));
         Map<Long, WaterTicketDispatch> dispatchByTicket = indexDispatch(filterDispatches(allDispatch, tickets));
         List<Map<String, Object>> rows = new ArrayList<>();
+        Map<String, String> labels = bizOptionLabels();
+        Map<String, String> districtCache = new HashMap<>();
         for (Ticket ticket : stageTickets) {
-            rows.add(stageDetailRow(ticket, dispatchByTicket.get(ticket.getId())));
+            Map<String, Object> row = stageDetailRow(ticket, dispatchByTicket.get(ticket.getId()));
+            if (StringUtils.hasText(ticket.getBizCategory())) row.put("bizCategory", resolveBizLabel(ticket.getBizCategory(), labels));
+            if (StringUtils.hasText(ticket.getBizTopic())) row.put("bizTopic", resolveBizLabel(ticket.getBizTopic(), labels));
+            if (StringUtils.hasText(ticket.getDistrict())) {
+                row.put("district", districtCache.computeIfAbsent(ticket.getDistrict(), districtCatalog::normalize));
+            }
+            rows.add(row);
         }
         List<Map<String, Object>> columns = List.of(
             col("ticketNo", "工单号", 130),
@@ -997,17 +1119,17 @@ public class WaterHotlineStatsService {
 
         List<Map<String, Object>> rows = new ArrayList<>();
         for (String dept : depts) {
-            long[] c = cur.getOrDefault(dept, new long[9]);
-            long[] p = prev.getOrDefault(dept, new long[9]);
-            long[] y = ytd.getOrDefault(dept, new long[9]);
+            long[] c = cur.getOrDefault(dept, new long[11]);
+            long[] p = prev.getOrDefault(dept, new long[11]);
+            long[] y = ytd.getOrDefault(dept, new long[11]);
             rows.add(ticketMetricRow(dept, curLabel, c, "month"));
             rows.add(ticketMetricRow(dept, prevLabel, p, "prev"));
             rows.add(ticketDiffRow(dept, "对比值", c, p));
             rows.add(ticketMomRow(dept, "环比值", c, p));
             long left = Math.max(p[0] - p[3], 0);
-            Map<String, Object> leftRow = ticketMetricRow(dept, prevLabel + "遗留", new long[]{left, 0, 0, 0, 0, 0, 0, 0, 0}, "left");
+            Map<String, Object> leftRow = ticketMetricRow(dept, prevLabel + "遗留", new long[]{left, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "left");
             rows.add(leftRow);
-            Map<String, Object> leftAcc = ticketMetricRow(dept, "遗留累计", new long[]{left, 0, 0, 0, 0, 0, 0, 0, 0}, "left");
+            Map<String, Object> leftAcc = ticketMetricRow(dept, "遗留累计", new long[]{left, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "left");
             rows.add(leftAcc);
             rows.add(ticketMetricRow(dept, ytdLabel, y, "ytd"));
         }
@@ -1018,7 +1140,7 @@ public class WaterHotlineStatsService {
                 col("ontimeRate", "及时率", 80), col("overtime", "超时事项", 80),
                 col("overtimeRate", "超时率", 80), col("finish", "办结事项", 80),
                 col("finishRate", "办结率", 80), col("noSat", "未做满意度事项", 110),
-                col("unsat", "不满意事项", 100), col("satRate", "满意率", 80),
+                col("unsat", "不满意事项", 100), col("satRate", "满意率", 80), col("repairRate", "抢修率", 80),
                 col("bad", "不合格工单", 90), col("passRate", "工单合格率", 90),
                 col("misjudge", "误判事项", 80), col("accuracyRate", "准确率", 80)
             ),
@@ -1047,9 +1169,10 @@ public class WaterHotlineStatsService {
         rows.add(statRow("1.话务量", "信息反馈", "工单建单统计", cats.getOrDefault("信息反馈", 0L), "通"));
         rows.add(statRow("1.话务量", "业务投诉", "工单建单统计", cats.getOrDefault("业务投诉", 0L), "通"));
 
+        Map<String, String> labels = bizOptionLabels();
         // 2. 投诉事项
-        tickets.stream().filter(t -> "业务投诉".equals(t.getBizCategory())).limit(30).forEach(t ->
-            rows.add(statRow("2.投诉事项", defaultText(t.getBizTopic(), "投诉"),
+        tickets.stream().filter(t -> "业务投诉".equals(resolveBizLabel(t.getBizCategory(), labels))).limit(30).forEach(t ->
+            rows.add(statRow("2.投诉事项", resolveBizLabel(defaultText(t.getBizTopic(), "投诉"), labels),
                 defaultText(t.getCallReason(), "—"), defaultText(t.getTicketNo(), "-"), "件")));
 
         // 3. 各部门受理事项（按报修主题粗分）
@@ -1057,7 +1180,7 @@ public class WaterHotlineStatsService {
         for (Ticket t : tickets) {
             if (!isFormal(t)) continue;
             String dept = defaultText(t.getAssignDeptName(), "未指定部门");
-            String topic = defaultText(t.getBizTopic(), "其他");
+            String topic = resolveBizLabel(defaultText(t.getBizTopic(), "其他"), labels);
             deptTopic.computeIfAbsent(dept, k -> new LinkedHashMap<>()).merge(topic, 1L, Long::sum);
         }
         deptTopic.forEach((dept, topics) -> {
@@ -1073,7 +1196,7 @@ public class WaterHotlineStatsService {
         tickets.stream().filter(this::isGovOrMedia).limit(30).forEach(t -> {
             WaterTicketDispatch d = dispatchByTicket.get(t.getId());
             rows.add(statRow("4.公开电话及媒体",
-                callSourceLabel(t.getCallSource()) + " · " + defaultText(t.getBizTopic(), "事项"),
+                callSourceLabel(t.getCallSource()) + " · " + resolveBizLabel(defaultText(t.getBizTopic(), "事项"), labels),
                 "进度 " + (d == null ? ticketStatusLabel(t.getTicketStatus()) : d.getDispatchStatus())
                     + " / 部门 " + defaultText(t.getAssignDeptName(), "-"),
                 defaultText(t.getTicketNo(), "-"), "件"));
@@ -1405,15 +1528,19 @@ public class WaterHotlineStatsService {
         return blob.contains("自行更改") || blob.contains("自行修改");
     }
 
-    /** 0交办 1及时 2超时 3办结 4满意 5不合格 6误判 7未评价 8不满意 */
+    /** 0交办 1及时 2超时 3办结 4满意 5不合格 6误判 7未评价 8不满意 9报修 10抢修完成 */
     private Map<String, long[]> aggregateDeptMetrics(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
+        Map<String, String> labels = bizOptionLabels();
         Map<String, long[]> grouped = new LinkedHashMap<>();
         for (Ticket ticket : tickets) {
             if (!isFormal(ticket)) continue;
             String dept = defaultText(ticket.getAssignDeptName(), "未指定部门");
             WaterTicketDispatch d = dispatchByTicket.get(ticket.getId());
-            long[] arr = grouped.computeIfAbsent(dept, k -> new long[9]);
+            long[] arr = grouped.computeIfAbsent(dept, k -> new long[11]);
             arr[0]++;
+            WaterTicketStats.Fact fact = WaterTicketStats.fact(ticket, d, resolveBizLabel(ticket.getBizCategory(), labels), "-", "-");
+            if (fact.repair()) arr[9]++;
+            if (fact.repaired()) arr[10]++;
             if (d != null) {
                 if ("及时".equals(d.getArrivalOnTime())) arr[1]++;
                 if ("超时".equals(d.getOvertime())) arr[2]++;
@@ -1421,7 +1548,7 @@ public class WaterHotlineStatsService {
                 if ("满意".equals(d.getSatisfaction())) arr[4]++;
                 if ("不合格".equals(d.getQualified())) arr[5]++;
                 if ("有误判".equals(d.getMisjudged())) arr[6]++;
-                if (!StringUtils.hasText(d.getSatisfaction()) || "未评价".equals(d.getSatisfaction())) arr[7]++;
+                if ((!StringUtils.hasText(d.getSatisfaction()) || "未评价".equals(d.getSatisfaction())) && "办结".equals(d.getDispatchStatus())) arr[7]++;
                 if ("不满意".equals(d.getSatisfaction())) arr[8]++;
             }
         }
@@ -1431,7 +1558,7 @@ public class WaterHotlineStatsService {
     private Map<String, Object> ticketMetricRow(String dept, String period, long[] arr, String rowType) {
         long assign = arr[0];
         long finish = arr[3];
-        long evaluated = Math.max(finish - arr[7], 0);
+        long evaluated = arr[4] + arr[8];
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("dept", dept);
         row.put("period", period);
@@ -1445,6 +1572,7 @@ public class WaterHotlineStatsService {
         row.put("noSat", arr[7]);
         row.put("unsat", arr[8]);
         row.put("satRate", evaluated == 0 ? "—" : formatRate(rate(arr[4], evaluated)) + "%");
+        row.put("repairRate", WaterTicketStats.pct(arr[10], arr[9]));
         row.put("bad", arr[5]);
         row.put("passRate", assign == 0 ? "—" : formatRate(rate(assign - arr[5], assign)) + "%");
         row.put("misjudge", arr[6]);
@@ -1467,6 +1595,7 @@ public class WaterHotlineStatsService {
         row.put("noSat", signed(cur[7] - prev[7]));
         row.put("unsat", signed(cur[8] - prev[8]));
         row.put("satRate", "—");
+        row.put("repairRate", "—");
         row.put("bad", signed(cur[5] - prev[5]));
         row.put("passRate", "—");
         row.put("misjudge", signed(cur[6] - prev[6]));
@@ -1489,6 +1618,7 @@ public class WaterHotlineStatsService {
         row.put("noSat", mom(cur[7], prev[7]));
         row.put("unsat", mom(cur[8], prev[8]));
         row.put("satRate", "—");
+        row.put("repairRate", "—");
         row.put("bad", mom(cur[5], prev[5]));
         row.put("passRate", "—");
         row.put("misjudge", mom(cur[6], prev[6]));
@@ -1671,7 +1801,12 @@ public class WaterHotlineStatsService {
                 Ticket::getSkipArrival,
                 Ticket::getAssignTime,
                 Ticket::getArrivalAt,
-                Ticket::getExpectedArrivalAt
+                Ticket::getExpectedArrivalAt,
+                Ticket::getTitle, Ticket::getCurrentNodeName, Ticket::getCompleteAt,
+                Ticket::getReportTime, Ticket::getAiSatisfaction, Ticket::getCloseSatisfaction,
+                Ticket::getOvertimeFlag, Ticket::getQualifiedFlag, Ticket::getResentFlag,
+                Ticket::getTerminatedFlag, Ticket::getUrgedFlag, Ticket::getMisjudgedFlag,
+                Ticket::getCloseResponsibility, Ticket::getSignTime
             )
             .ge(Ticket::getCreateTime, beginDate)
             .le(Ticket::getCreateTime, endDate));
@@ -1711,7 +1846,8 @@ public class WaterHotlineStatsService {
                     WaterTicketDispatch::getSatisfaction,
                     WaterTicketDispatch::getResponsibility,
                     WaterTicketDispatch::getEventCause,
-                    WaterTicketDispatch::getSignDept
+                    WaterTicketDispatch::getSignDept,
+                    WaterTicketDispatch::getReportTime, WaterTicketDispatch::getSignTime
                 )
                 .in(WaterTicketDispatch::getTicketId, slice)));
         }
@@ -2154,7 +2290,7 @@ public class WaterHotlineStatsService {
         long overtime = dispatches.stream().filter(d -> "超时".equals(d.getOvertime())).count();
         long bad = dispatches.stream().filter(d -> "不合格".equals(d.getQualified())).count();
         long unsat = dispatches.stream().filter(d -> "不满意".equals(d.getSatisfaction())).count();
-        long noSat = dispatches.stream().filter(d -> !StringUtils.hasText(d.getSatisfaction()) || "未评价".equals(d.getSatisfaction())).count();
+        long noSat = dispatches.stream().filter(d -> "办结".equals(d.getDispatchStatus())).filter(d -> !StringUtils.hasText(d.getSatisfaction()) || "未评价".equals(d.getSatisfaction())).count();
         long mis = dispatches.stream().filter(d -> "有误判".equals(d.getMisjudged())).count();
         return List.of(
             Map.of("label", "催办", "value", urge),
@@ -2189,11 +2325,18 @@ public class WaterHotlineStatsService {
     }
 
     private SatAgg calcSat(List<WaterTicketDispatch> dispatches) {
-        long done = dispatches.stream().filter(d -> "办结".equals(d.getDispatchStatus())).count();
-        long unsat = dispatches.stream().filter(d -> "不满意".equals(d.getSatisfaction())).count();
-        long noSat = dispatches.stream().filter(d -> !StringUtils.hasText(d.getSatisfaction()) || "未评价".equals(d.getSatisfaction())).count();
-        long evaluated = Math.max(done - noSat, 0);
-        double rate = evaluated == 0 ? 100.0 : ((evaluated - unsat) * 100.0 / evaluated);
+        long unsat = 0;
+        long ok = 0;
+        long noSat = 0;
+        for (WaterTicketDispatch d : dispatches) {
+            WaterTicketStats.Sat sat = WaterTicketStats.satisfaction(d.getSatisfaction());
+            if (sat == WaterTicketStats.Sat.UNSATISFIED) unsat++;
+            else if (sat == WaterTicketStats.Sat.SATISFIED) ok++;
+            else if ("办结".equals(d.getDispatchStatus())) noSat++;
+        }
+        // 与部门明细一致：满意（含基本满意）/ 已评价
+        long evaluated = ok + unsat;
+        double rate = evaluated == 0 ? 100.0 : (ok * 100.0 / evaluated);
         return new SatAgg(round2(rate), unsat, noSat);
     }
 
@@ -2428,6 +2571,13 @@ public class WaterHotlineStatsService {
         int page = pageNum == null || pageNum < 1 ? 1 : pageNum;
         int size = pageSize == null || pageSize < 1 ? 20 : Math.min(pageSize, 100);
 
+        if (WORK_STATS.equals(id)) {
+            Map<String, Object> result = WaterTicketStats.drill(workFacts(beginAt, endAt), metric, dim, dimValue, page, size);
+            result.put("reportId", id);
+            result.put("beginDate", begin.toString());
+            result.put("endDate", end.toString());
+            return result;
+        }
         List<Ticket> tickets = listTicketsForDrill(beginAt, endAt);
         Map<Long, WaterTicketDispatch> dispatchByTicket = indexDispatch(listDispatches(tickets));
         List<Ticket> filtered = tickets.stream()
@@ -2758,6 +2908,7 @@ public class WaterHotlineStatsService {
     private Map<String, Object> topicSheet(List<Ticket> tickets) {
         Map<String, long[]> byDistrict = new LinkedHashMap<>();
         Map<String, Long> topicRank = new LinkedHashMap<>();
+        Map<String, String> labels = bizOptionLabels();
         for (Ticket t : tickets) {
             String district = districtCatalog.normalize(t.getDistrict());
             if (!StringUtils.hasText(district) || "未分区".equals(district)) {
@@ -2766,9 +2917,10 @@ public class WaterHotlineStatsService {
             long[] arr = byDistrict.computeIfAbsent(district, k -> new long[4]);
             if (isWaterFeeTicket(t)) arr[0]++;
             if (isOutageTicket(t)) arr[1]++;
-            if ("业务报修".equals(defaultText(t.getBizCategory(), ""))) arr[2]++;
-            if ("业务投诉".equals(defaultText(t.getBizCategory(), ""))) arr[3]++;
-            String topic = defaultText(t.getBizTopic(), defaultText(t.getBizCategory(), "其他"));
+            String category = resolveBizLabel(t.getBizCategory(), labels);
+            if ("业务报修".equals(category)) arr[2]++;
+            if ("业务投诉".equals(category)) arr[3]++;
+            String topic = resolveBizLabel(defaultText(t.getBizTopic(), defaultText(t.getBizCategory(), "其他")), labels);
             topicRank.merge(topic, 1L, Long::sum);
         }
         List<Map<String, Object>> rows = new ArrayList<>();
@@ -2812,55 +2964,7 @@ public class WaterHotlineStatsService {
     }
 
     private Map<String, Object> slaSheet(List<Ticket> tickets, Map<Long, WaterTicketDispatch> dispatchByTicket) {
-        Map<String, long[]> byDept = new LinkedHashMap<>();
-        for (Ticket t : tickets) {
-            if (!isFormal(t)) {
-                continue;
-            }
-            String dept = defaultText(t.getAssignDeptName(), "未指定部门");
-            long[] arr = byDept.computeIfAbsent(dept, k -> new long[7]);
-            arr[0]++; // assign
-            WaterTicketDispatch d = dispatchByTicket.get(t.getId());
-            if (d != null) {
-                if ("及时".equals(d.getArrivalOnTime())) arr[1]++;
-                if ("超时".equals(d.getOvertime())) arr[2]++;
-                if ("办结".equals(d.getDispatchStatus())) arr[3]++;
-                if ("是".equals(d.getResent()) || "是".equals(d.getUrged())) arr[4]++;
-            }
-            String vs = blankTo(t.getVisitStatus(), "").toUpperCase(Locale.ROOT);
-            if (!vs.isEmpty()) arr[5]++;
-            if ("DONE".equals(vs)) arr[6]++;
-        }
-        List<Map<String, Object>> rows = new ArrayList<>();
-        for (Map.Entry<String, long[]> e : byDept.entrySet()) {
-            long[] v = e.getValue();
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("dept", e.getKey());
-            row.put("assign", v[0]);
-            row.put("ontime", v[1]);
-            row.put("ontimeRate", formatRate(rate(v[1], v[0])) + "%");
-            row.put("overtime", v[2]);
-            row.put("finish", v[3]);
-            row.put("secondFlow", v[4]);
-            row.put("visit", v[5]);
-            row.put("visitDoneRate", formatRate(rate(v[6], v[5])) + "%");
-            row.put("rowType", "normal");
-            rows.add(row);
-        }
-        return sheet("处置时效与回访报表",
-            List.of(
-                col("dept", "处置单位", 140),
-                col("assign", "交办量", 80),
-                col("ontime", "及时入场", 90),
-                col("ontimeRate", "及时率", 80),
-                col("overtime", "超时", 80),
-                col("finish", "办结", 80),
-                col("secondFlow", "二次流转", 90),
-                col("visit", "回访量", 80),
-                col("visitDoneRate", "回访成功率", 100)
-            ),
-            rows,
-            "二次流转≈催办/重发；签收时效若无独立字段暂以入场及时率代替");
+        return WaterTicketStats.slaSheet(formalFacts(tickets, dispatchByTicket));
     }
 
     private long avgInboundTalkSeconds(LocalDateTime begin, LocalDateTime end) {
@@ -2916,6 +3020,7 @@ public class WaterHotlineStatsService {
         long outage = 0;
         Map<LocalDate, Long> outageByDay = new HashMap<>();
         Map<String, Long> topicRank = new HashMap<>();
+        Map<String, String> labels = bizOptionLabels();
         for (Ticket t : tickets) {
             if (isWaterFeeTicket(t)) waterFee++;
             if (isOutageTicket(t)) {
@@ -2924,7 +3029,7 @@ public class WaterHotlineStatsService {
                     outageByDay.merge(toLocalDateTime(t.getCreateTime()).toLocalDate(), 1L, Long::sum);
                 }
             }
-            String topic = defaultText(t.getBizTopic(), defaultText(t.getBizCategory(), "其他"));
+            String topic = resolveBizLabel(defaultText(t.getBizTopic(), defaultText(t.getBizCategory(), "其他")), labels);
             topicRank.merge(topic, 1L, Long::sum);
         }
         long peak = outageByDay.values().stream().mapToLong(Long::longValue).max().orElse(0L);
